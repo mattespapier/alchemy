@@ -61,6 +61,10 @@ import {
 import { readServiceIpv6Egress, syncServiceIpv6Egress } from "./ServiceIpv6Egress.ts";
 import { readServiceLimits, syncServiceLimits, type ServiceLimits } from "./ServiceLimits.ts";
 import { readServicePlacement, syncServicePlacement } from "./ServiceRegion.ts";
+import {
+  registryCredentialsDigest,
+  registryCredentialsToSend,
+} from "./ServiceRegistryCredentials.ts";
 import { withEnvironmentConfigLock } from "./transient.ts";
 import { uploadDeployTarball } from "./Up.ts";
 import { attachVolumeToService, listServiceVolumes } from "./Volume.ts";
@@ -896,6 +900,7 @@ const toAttrs = (input: {
   ipv6Egress: boolean | undefined;
   imageUpdates?: ObservedImageUpdates | undefined;
   waitForChecks?: boolean | undefined;
+  registryCredentialsDigest: string | undefined;
 }): Service["Attributes"] => ({
   serviceId: input.service.id,
   name: input.service.name,
@@ -915,6 +920,7 @@ const toAttrs = (input: {
   ipv6Egress: input.ipv6Egress,
   imageUpdates: input.imageUpdates,
   waitForChecks: input.waitForChecks,
+  registryCredentialsDigest: input.registryCredentialsDigest,
   port: input.port,
   url: input.domain?.url,
   domain: input.domain?.domain,
@@ -1065,6 +1071,7 @@ export const ServiceProvider = () =>
             ipv6Egress,
             imageUpdates,
             waitForChecks,
+            registryCredentialsDigest: output?.registryCredentialsDigest,
           });
           if (output !== undefined) {
             // Keep the recorded ownership id even if the live list lags.
@@ -1101,6 +1108,7 @@ export const ServiceProvider = () =>
                       rpcToken: "",
                       region: undefined,
                       ipv6Egress: undefined,
+                      registryCredentialsDigest: undefined,
                     }),
                   ),
               ),
@@ -1137,6 +1145,7 @@ export const ServiceProvider = () =>
             ipv6Egress: undefined,
             imageUpdates: undefined,
             waitForChecks: undefined,
+            registryCredentialsDigest: undefined,
             port,
             url: undefined,
             domain: undefined,
@@ -1353,7 +1362,10 @@ export const ServiceProvider = () =>
             instance,
             sourceImage,
             sourceRepo,
-            registryCredentials: undefined,
+            registryCredentials: registryCredentialsToSend(
+              props.registryCredentials,
+              output?.registryCredentialsDigest,
+            ),
             props: {
               ...props,
               dockerfilePath,
@@ -1572,6 +1584,10 @@ export const ServiceProvider = () =>
             ipv6Egress,
             imageUpdates,
             waitForChecks,
+            registryCredentialsDigest:
+              props.registryCredentials === undefined
+                ? undefined
+                : registryCredentialsDigest(props.registryCredentials),
           });
         }),
 

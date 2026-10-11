@@ -849,6 +849,60 @@ test.provider.skipIf(checksRepo === undefined)(
   },
 );
 
+// A private image and credentials that can pull it, e.g. a GHCR package and a
+// `read:packages` token. The image must start without extra configuration.
+const registryImage = process.env.RAILWAY_TEST_REGISTRY_IMAGE;
+const registryUsername = process.env.RAILWAY_TEST_REGISTRY_USERNAME;
+const registryPassword = process.env.RAILWAY_TEST_REGISTRY_PASSWORD;
+
+test.provider.skipIf(!registryImage || !registryUsername || !registryPassword)(
+  "pull a private image and keep its registry credentials without redeploying",
+  (stack) =>
+    Effect.gen(function* () {
+      yield* stack.destroy();
+
+      const program = Effect.gen(function* () {
+        const { project, environment } = yield* suitePartition;
+        const api = yield* Railway.Service("Registry", {
+          project,
+          environment,
+          image: registryImage!,
+          publicDomain: false,
+          registryCredentials: {
+            username: registryUsername!,
+            password: Redacted.make(registryPassword!),
+          },
+        });
+        return { api };
+      });
+
+      const created = yield* stack.deploy(program);
+      expect(created.api.deploymentStatus).toEqual("SUCCESS");
+      expect(created.api.registryCredentialsDigest).toMatch(/^[0-9a-f]{64}$/);
+
+      // Forcing reconcile with unchanged props must not rewrite the credentials,
+      // which would redeploy the service.
+      const again = yield* stack.deploy(program, { force: true });
+      expect(again.api.deploymentId).toEqual(created.api.deploymentId);
+      expect(again.api.registryCredentialsDigest).toEqual(created.api.registryCredentialsDigest);
+
+      yield* stack.destroy();
+
+      const gone = yield* waitUntilGone(created.api.serviceId);
+      expect(gone).toEqual("gone");
+    }).pipe(logLevel),
+  {
+    tags: [
+      "provider:railway",
+      "provider:railway:project",
+      "provider:railway:projectenvironment",
+      "provider:railway:service",
+      "live",
+    ],
+    timeout: 180_000,
+  },
+);
+
 const placedRegions = (config: unknown, serviceId: string) =>
   activeReplicaRegions(serviceRegionPlacement(config, serviceId)).map((row) => row.region);
 
