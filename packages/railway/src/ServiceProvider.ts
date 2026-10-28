@@ -1257,12 +1257,13 @@ export const ServiceProvider = () =>
               ? { repo: sourceRepo }
               : { image: sourceImage ?? "hashicorp/http-echo" };
           const existed = current !== undefined;
+          const attachRepoAfterSettings = sourceRepo !== undefined && props.branch !== undefined;
           if (current === undefined) {
             const created = yield* serviceCreate({
               projectId,
               environmentId,
               name,
-              ...(sourceRepo === undefined ? { source: initialSource } : {}),
+              ...(attachRepoAfterSettings ? {} : { source: initialSource }),
             }).pipe(Effect.catchTag("RailwayValidationError", () => Effect.undefined));
             current = created ?? (yield* findByName(projectId, name));
           }
@@ -1287,7 +1288,7 @@ export const ServiceProvider = () =>
                 source: initialSource,
               })
             : yield* waitForInstance(environmentId, current.id);
-          const attachRepoLast = sourceRepo !== undefined && instance?.source?.repo == null;
+          const repoPending = attachRepoAfterSettings && instance?.source?.repo == null;
 
           const publicDomain = props.publicDomain !== false;
           let domain: ServiceDomainRecord | undefined;
@@ -1350,7 +1351,7 @@ export const ServiceProvider = () =>
           const instanceDelta = instanceSettingsDelta({
             instance,
             sourceImage,
-            sourceRepo: attachRepoLast ? undefined : sourceRepo,
+            sourceRepo: repoPending ? undefined : sourceRepo,
             registryCredentials: undefined,
             props: {
               ...props,
@@ -1415,23 +1416,6 @@ export const ServiceProvider = () =>
           let ipv6Egress = yield* placeIpv6Egress();
           let waitForChecks: boolean | undefined;
 
-          if (sourceRepo !== undefined && !attachRepoLast) {
-            const branchChanged = yield* syncBranch({
-              projectId,
-              environmentId,
-              serviceId: current.id,
-              repo: sourceRepo,
-              branch: props.branch,
-            });
-            if (branchChanged) needsDeploy = true;
-            waitForChecks = yield* syncCheckSuites({
-              environmentId,
-              projectId,
-              serviceId: current.id,
-              waitForChecks: props.waitForChecks,
-            });
-          }
-
           if (uploadSource) {
             const triggersChanged = yield* clearDeploymentTriggers({
               projectId,
@@ -1442,15 +1426,6 @@ export const ServiceProvider = () =>
               needsDeploy = true;
               localSourceChanged = true;
             }
-          }
-
-          if (!attachRepoLast) {
-            yield* syncAutoUpdates({
-              projectId,
-              environmentId,
-              serviceId: current.id,
-              enabled: props.autoUpdates,
-            });
           }
 
           if (props.imageUpdates !== undefined) {
@@ -1488,28 +1463,41 @@ export const ServiceProvider = () =>
             mounts: bound.mounts,
           });
 
-          if (attachRepoLast && sourceRepo !== undefined) {
-            yield* serviceInstanceUpdate({
-              environmentId,
-              serviceId: current.id,
-              input: { source: { repo: sourceRepo } },
-            });
-            yield* syncBranch({
+          if (sourceRepo !== undefined) {
+            const branchChanged = yield* syncBranch({
               projectId,
               environmentId,
               serviceId: current.id,
               repo: sourceRepo,
               branch: props.branch,
             });
-            yield* syncAutoUpdates({
-              projectId,
+            if (branchChanged) needsDeploy = true;
+            waitForChecks = yield* syncCheckSuites({
               environmentId,
+              projectId,
               serviceId: current.id,
-              enabled: props.autoUpdates,
+              waitForChecks: props.waitForChecks,
             });
-            needsDeploy = true;
-            instance = (yield* getInstance(environmentId, current.id)) ?? instance;
+            if (repoPending) {
+              yield* serviceInstanceUpdate({
+                environmentId,
+                serviceId: current.id,
+                input: {
+                  source: { repo: sourceRepo },
+                  ...(instance?.numReplicas != null ? { numReplicas: instance.numReplicas } : {}),
+                },
+              });
+              needsDeploy = true;
+              instance = (yield* getInstance(environmentId, current.id)) ?? instance;
+            }
           }
+
+          yield* syncAutoUpdates({
+            projectId,
+            environmentId,
+            serviceId: current.id,
+            enabled: props.autoUpdates,
+          });
 
           const latestOk = deployReady(instance?.latestDeployment?.status);
           const shouldUpload =
