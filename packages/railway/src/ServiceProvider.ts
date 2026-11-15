@@ -1257,7 +1257,7 @@ export const ServiceProvider = () =>
               ? { repo: sourceRepo }
               : { image: sourceImage ?? "hashicorp/http-echo" };
           const existed = current !== undefined;
-          const attachRepoAfterSettings = sourceRepo !== undefined && props.branch !== undefined;
+          const attachRepoAfterSettings = sourceRepo !== undefined;
           if (current === undefined) {
             const created = yield* serviceCreate({
               projectId,
@@ -1479,6 +1479,7 @@ export const ServiceProvider = () =>
               waitForChecks: props.waitForChecks,
             });
             if (repoPending) {
+              const priorDeploymentId = instance?.latestDeployment?.id;
               yield* serviceInstanceUpdate({
                 environmentId,
                 serviceId: current.id,
@@ -1487,8 +1488,10 @@ export const ServiceProvider = () =>
                   ...(instance?.numReplicas != null ? { numReplicas: instance.numReplicas } : {}),
                 },
               });
-              needsDeploy = true;
               instance = (yield* getInstance(environmentId, current.id)) ?? instance;
+              needsDeploy =
+                instance?.latestDeployment == null ||
+                instance.latestDeployment.id === priorDeploymentId;
             }
           }
 

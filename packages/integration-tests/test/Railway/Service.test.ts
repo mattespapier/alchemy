@@ -13,6 +13,7 @@ import { Railway as RailwayApi } from "@distilled.cloud/railway";
 import { adopt } from "alchemy/AdoptPolicy";
 import * as Drift from "alchemy/Drift";
 import * as Provider from "alchemy/Provider";
+import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import * as HttpClient from "effect/http/HttpClient";
 import * as Layer from "effect/Layer";
@@ -904,10 +905,19 @@ test.provider.skipIf(!githubEntitled)(
         expect(deployment.meta).toMatchObject({ branch: fixtureBranch });
       }
 
+      class HttpStatusError extends Data.TaggedError("HttpStatusError")<{
+        readonly status: number;
+      }> {}
+
       const client = yield* HttpClient.HttpClient;
       const body = yield* client.get(created.api.url!).pipe(
-        Effect.flatMap((response) =>
-          response.status === 200 ? response.text : Effect.fail(response.status),
+        Effect.flatMap(
+          Effect.fnUntraced(function* (response) {
+            if (response.status !== 200) {
+              return yield* new HttpStatusError({ status: response.status });
+            }
+            return yield* response.text;
+          }),
         ),
         Effect.retry({ schedule: Schedule.spaced("5 seconds"), times: 12 }),
       );
