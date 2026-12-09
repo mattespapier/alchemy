@@ -25,7 +25,12 @@ import * as Redacted from "effect/Redacted";
 import * as Schedule from "effect/Schedule";
 import * as Stream from "effect/Stream";
 import type * as Types from "effect/Types";
-import { environmentPatchCommit, waitUntilDeleted, projectServices } from "./GraphQL.ts";
+import {
+  environmentPatchCommit,
+  projectServices,
+  readEnvironmentConfig,
+  waitUntilDeleted,
+} from "./GraphQL.ts";
 import {
   collectBindingState,
   createRailwayHostedSupport,
@@ -62,8 +67,12 @@ import { readServiceIpv6Egress, syncServiceIpv6Egress } from "./ServiceIpv6Egres
 import { readServiceLimits, syncServiceLimits, type ServiceLimits } from "./ServiceLimits.ts";
 import { readServicePlacement, syncServicePlacement } from "./ServiceRegion.ts";
 import {
+  clearServiceRegistryCredentials,
+  hasStoredRegistryCredentials,
   registryCredentialsDigest,
   registryCredentialsToSend,
+  sameRegistryCredentialsDigest,
+  validateRegistryCredentials,
 } from "./ServiceRegistryCredentials.ts";
 import { withEnvironmentConfigLock } from "./transient.ts";
 import { uploadDeployTarball } from "./Up.ts";
@@ -76,6 +85,10 @@ export {
 } from "./ServiceImageUpdates.ts";
 export { ServiceWaitForChecksNotApplied } from "./ServiceChecks.ts";
 export { ServiceRegionNotApplied } from "./ServiceRegion.ts";
+export {
+  ServiceRegistryCredentialsInvalid,
+  ServiceRegistryCredentialsNotCleared,
+} from "./ServiceRegistryCredentials.ts";
 
 const serviceFields = <E>(service: Query<RailwayService, E>) => ({
   id: service.id,
@@ -900,7 +913,7 @@ const toAttrs = (input: {
   ipv6Egress: boolean | undefined;
   imageUpdates?: ObservedImageUpdates | undefined;
   waitForChecks?: boolean | undefined;
-  registryCredentialsDigest: string | undefined;
+  registryCredentialsDigest: Redacted.Redacted<string> | undefined;
 }): Service["Attributes"] => ({
   serviceId: input.service.id,
   name: input.service.name,
@@ -930,6 +943,22 @@ const toAttrs = (input: {
   deploymentId: input.instance?.latestDeployment?.id,
   code: { hash: input.codeHash },
 });
+
+const readHasStoredRegistryCredentials = (input: {
+  environmentId: string;
+  projectId: string;
+  serviceId: string;
+}) =>
+  input.environmentId.length === 0 || input.serviceId.length === 0
+    ? Effect.succeed(false)
+    : readEnvironmentConfig(
+        input.projectId.length > 0
+          ? { id: input.environmentId, projectId: input.projectId }
+          : { id: input.environmentId },
+      ).pipe(
+        Effect.catchTag("RailwayNotFound", () => Effect.succeed({ config: null })),
+        Effect.flatMap((env) => hasStoredRegistryCredentials(env.config, input.serviceId)),
+      );
 
 export const ServiceProvider = () =>
   Provider.effect(
@@ -982,6 +1011,24 @@ export const ServiceProvider = () =>
             const hash = yield* hashRailwayLocalContext(source);
             if (hash !== output.code.hash) {
               return { action: "update" as const };
+            }
+          }
+          if ((output.serviceId ?? "").length > 0) {
+            yield* validateRegistryCredentials(news.registryCredentials);
+            if (
+              news.registryCredentials === null &&
+              output.registryCredentialsDigest !== undefined
+            ) {
+              return { action: "update" as const };
+            }
+            if (news.registryCredentials != null) {
+              const nextDigest = yield* registryCredentialsDigest(
+                output.serviceId,
+                news.registryCredentials,
+              );
+              if (!sameRegistryCredentialsDigest(nextDigest, output.registryCredentialsDigest)) {
+                return { action: "update" as const };
+              }
             }
           }
           return undefined;
@@ -1056,6 +1103,14 @@ export const ServiceProvider = () =>
             projectId: resolvedProjectId,
             serviceId: found.id,
           });
+          const hasRegistryCredentials =
+            output?.registryCredentialsDigest !== undefined
+              ? yield* readHasStoredRegistryCredentials({
+                  environmentId: resolvedEnvId,
+                  projectId: resolvedProjectId,
+                  serviceId: found.id,
+                })
+              : false;
           const attrs = toAttrs({
             service: found,
             instance,
@@ -1071,7 +1126,9 @@ export const ServiceProvider = () =>
             ipv6Egress,
             imageUpdates,
             waitForChecks,
-            registryCredentialsDigest: output?.registryCredentialsDigest,
+            registryCredentialsDigest: hasRegistryCredentials
+              ? output?.registryCredentialsDigest
+              : undefined,
           });
           if (output !== undefined) {
             // Keep the recorded ownership id even if the live list lags.
@@ -1198,6 +1255,12 @@ export const ServiceProvider = () =>
                 "Railway.Service `waitForChecks` applies only to a `repo` service (Wait for CI gates GitHub deploys).",
             });
           }
+          if (props.registryCredentials != null && source.mode !== "image") {
+            return yield* new ServiceSourceInvalid({
+              message: "Railway.Service registryCredentials is only supported for image sources",
+            });
+          }
+          yield* validateRegistryCredentials(props.registryCredentials);
           const hostedMain = source.mode === "main" ? source.main : undefined;
           const localContext: RailwayLocalContextSource | undefined =
             source.mode === "context" ? source : undefined;
@@ -1266,12 +1329,14 @@ export const ServiceProvider = () =>
               ? { repo: sourceRepo }
               : { image: sourceImage ?? "hashicorp/http-echo" };
           const existed = current !== undefined;
+          const attachImageWithCredentials =
+            sourceImage !== undefined && props.registryCredentials != null;
           if (current === undefined) {
             const created = yield* serviceCreate({
               projectId,
               environmentId,
               name,
-              source: initialSource,
+              ...(attachImageWithCredentials ? {} : { source: initialSource }),
               ...(sourceRepo !== undefined && props.branch !== undefined
                 ? { branch: props.branch }
                 : {}),
@@ -1358,14 +1423,16 @@ export const ServiceProvider = () =>
               (source.mode === "repo" && props.dockerfilePath === undefined));
           const dockerfilePath =
             localPrepared?.dockerfilePath ?? (clearsDockerfilePath ? null : props.dockerfilePath);
+          const credentialsPlan = yield* registryCredentialsToSend(
+            current.id,
+            props.registryCredentials,
+            output?.registryCredentialsDigest,
+          );
           const instanceDelta = instanceSettingsDelta({
             instance,
             sourceImage,
             sourceRepo,
-            registryCredentials: registryCredentialsToSend(
-              props.registryCredentials,
-              output?.registryCredentialsDigest,
-            ),
+            registryCredentials: credentialsPlan.send,
             props: {
               ...props,
               dockerfilePath,
@@ -1428,6 +1495,13 @@ export const ServiceProvider = () =>
             });
           let ipv6Egress = yield* placeIpv6Egress();
           let waitForChecks: boolean | undefined;
+          if (props.registryCredentials === null) {
+            yield* clearServiceRegistryCredentials({
+              environmentId,
+              projectId,
+              serviceId,
+            });
+          }
 
           if (sourceRepo !== undefined) {
             const branchChanged = yield* syncBranch({
@@ -1568,6 +1642,14 @@ export const ServiceProvider = () =>
             serviceId,
           });
           waitForChecks ??= yield* readServiceCheckSuites({ environmentId, projectId, serviceId });
+          const hasRegistryCredentials =
+            props.registryCredentials === undefined && credentialsPlan.digest !== undefined
+              ? yield* readHasStoredRegistryCredentials({
+                  environmentId,
+                  projectId,
+                  serviceId: current.id,
+                })
+              : true;
 
           return toAttrs({
             service: current,
@@ -1584,10 +1666,7 @@ export const ServiceProvider = () =>
             ipv6Egress,
             imageUpdates,
             waitForChecks,
-            registryCredentialsDigest:
-              props.registryCredentials === undefined
-                ? undefined
-                : registryCredentialsDigest(props.registryCredentials),
+            registryCredentialsDigest: hasRegistryCredentials ? credentialsPlan.digest : undefined,
           });
         }),
 

@@ -100,12 +100,12 @@ export interface ServiceProps extends PlatformProps {
   limits?: ServiceLimits;
   /**
    * Credentials for pulling a private `image` (for example a GHCR token
-   * with `read:packages`). Railway never returns them, so Alchemy records a
-   * SHA-256 fingerprint and writes them only on create, adoption, or when
-   * they change; writing them redeploys the service. Omit to leave the
-   * current credentials alone.
+   * with `read:packages`). Railway never returns plaintext credentials, so
+   * Alchemy stores a salted `Redacted` SHA-256 fingerprint and writes them
+   * only on create, adoption, or when they change. Omit to leave current
+   * credentials alone, or pass `null` to clear them.
    */
-  registryCredentials?: RegistryCredentials;
+  registryCredentials?: RegistryCredentials | null;
   /**
    * Port the process listens on. Written to `PORT` and used as the
    * generated `*.up.railway.app` `targetPort`. Default is `3000` for
@@ -363,8 +363,8 @@ export type Service = Resource<
      * off; `undefined` when the environment config could not be read.
      */
     waitForChecks: boolean | undefined;
-    /** SHA-256 fingerprint of the last `registryCredentials` written. */
-    registryCredentialsDigest: string | undefined;
+    /** Salted SHA-256 fingerprint of the last `registryCredentials` written. */
+    registryCredentialsDigest: Redacted.Redacted<string> | undefined;
     /** Port published on the generated service domain. */
     port: number | undefined;
     /** Public `https://{domain}` URL (`*.up.railway.app`). */
