@@ -9,7 +9,8 @@ environment gets its own isolated instance and credentials. Bind
 [`PutObject`](/providers/railway/putobject) /
 [`GetObject`](/providers/railway/getobject) in a
 [Service](/railway/compute/services). Alchemy injects the endpoint
-and credentials. You never read `AWS_*` yourself.
+and credentials under variables named after the Bucket's logical id,
+so a Service can bind two buckets. You never read them yourself.
 
 ## Create a Bucket
 
@@ -22,7 +23,8 @@ const data = yield* Railway.Bucket("Data", { project: site });
 ```
 
 :::caution[Changing `project` replaces the Bucket]
-The Bucket is created in the new Project. The old Bucket is deleted.
+The Bucket is created in the new Project. The old Bucket's instance is
+deleted with every object in it; copy the objects across first.
 :::
 
 ## A stable name
@@ -61,19 +63,31 @@ export default class Api extends Railway.Service<Api>()(
           ContentType: "text/plain",
         });
         const obj = yield* getObject({ Key: "hello.txt" });
-        return HttpServerResponse.json({ ok: obj.ETag !== undefined });
+        return yield* HttpServerResponse.json({ ok: obj.ETag !== undefined });
       }),
     };
   }).pipe(Effect.provide([Railway.PutObjectHttp, Railway.GetObjectHttp])),
 ) {}
 ```
 
-`HeadObject`, `DeleteObject`, and `ListObjectsV2` follow the same
-shape.
+`HeadObject`, `DeleteObject`, and `ListObjectsV2` follow the same shape.
+On non-Railway hosts (`Cloudflare.Worker`, `AWS.Lambda.Function`,
+`ExternalHost`), the bindings carry the bucket's public S3 endpoint and
+keys through `RuntimeContext`, failing with
+`Railway.RailwayS3CredentialsMissing` (`_tag: "Railway.S3CredentialsMissing"`) when none are configured.
+
+:::caution[A bound host gets the bucket's full keys]
+Railway issues one read-write key pair per bucket instance and has no
+scoped keys. Binding any operation, a read included, hands the host
+keys that can read, write, and delete every object in that bucket
+instance.
+:::
 
 ## Region
 
-Omit `region` to use `sjc`. Changing it replaces the Bucket. See
+Omit `region` to use `sjc`. It cannot be changed later: Railway cannot
+move a bucket, so a changed `region` fails the deploy with
+`Railway.BucketRegionImmutable` instead of deleting the objects. See
 [Regions](/railway/compute/regions).
 
 ```typescript
@@ -98,7 +112,8 @@ const data = yield* Railway.Bucket("StagingData", {
 
 :::caution[Changing `environment` replaces the Bucket]
 The Bucket instance is created in the new environment. The old
-instance is deleted.
+instance is deleted with every object in it; copy the objects across
+first.
 :::
 
 ## Where next

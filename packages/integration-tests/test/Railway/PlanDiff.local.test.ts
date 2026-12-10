@@ -12,6 +12,7 @@ import { InMemoryService, State, type ResourceState } from "alchemy/State";
 import { ServerProvider as WebsiteServerProvider } from "alchemy/Website/Server";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Redacted from "effect/Redacted";
 
 const TEST_STACK = "railway-plan-diff";
 const TEST_STAGE = "unit";
@@ -600,6 +601,56 @@ describe(
           }),
         );
         expect(unresolvedPlan.resources.Backup?.action).toBe("replace");
+      }),
+    );
+
+    test(
+      "Bucket.diff rejects BucketRegionImmutable even with unresolved sibling props",
+      Effect.gen(function* () {
+        const ref = { projectId: "proj-1", environmentId: "env-1", workspaceId: "ws-1" };
+        yield* seedStack(TEST_STACK, {
+          Project: projectSeed("initial"),
+          Data: createdRow(
+            "Data",
+            "Railway.Bucket",
+            { project: ref, name: "data", region: "sjc" },
+            {
+              bucketId: "bkt-1",
+              name: "data",
+              projectId: "proj-1",
+              environmentId: "env-1",
+              region: "sjc",
+              s3BucketName: "data-s3",
+              endpoint: "https://t3.storage.dev",
+              urlStyle: "path",
+              s3Region: "auto",
+              accessKeyId: Redacted.make("key-1"),
+              secretAccessKey: Redacted.make("sec-1"),
+              createdAt: "2026-01-01T00:00:00Z",
+            },
+          ),
+        });
+
+        const regionError = yield* Effect.flip(
+          runPlan(
+            TEST_STACK,
+            Effect.gen(function* () {
+              const project = yield* Railway.Project("Project", { description: "updated" });
+              const fresh = yield* Railway.Service("Fresh", {
+                project,
+                image: "hashicorp/http-echo",
+                port: 5678,
+              });
+              const dynamicName = Output.map(fresh.url, (url) => url ?? "data");
+              yield* Railway.Bucket("Data", {
+                project,
+                name: dynamicName,
+                region: "iad",
+              });
+            }),
+          ),
+        );
+        expect(regionError).toBeInstanceOf(Railway.BucketRegionImmutable);
       }),
     );
   },

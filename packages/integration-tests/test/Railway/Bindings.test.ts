@@ -20,7 +20,12 @@ import { MinimumLogLevel } from "effect/References";
 import * as Schedule from "effect/Schedule";
 import * as Stream from "effect/Stream";
 import { Site } from "./fixtures/bindings-shared.ts";
-import BucketApi, { Data as BucketData, OBJECT_BODY, OBJECT_KEY } from "./fixtures/bucket-api.ts";
+import BucketApi, {
+  Data as BucketData,
+  OBJECT_BODY,
+  OBJECT_KEY,
+  Spare as SpareBucket,
+} from "./fixtures/bucket-api.ts";
 import RedisApi, { Cache, REDIS_VALUE } from "./fixtures/redis-api.ts";
 import { railwayApi } from "./limit.ts";
 
@@ -130,9 +135,10 @@ const Stack = Alchemy.Stack(
     });
     const redisApi = yield* RedisApi;
     const bucket = yield* BucketData;
+    const spare = yield* SpareBucket;
     const bucketApi = yield* BucketApi;
     return {
-      redisProjectId: project.projectId,
+      redisProjectId: cache.projectId,
       redisEnvironmentId: cache.environmentId,
       cacheServiceId: cache.serviceId,
       proxyDomain: proxy.domain,
@@ -142,6 +148,7 @@ const Stack = Alchemy.Stack(
       bucketProjectId: project.projectId,
       bucketEnvironmentId: bucket.environmentId,
       bucketId: bucket.bucketId,
+      spareBucketId: spare.bucketId,
       bucketUrl: bucketApi.url,
       bucketServiceId: bucketApi.serviceId,
       mode: "effect" as const,
@@ -310,7 +317,7 @@ describe(
             }
 
             // Public image fallback: docker push is impossible without a
-            // registry. PutObject/GetObject still packed AWS_* onto the
+            // registry. PutObject/GetObject still packed RAILWAY_BUCKET_* onto the
             // Service; put/get runs over the S3 API from the test process.
             const vars = yield* distilled(
               readServiceVariables(
@@ -319,8 +326,8 @@ describe(
                 out.bucketServiceId,
               ),
             );
-            expect((vars.AWS_ACCESS_KEY_ID ?? "").length).toBeGreaterThan(0);
-            expect((vars.BUCKET_NAME ?? "").length).toBeGreaterThan(0);
+            expect((vars.RAILWAY_BUCKET_DATA_ACCESS_KEY_ID ?? "").length).toBeGreaterThan(0);
+            expect((vars.RAILWAY_BUCKET_DATA_NAME ?? "").length).toBeGreaterThan(0);
 
             const creds = yield* distilled(
               firstCredentials(out.bucketId, out.bucketEnvironmentId, out.bucketProjectId),
@@ -341,6 +348,67 @@ describe(
             const text =
               got.Body === undefined ? "" : yield* Stream.mkString(Stream.decodeText(got.Body));
             expect(text).toEqual(OBJECT_BODY);
+          }).pipe(logLevel),
+          { timeout: 120_000 },
+        );
+      },
+    );
+
+    describe(
+      "HeadObject / ListObjectsV2 / DeleteObject",
+      { tags: ["provider:railway:variable"] },
+      () => {
+        test(
+          "heads, lists and deletes an object",
+          Effect.gen(function* () {
+            const out = yield* stack;
+            const key = "?key=head-list-delete.txt";
+            yield* getJson(out.bucketUrl!, `/put${key}`);
+            const head = (yield* getJson(out.bucketUrl!, `/head${key}`)) as { size?: number };
+            expect(head.size).toEqual(OBJECT_BODY.length);
+            const listed = (yield* getJson(out.bucketUrl!, `/list${key}`)) as { keys?: string[] };
+            expect(listed.keys).toEqual(["head-list-delete.txt"]);
+            yield* getJson(out.bucketUrl!, `/delete${key}`);
+            const after = (yield* getJson(out.bucketUrl!, `/list${key}`)) as { keys?: string[] };
+            expect(after.keys).toEqual([]);
+          }).pipe(logLevel),
+          { timeout: 120_000 },
+        );
+      },
+    );
+
+    describe(
+      "PutObject / ListObjectsV2 / DeleteObject on a second bucket",
+      { tags: ["provider:railway:variable"] },
+      () => {
+        test(
+          "each bound bucket keeps its own objects",
+          Effect.gen(function* () {
+            const out = yield* stack;
+            yield* getJson(out.bucketUrl!, "/put?key=own-data.txt");
+            yield* getJson(out.bucketUrl!, "/spare/put?key=own-spare.txt");
+
+            const keysIn = (bucketId: string, prefix: string) =>
+              Effect.gen(function* () {
+                const creds = yield* distilled(
+                  firstCredentials(bucketId, out.bucketEnvironmentId, out.bucketProjectId),
+                );
+                const listed = yield* withBucketS3(
+                  creds,
+                  S3.listObjectsV2({ Bucket: creds.bucketName, Prefix: prefix }),
+                );
+                return (listed.Contents ?? []).map((item) => item.Key);
+              });
+            const data = yield* keysIn(out.bucketId, "own-");
+            const spare = yield* keysIn(out.spareBucketId, "own-");
+            expect({ data, spare }).toEqual({ data: ["own-data.txt"], spare: ["own-spare.txt"] });
+
+            const spareListed = (yield* getJson(out.bucketUrl!, "/spare/list?key=own-")) as {
+              keys?: string[];
+            };
+            expect(spareListed.keys).toEqual(["own-spare.txt"]);
+            yield* getJson(out.bucketUrl!, "/delete?key=own-data.txt");
+            yield* getJson(out.bucketUrl!, "/spare/delete?key=own-spare.txt");
           }).pipe(logLevel),
           { timeout: 120_000 },
         );

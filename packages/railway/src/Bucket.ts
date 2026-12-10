@@ -10,17 +10,27 @@ import * as Provider from "alchemy/Provider";
 import { Resource } from "alchemy/Resource";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Redacted from "effect/Redacted";
 import * as Schedule from "effect/Schedule";
-import * as Stream from "effect/Stream";
-import { environmentPatchCommit, projectBuckets, readEnvironmentConfig } from "./GraphQL.ts";
-import { createRailwayName, matchesAlchemyPhysicalName, sanitizeRailwayName } from "./Metadata.ts";
 import {
-  ownedProjects,
-  projectEnvironmentIds,
-  type Project,
-  type ProjectRef,
-} from "./Project.ts";
+  environmentPatchCommit,
+  projectBuckets,
+  projectEnvironments,
+  readEnvironmentConfig,
+  waitUntilDeleted,
+  placementChanged,
+  environmentIdOf,
+  projectIdOf,
+} from "./GraphQL.ts";
+import {
+  type BucketInstanceConfig,
+  type EnvironmentConfigShape,
+  parseEnvironmentConfig,
+} from "./internal/environmentPatch.ts";
+import { refuseRacedCreate, resolveRacedCreate } from "./internal/racedCreate.ts";
+import { createRailwayName, matchesAlchemyPhysicalName, sanitizeRailwayName } from "./Metadata.ts";
+import { listInOwnedProjects, type Project, type ProjectRef } from "./Project.ts";
 import type { Providers } from "./Providers.ts";
 import { withEnvironmentConfigLock } from "./transient.ts";
 
@@ -29,7 +39,6 @@ const bucketFields = <E>(bucket: Query<RailwayBucket, E>) => ({
   name: bucket.name,
   projectId: bucket.projectId,
   createdAt: bucket.createdAt,
-  updatedAt: bucket.updatedAt,
 });
 const credentialsFields = <E>(credentials: Query<BucketS3CompatibleCredentials, E>) => ({
   accessKeyId: credentials.accessKeyId,
@@ -68,19 +77,29 @@ type Ref<T> = T | Effect.Effect<T, never, Providers>;
  */
 export type BucketEnvironment = { readonly environmentId: string };
 
-/** Default Railway bucket region (US West). Changing region replaces. */
+/** Default Railway bucket region (US West). A Bucket cannot change region. */
 export const DEFAULT_BUCKET_REGION = "sjc";
+
+/**
+ * The regions a Railway bucket can be created in: `sjc` (US West,
+ * California), `iad` (US East, Virginia), `ams` (EU West, Amsterdam) and
+ * `sin` (Asia Pacific, Singapore).
+ */
+export const BUCKET_REGIONS = ["sjc", "iad", "ams", "sin"] as const;
 
 export interface BucketProps {
   /**
-   * Parent Railway Project. Changing it replaces the Bucket.
+   * Parent Railway Project, or a {@link ProjectRef} (`{ projectId, environmentId }`)
+   * for a project made outside this stack. Changing it replaces the Bucket and
+   * deletes its objects.
    */
   project: Ref<Project | ProjectRef>;
   /**
    * Environment to deploy the bucket instance into. Accepts a
    * `Railway.Project` (primary environment), a `Railway.Environment`, or
-   * `{ environmentId }`. Defaults to the project's primary environment.
-   * Changing it replaces the Bucket.
+   * `{ environmentId }`. Changing it replaces the Bucket and deletes its objects.
+   *
+   * @default the project's primary environment, or the supplied `ProjectRef.environmentId`
    */
   environment?: Ref<BucketEnvironment>;
   /**
@@ -88,11 +107,14 @@ export interface BucketProps {
    * generated from the stack, stage and logical ID. Changing it updates
    * in place via `bucketUpdate`. The S3 API name is this plus a hash
    * (`s3BucketName`).
+   *
+   * @default generated from the stack, stage and logical ID
    */
   name?: string;
   /**
-   * Bucket region (`sjc`, `iad`, `ams`, `sin`). Cannot be changed after
-   * create.
+   * Bucket region: `sjc`, `iad`, `ams` or `sin`. Another value fails with
+   * `Railway.BucketRegionInvalid`. A change fails with
+   * `Railway.BucketRegionImmutable`.
    *
    * @default "sjc"
    */
@@ -115,7 +137,7 @@ export type Bucket = Resource<
     region: string | undefined;
     /** Globally unique S3 bucket name (`{name}-{hash}`). */
     s3BucketName: string | undefined;
-    /** S3 API endpoint (`https://storage.railway.app`). */
+    /** S3 API endpoint (`https://t3.storageapi.dev`). */
     endpoint: string | undefined;
     /** S3 URL style (`virtual` or `path`). */
     urlStyle: string | undefined;
@@ -131,8 +153,6 @@ export type Bucket = Resource<
     secretAccessKey: Redacted.Redacted<string> | undefined;
     /** RFC3339 creation timestamp. */
     createdAt: string;
-    /** RFC3339 update timestamp. */
-    updatedAt: string;
   },
   never,
   Providers,
@@ -179,8 +199,20 @@ const BucketResource = Resource<Bucket>("Railway.Bucket");
  * Service init — Alchemy injects the endpoint and credentials.
  *
  * Railway has no labels. Ownership is stamped into the display name via
- * `createPhysicalName`. `name` updates in place. Changing `project`,
- * `environment`, or `region` replaces the Bucket.
+ * `createPhysicalName`. `name` updates in place. Changing `project` or
+ * `environment` replaces the Bucket. Changing `region` fails.
+ *
+ * Railway has no bucket delete. Destroying a Bucket deletes its instance and
+ * objects from the environment; the project keeps an empty row under the same
+ * name. Redeploying a Bucket deleted outside Alchemy creates a new bucket with
+ * a new `bucketId` and keys, and the old objects do not come back. To keep
+ * them, restore the bucket from the dashboard's Activity feed within 52 hours.
+ *
+ * :::caution[A bound Service gets the bucket's full keys]
+ * Railway issues one read-write key pair per bucket instance and has no
+ * scoped keys. Binding any operation, a read included, hands the Service
+ * keys that can read, write and delete every object.
+ * :::
  *
  * @see https://docs.railway.com/storage-buckets
  *
@@ -195,7 +227,8 @@ const BucketResource = Resource<Bucket>("Railway.Bucket");
  * ```
  *
  * :::caution[Changing `project` replaces the Bucket]
- * The Bucket is created in the new Project. The old Bucket is deleted.
+ * The Bucket is created in the new Project. The old Bucket's instance is
+ * deleted with every object in it; copy the objects across first.
  * :::
  *
  * ### A stable name
@@ -204,6 +237,7 @@ const BucketResource = Resource<Bucket>("Railway.Bucket");
  *
  * **Example:** Explicit name
  * ```typescript
+ * const site = yield* Railway.Project("Site");
  * const data = yield* Railway.Bucket("Data", {
  *   project: site,
  *   name: "uploads",
@@ -211,19 +245,21 @@ const BucketResource = Resource<Bucket>("Railway.Bucket");
  * ```
  *
  * ### Region
- * Omit `region` to use `sjc`. Changing it replaces the Bucket.
+ * Omit `region` to use `sjc`. It cannot be changed later.
  *
  * **Example:** Pin a region
  * ```typescript
+ * const site = yield* Railway.Project("Site");
  * const data = yield* Railway.Bucket("Data", {
  *   project: site,
  *   region: "iad",
  * });
  * ```
  *
- * :::caution[Changing `region` replaces the Bucket]
- * Railway cannot move a bucket. A new Bucket is created, then the old
- * one is deleted.
+ * :::caution[Changing `region` fails]
+ * Railway cannot move a bucket, so the deploy fails with
+ * `Railway.BucketRegionImmutable`. To move the data, copy it to a second
+ * Bucket in the new region.
  * :::
  *
  * ### Environment
@@ -232,6 +268,7 @@ const BucketResource = Resource<Bucket>("Railway.Bucket");
  *
  * **Example:** Extra environment
  * ```typescript
+ * const site = yield* Railway.Project("Site");
  * const staging = yield* Railway.Environment("Staging", { project: site });
  * const data = yield* Railway.Bucket("StagingData", {
  *   project: site,
@@ -241,7 +278,8 @@ const BucketResource = Resource<Bucket>("Railway.Bucket");
  *
  * :::caution[Changing `environment` replaces the Bucket]
  * The Bucket instance is created in the new environment. The old
- * instance is deleted.
+ * instance is deleted with every object in it; copy the objects across
+ * first.
  * :::
  *
  * ### Put and get objects
@@ -250,7 +288,12 @@ const BucketResource = Resource<Bucket>("Railway.Bucket");
  *
  * **Example:** Put an object from a Service
  * ```typescript
+ * import * as Effect from "effect/Effect";
  * import * as HttpServerResponse from "effect/http/HttpServerResponse";
+ * import * as Railway from "@alchemy.run/railway";
+ *
+ * export const Site = Railway.Project("Site");
+ * export const Data = Railway.Bucket("Data", { project: Site });
  *
  * export default class Api extends Railway.Service<Api>()(
  *   "Api",
@@ -267,11 +310,32 @@ const BucketResource = Resource<Bucket>("Railway.Bucket");
  *           ContentType: "text/plain",
  *         });
  *         const obj = yield* getObject({ Key: "hello.txt" });
- *         return HttpServerResponse.json({ ok: obj.ETag !== undefined });
+ *         return yield* HttpServerResponse.json({ ok: obj.ETag !== undefined });
  *       }),
  *     };
  *   }).pipe(Effect.provide([Railway.PutObjectHttp, Railway.GetObjectHttp])),
  * ) {}
+ * ```
+ *
+ * ### Protecting the data
+ * Moving a Bucket to another project or environment replaces it, and the old
+ * one is deleted with its objects. `RemovalPolicy.protect()` (from
+ * `alchemy/RemovalPolicy`) fails any plan that would replace or delete it.
+ * `RemovalPolicy.retain()` keeps the bucket on Railway when the stack stops
+ * managing it.
+ *
+ * **Example:** Protect it in production
+ * ```typescript
+ * const data = yield* Railway.Bucket("Data", { project: site }).pipe(
+ *   RemovalPolicy.protect(stack.stage === "prod"),
+ * );
+ * ```
+ *
+ * **Example:** Keep it when it leaves the stack
+ * ```typescript
+ * const data = yield* Railway.Bucket("Data", { project: site }).pipe(
+ *   RemovalPolicy.retain(),
+ * );
  * ```
  *
  * ### Module-scope declarations
@@ -313,7 +377,52 @@ export const Bucket: typeof BucketResource = Object.assign(
 export class BucketNotCreated extends Data.TaggedError("Railway.BucketNotCreated")<{
   resourceName: string;
   projectId: string;
-}> {}
+}> {
+  override get message(): string {
+    return `Railway did not return a bucket named "${this.resourceName}" in project ${this.projectId} after creating it.`;
+  }
+}
+
+/** Railway did not return S3 credentials for a Bucket after deploying it. */
+export class BucketCredentialsMissing extends Data.TaggedError("Railway.BucketCredentialsMissing")<{
+  /** Railway bucket id. */
+  bucketId: string;
+  /** Environment the bucket instance lives in. */
+  environmentId: string;
+  /** Railway project id. */
+  projectId: string;
+}> {
+  override get message(): string {
+    return `Railway did not return S3 credentials for bucket ${this.bucketId} in environment ${this.environmentId} (project ${this.projectId}).`;
+  }
+}
+
+/**
+ * A region change on a Bucket. Railway cannot move a bucket, and replacing it
+ * would delete its objects.
+ */
+export class BucketRegionImmutable extends Data.TaggedError("Railway.BucketRegionImmutable")<{
+  /** Railway bucket id. */
+  bucketId: string;
+  /** Region the bucket is in. */
+  region: string;
+  /** Region the props ask for. */
+  requested: string;
+}> {
+  override get message(): string {
+    return `Railway cannot move bucket ${this.bucketId} from region "${this.region}" to "${this.requested}", and replacing it would delete its objects. Keep region "${this.region}", or create a new Bucket in "${this.requested}" and copy the objects across.`;
+  }
+}
+
+/** A Bucket region Railway does not offer; see {@link BUCKET_REGIONS}. */
+export class BucketRegionInvalid extends Data.TaggedError("Railway.BucketRegionInvalid")<{
+  /** Region the props ask for. */
+  region: string;
+}> {
+  override get message(): string {
+    return `Invalid Railway bucket region "${this.region}". Valid regions: ${BUCKET_REGIONS.join(", ")}.`;
+  }
+}
 
 export class BucketProjectRequired extends Data.TaggedError("Railway.BucketProjectRequired")<{
   message: string;
@@ -323,38 +432,13 @@ export class BucketEnvironmentRequired extends Data.TaggedError(
   "Railway.BucketEnvironmentRequired",
 )<{ message: string }> {}
 
-class BucketCredentialsPending extends Data.TaggedError("Railway.BucketCredentialsPending")<{
-  bucketId: string;
-}> {}
-
-class BucketDeployPending extends Data.TaggedError("Railway.BucketDeployPending")<{
-  bucketId: string;
-}> {}
-
-type BucketInstanceConfig = {
-  region?: string | null;
-  isDeleted?: boolean | null;
-  isCreated?: boolean | null;
+const redact = (
+  value: string | Redacted.Redacted<string> | undefined,
+): Redacted.Redacted<string> | undefined => {
+  if (value === undefined) return undefined;
+  const secret = typeof value === "string" ? Redacted.make(value) : value;
+  return Redacted.value(secret).length > 0 ? secret : undefined;
 };
-
-type EnvironmentConfigShape = { buckets?: Record<string, BucketInstanceConfig | null> | null };
-
-const projectIdOf = (value: unknown): string | undefined => {
-  if (value === null || typeof value !== "object") return undefined;
-  const rec = value as { projectId?: unknown };
-  return typeof rec.projectId === "string" && rec.projectId.length > 0 ? rec.projectId : undefined;
-};
-
-const environmentIdOf = (value: unknown): string | undefined => {
-  if (value === null || typeof value !== "object") return undefined;
-  const rec = value as { environmentId?: unknown };
-  return typeof rec.environmentId === "string" && rec.environmentId.length > 0
-    ? rec.environmentId
-    : undefined;
-};
-
-const redact = (value: string | undefined): Redacted.Redacted<string> | undefined =>
-  value !== undefined && value.length > 0 ? Redacted.make(value) : undefined;
 
 /** Railway marks `secretAccessKey` sensitive, so it already arrives `Redacted`. */
 const nonEmpty = (
@@ -366,17 +450,6 @@ const keepSecret = (
   next: Redacted.Redacted<string> | undefined,
   previous: Redacted.Redacted<string> | undefined,
 ): Redacted.Redacted<string> | undefined => next ?? previous;
-
-const parseEnvironmentConfig = (value: unknown): EnvironmentConfigShape => {
-  if (value === null || typeof value !== "object" || Array.isArray(value)) {
-    return {};
-  }
-  const buckets = (value as { buckets?: unknown }).buckets;
-  if (buckets === null || typeof buckets !== "object" || Array.isArray(buckets)) {
-    return {};
-  }
-  return { buckets: buckets as Record<string, BucketInstanceConfig | null> };
-};
 
 const instanceOf = (
   config: EnvironmentConfigShape,
@@ -416,7 +489,6 @@ const toAttrs = (
     extra.previous?.secretAccessKey,
   ),
   createdAt: bucket.createdAt,
-  updatedAt: bucket.updatedAt,
 });
 
 const resolveName = (id: string, name: string | undefined, existing?: string) =>
@@ -434,88 +506,161 @@ const listProjectBuckets = (projectId: string) =>
 const findInProject = (projectId: string, match: (bucket: CloudBucket) => boolean) =>
   listProjectBuckets(projectId).pipe(Effect.map((buckets) => buckets.find(match)));
 
-const getEnvironmentConfig = (environmentId: string, projectId: string) =>
-  readEnvironmentConfig({ id: environmentId, projectId }).pipe(
+const getEnvironmentConfig = (
+  environmentId: string,
+  projectId: string,
+  options?: { readonly retryNotFound?: boolean },
+) => {
+  const read = readEnvironmentConfig({ id: environmentId, projectId }).pipe(
     Effect.map((env) => parseEnvironmentConfig(env.config)),
-    Effect.retry({
-      while: (e) => e._tag === "RailwayNotFound",
-      times: 8,
-      schedule: Schedule.spaced("1 second"),
-    }),
+  );
+  const retried =
+    options?.retryNotFound === false
+      ? read
+      : read.pipe(
+          Effect.retry({
+            while: (e) => e._tag === "RailwayNotFound",
+            times: 6,
+            schedule: Schedule.spaced("2 seconds"),
+          }),
+        );
+  return retried.pipe(
     Effect.catchTag("RailwayNotFound", () => Effect.succeed({} as EnvironmentConfigShape)),
   );
+};
 
-const _environmentIdsOf = (project: { projectId: string; environmentId: string }) =>
-  Query.items(
-    Railway.environments({ projectId: project.projectId, first: 50 }).pipe(
-      Query.map((env) => ({ id: env.id, deletedAt: env.deletedAt })),
-    ),
-  ).pipe(
-    Stream.filter((env) => env.deletedAt == null),
-    Stream.map((env) => env.id),
-    Stream.runCollect,
-    Effect.map((ids) => {
-      const set = new Set(Array.from(ids));
-      if (project.environmentId.length > 0) {
-        set.add(project.environmentId);
-      }
-      return Array.from(set);
-    }),
-    Effect.catchTag("RailwayNotFound", () =>
-      Effect.succeed(project.environmentId.length > 0 ? [project.environmentId] : []),
-    ),
-  );
-
-const commitBucketPatch = (input: {
-  environmentId: string;
-  commitMessage: string;
-  patch: Record<string, unknown>;
-}) =>
-  withEnvironmentConfigLock(
-    input.environmentId,
-    environmentPatchCommit({
-      environmentId: input.environmentId,
-      commitMessage: input.commitMessage,
-      patch: input.patch,
-    }),
-  );
-
-const ensureDeployed = Effect.fn(function* (input: {
+const deployOnce = Effect.fn(function* (input: {
   bucketId: string;
   environmentId: string;
   projectId: string;
   region: string;
   name: string;
+  checkFirst?: boolean;
 }) {
-  const config = yield* getEnvironmentConfig(input.environmentId, input.projectId);
-  if (isDeployed(config, input.bucketId)) {
-    return instanceOf(config, input.bucketId);
+  if (input.checkFirst === true) {
+    const config = yield* getEnvironmentConfig(input.environmentId, input.projectId, {
+      retryNotFound: false,
+    });
+    if (isDeployed(config, input.bucketId)) {
+      return instanceOf(config, input.bucketId);
+    }
   }
-  yield* commitBucketPatch({
-    environmentId: input.environmentId,
-    commitMessage: `Alchemy: create bucket ${input.name}`,
-    patch: { buckets: { [input.bucketId]: { region: input.region, isCreated: true } } },
-  }).pipe(
+  yield* withEnvironmentConfigLock(
+    input.environmentId,
+    environmentPatchCommit({
+      environmentId: input.environmentId,
+      commitMessage: `Alchemy: create bucket ${input.name}`,
+      patch: { buckets: { [input.bucketId]: { region: input.region, isCreated: true } } },
+    }),
+  ).pipe(
     Effect.retry({
       while: (e) => e._tag === "RailwayNotFound",
-      times: 8,
-      schedule: Schedule.spaced("1 second"),
+      times: 6,
+      schedule: Schedule.spaced("2 seconds"),
     }),
   );
-  const synced = yield* getEnvironmentConfig(input.environmentId, input.projectId).pipe(
-    Effect.flatMap((next) => {
-      if (!isDeployed(next, input.bucketId)) {
-        return Effect.fail(new BucketDeployPending({ bucketId: input.bucketId }));
-      }
-      return Effect.succeed(instanceOf(next, input.bucketId));
-    }),
-    Effect.retry({
-      while: (e) => e._tag === "Railway.BucketDeployPending",
-      times: 8,
-      schedule: Schedule.spaced("1 second"),
+  return yield* getEnvironmentConfig(input.environmentId, input.projectId, {
+    retryNotFound: false,
+  }).pipe(
+    Effect.map((next) =>
+      isDeployed(next, input.bucketId) ? instanceOf(next, input.bucketId) : undefined,
+    ),
+    Effect.repeat({
+      schedule: Schedule.spaced("3 seconds"),
+      until: (instance) => instance !== undefined,
+      times: 4,
     }),
   );
-  return synced;
+});
+
+const ensureDeployed = (input: {
+  bucketId: string;
+  environmentId: string;
+  projectId: string;
+  region: string;
+  name: string;
+}) =>
+  Effect.suspend(() => {
+    let attempt = 0;
+    return Effect.suspend(() => deployOnce({ ...input, checkFirst: attempt++ > 0 })).pipe(
+      Effect.repeat({
+        until: (instance) => instance !== undefined,
+        times: 3,
+      }),
+      Effect.filterOrFail(
+        (instance): instance is BucketInstanceConfig => instance !== undefined,
+        () => new BucketNotCreated({ resourceName: input.name, projectId: input.projectId }),
+      ),
+    );
+  });
+
+/**
+ * Whether `bucketId` is still deployed in another live environment of `projectId`.
+ * An environment whose config cannot be read counts as holding the bucket so a
+ * live bucket in another environment is never silently renamed or hijacked.
+ */
+const deployedInOtherEnvironment = Effect.fn(function* (input: {
+  readonly bucketId: string;
+  readonly environmentId: string;
+  readonly projectId: string;
+}) {
+  const environments = yield* projectEnvironments(input.projectId, (environment) => ({
+    id: environment.id,
+    deletedAt: environment.deletedAt,
+  })).pipe(Effect.catchTag("RailwayNotFound", () => Effect.succeed([])));
+  const others = environments.filter(
+    (environment) => environment.deletedAt == null && environment.id !== input.environmentId,
+  );
+  if (others.length === 0) return false;
+  const held = yield* Effect.forEach(
+    others,
+    (environment) =>
+      getEnvironmentConfig(environment.id, input.projectId, { retryNotFound: false }).pipe(
+        Effect.map((config) => isDeployed(config, input.bucketId)),
+        Effect.catchTag("RailwayForbidden", () => Effect.succeed(true)),
+      ),
+    { concurrency: 4 },
+  );
+  return held.some(Boolean);
+});
+
+/**
+ * A bucket deleted from its environment keeps its project row and name but
+ * ignores later deploys, so rename the dead row and create the bucket again.
+ * Refuses without renaming if the bucket is still live in another environment.
+ */
+const replaceDeletedBucket = Effect.fn(function* (
+  deleted: CloudBucket,
+  input: {
+    environmentId: string;
+    projectId: string;
+    region: string;
+    name: string;
+    logicalId: string;
+    onCreated?: (bucketId: string) => void;
+  },
+) {
+  if (
+    yield* deployedInOtherEnvironment({
+      bucketId: deleted.id,
+      environmentId: input.environmentId,
+      projectId: input.projectId,
+    })
+  ) {
+    return yield* refuseRacedCreate(deleted, {
+      name: input.name,
+      resourceType: "Railway.Bucket",
+      logicalId: input.logicalId,
+    });
+  }
+  yield* bucketUpdate(deleted.id, `deleted-${deleted.id.slice(0, 8)}`);
+  let made = yield* bucketCreate({ projectId: input.projectId, name: input.name });
+  input.onCreated?.(made.id);
+  if (made.name !== input.name) {
+    made = yield* bucketUpdate(made.id, input.name);
+  }
+  const deployed = yield* ensureDeployed({ bucketId: made.id, ...input });
+  return { bucket: made, deployed };
 });
 
 const fetchCredentials = (input: { bucketId: string; environmentId: string; projectId: string }) =>
@@ -524,35 +669,34 @@ const fetchCredentials = (input: { bucketId: string; environmentId: string; proj
     environmentId: input.environmentId,
     projectId: input.projectId,
   }).pipe(
-    Effect.flatMap((items) => {
-      const first = items[0];
-      if (first === undefined) {
-        return Effect.fail(new BucketCredentialsPending({ bucketId: input.bucketId }));
-      }
-      return Effect.succeed(first);
-    }),
-    Effect.catchTag(["RailwayNotFound", "RailwayBucketCredentialsNotReady"], () =>
-      Effect.fail(new BucketCredentialsPending({ bucketId: input.bucketId })),
+    Effect.map((items) => items[0]),
+    Effect.catchTag(
+      ["RailwayNotFound", "RailwayBucketCredentialsNotReady"],
+      () => Effect.undefined,
     ),
-    Effect.retry({
-      while: (e) => e._tag === "Railway.BucketCredentialsPending",
+    Effect.repeat({
+      schedule: Schedule.spaced("3 seconds"),
+      until: (credentials) => credentials !== undefined,
       times: 4,
-      schedule: Schedule.spaced("2 seconds"),
     }),
+    Effect.filterOrFail(
+      (credentials): credentials is BucketS3CredentialsResultItem => credentials !== undefined,
+      () =>
+        new BucketCredentialsMissing({
+          bucketId: input.bucketId,
+          environmentId: input.environmentId,
+          projectId: input.projectId,
+        }),
+    ),
   );
 
 const waitUntilGone = (input: { bucketId: string; projectId: string; environmentId: string }) =>
-  getEnvironmentConfig(input.environmentId, input.projectId).pipe(
-    Effect.flatMap((config) =>
-      !isDeployed(config, input.bucketId)
-        ? Effect.void
-        : Effect.fail(new BucketDeployPending({ bucketId: input.bucketId })),
+  waitUntilDeleted(
+    "Bucket",
+    input.bucketId,
+    getEnvironmentConfig(input.environmentId, input.projectId, { retryNotFound: false }).pipe(
+      Effect.map((config) => !isDeployed(config, input.bucketId)),
     ),
-    Effect.retry({
-      schedule: Schedule.spaced("1 second"),
-      while: (error) => error._tag === "Railway.BucketDeployPending",
-      times: 8,
-    }),
   );
 
 /**
@@ -579,15 +723,15 @@ const readBucketAttributes = Effect.fn(function* ({
   if (projectId === undefined) return undefined;
 
   const found =
-    (output?.bucketId !== undefined && output.bucketId.length > 0
+    output?.bucketId !== undefined && output.bucketId.length > 0
       ? yield* findInProject(projectId, (bucket) => bucket.id === output.bucketId)
-      : undefined) ?? (yield* findInProject(projectId, (bucket) => bucket.name === name));
+      : yield* findInProject(projectId, (bucket) => bucket.name === name);
   if (found === undefined) return undefined;
 
   const envId = environmentId ?? output?.environmentId ?? "";
   const config =
     envId.length > 0
-      ? yield* getEnvironmentConfig(envId, projectId)
+      ? yield* getEnvironmentConfig(envId, projectId, { retryNotFound: false })
       : ({} as EnvironmentConfigShape);
   if (envId.length > 0 && !isDeployed(config, found.id)) {
     return undefined;
@@ -598,7 +742,9 @@ const readBucketAttributes = Effect.fn(function* ({
     previous: output,
   });
   if (output !== undefined) return attrs;
-  return matchesAlchemyPhysicalName(found.name) ? attrs : Unowned(attrs);
+  return olds?.name === undefined && matchesAlchemyPhysicalName(found.name)
+    ? attrs
+    : Unowned(attrs);
 });
 
 export const BucketProvider = () =>
@@ -606,17 +752,36 @@ export const BucketProvider = () =>
     stables: ["bucketId", "projectId", "environmentId", "createdAt"],
     nuke: { dependsOn: ["Railway.Project"] },
 
-    diff: Effect.fn(function* ({ news, output }) {
-      if (news === undefined || !isResolved(news)) return undefined;
-      if (output === undefined) return undefined;
-      const nextProject = projectIdOf(news.project);
-      const projectChanged = nextProject !== undefined && nextProject !== output.projectId;
-      const nextEnv = environmentIdOf(news.environment);
-      const environmentChanged = nextEnv !== undefined && nextEnv !== output.environmentId;
-      const desiredRegion = news.region ?? DEFAULT_BUCKET_REGION;
-      const regionChanged = output.region !== undefined && desiredRegion !== output.region;
-      if (projectChanged || environmentChanged || regionChanged) {
+    diff: Effect.fn(function* ({ news, olds, output }) {
+      if (news === undefined || output === undefined) return undefined;
+      if (placementChanged(news, output)) {
         return { action: "replace" as const };
+      }
+      const newsRegion = "region" in news ? news.region : undefined;
+      const requestedRegion =
+        newsRegion !== undefined
+          ? isResolved(newsRegion)
+            ? newsRegion
+            : undefined
+          : olds?.region !== undefined
+            ? DEFAULT_BUCKET_REGION
+            : undefined;
+      if (
+        requestedRegion !== undefined &&
+        !(BUCKET_REGIONS as ReadonlyArray<string>).includes(requestedRegion)
+      ) {
+        return yield* new BucketRegionInvalid({ region: requestedRegion });
+      }
+      if (
+        output.region !== undefined &&
+        requestedRegion !== undefined &&
+        requestedRegion !== output.region
+      ) {
+        return yield* new BucketRegionImmutable({
+          bucketId: output.bucketId,
+          region: output.region,
+          requested: requestedRegion,
+        });
       }
       return undefined;
     }),
@@ -645,45 +810,41 @@ export const BucketProvider = () =>
 
     read: readBucketAttributes,
 
-    list: Effect.fn(function* () {
-      const projects = yield* ownedProjects();
-      const rows = yield* Effect.forEach(projects, (project) =>
-        Effect.gen(function* () {
-          const envIds = yield* projectEnvironmentIds(project);
-          const buckets = yield* listProjectBuckets(project.projectId);
-          const nested = yield* Effect.forEach(envIds, (environmentId) =>
-            getEnvironmentConfig(environmentId, project.projectId).pipe(
-              Effect.map((config) =>
-                buckets
-                  .filter(
-                    (bucket) =>
-                      matchesAlchemyPhysicalName(bucket.name) && isDeployed(config, bucket.id),
-                  )
-                  .map((bucket) =>
-                    toAttrs(bucket, {
-                      environmentId,
-                      region: instanceOf(config, bucket.id)?.region ?? undefined,
-                    }),
-                  ),
+    list: () =>
+      listInOwnedProjects(
+        "bucket",
+        ({ project, environmentIds, owns }) =>
+          Effect.gen(function* () {
+            const buckets = (yield* listProjectBuckets(project.projectId)).filter((bucket) =>
+              owns("bucket", bucket),
+            );
+            if (buckets.length === 0) return [];
+            const nested = yield* Effect.forEach(environmentIds, (environmentId) =>
+              getEnvironmentConfig(environmentId, project.projectId, {
+                retryNotFound: false,
+              }).pipe(
+                Effect.map((config) =>
+                  buckets
+                    .filter(
+                      (bucket) =>
+                        owns("bucket", bucket, environmentId) && isDeployed(config, bucket.id),
+                    )
+                    .map((bucket) =>
+                      toAttrs(bucket, {
+                        environmentId,
+                        region: instanceOf(config, bucket.id)?.region ?? undefined,
+                      }),
+                    ),
+                ),
               ),
-            ),
-          );
-          return nested.flat();
-        }),
-      );
-      const seen = new Set<string>();
-      const unique: Bucket["Attributes"][] = [];
-      for (const row of rows.flat()) {
-        const key = `${row.bucketId}:${row.environmentId}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        unique.push(row);
-      }
-      return unique;
-    }),
+            );
+            return nested.flat();
+          }),
+        (row) => `${row.bucketId}:${row.environmentId}`,
+      ),
 
-    reconcile: Effect.fn(function* ({ id, news, output }) {
-      const props = news ?? ({} as BucketProps);
+    reconcile: Effect.fn(function* ({ id, fqn, news, olds, output }) {
+      const props = news;
       const projectId = projectIdOf(props.project) ?? output?.projectId;
       if (projectId === undefined) {
         return yield* new BucketProjectRequired({
@@ -700,57 +861,171 @@ export const BucketProvider = () =>
             "Bucket requires a Railway environment (pass environment or a Project with environmentId)",
         });
       }
+      if (
+        props.region !== undefined &&
+        !(BUCKET_REGIONS as ReadonlyArray<string>).includes(props.region)
+      ) {
+        return yield* new BucketRegionInvalid({ region: props.region });
+      }
       const name = yield* resolveName(id, props.name, output?.name);
       const region = props.region ?? output?.region ?? DEFAULT_BUCKET_REGION;
 
-      let current =
-        output?.bucketId !== undefined && output.bucketId.length > 0
-          ? yield* findInProject(projectId, (bucket) => bucket.id === output.bucketId)
-          : undefined;
-      if (current === undefined) {
-        current = yield* findInProject(projectId, (bucket) => bucket.name === name);
+      const hadRecordedBucket = output?.bucketId !== undefined && output.bucketId.length > 0;
+      let observedConfig: EnvironmentConfigShape | undefined;
+      const gateColdBucket = (found: CloudBucket) =>
+        Effect.gen(function* () {
+          const config = yield* getEnvironmentConfig(environmentId, projectId);
+          observedConfig = config;
+          const liveHere = isDeployed(config, found.id);
+          const liveElsewhere =
+            !liveHere &&
+            (yield* deployedInOtherEnvironment({
+              bucketId: found.id,
+              environmentId,
+              projectId,
+            }));
+          if (!liveHere && !liveElsewhere) return found;
+          return yield* resolveRacedCreate(found, {
+            name,
+            fqn,
+            generated: props.name === undefined && matchesAlchemyPhysicalName(found.name),
+            resourceType: "Railway.Bucket",
+            logicalId: id,
+          });
+        });
+
+      let current: CloudBucket | undefined;
+      if (hadRecordedBucket) {
+        current = yield* findInProject(projectId, (bucket) => bucket.id === output!.bucketId);
+      } else {
+        const byName = yield* findInProject(projectId, (bucket) => bucket.name === name);
+        current = byName === undefined ? undefined : yield* gateColdBucket(byName);
       }
 
+      let createdNow = false;
       if (current === undefined) {
-        const created = yield* bucketCreate({ projectId, name }).pipe(
+        current = yield* bucketCreate({ projectId, name }).pipe(
           Effect.retry({
             while: (e) => e._tag === "RailwayNotFound",
-            times: 8,
-            schedule: Schedule.spaced("1 second"),
+            times: 6,
+            schedule: Schedule.spaced("2 seconds"),
           }),
-          Effect.catchTag("RailwayValidationError", () => Effect.undefined),
+          Effect.tap(() =>
+            Effect.sync(() => {
+              createdNow = true;
+            }),
+          ),
+          Effect.catchTag("RailwayValidationError", (error) =>
+            findInProject(projectId, (bucket) => bucket.name === name).pipe(
+              Effect.flatMap((found) =>
+                found !== undefined ? gateColdBucket(found) : Effect.fail(error),
+              ),
+            ),
+          ),
         );
-        current = created ?? (yield* findInProject(projectId, (bucket) => bucket.name === name));
       }
 
       if (current === undefined) {
         return yield* new BucketNotCreated({ resourceName: name, projectId });
       }
 
-      if (current.name !== name) {
-        current = yield* bucketUpdate(current.id, name);
-      }
-
-      const deployed = yield* ensureDeployed({
-        bucketId: current.id,
+      const target = {
         environmentId,
         projectId,
         region,
         name,
-      });
+        logicalId: id,
+        onCreated: (bucketId: string) => {
+          deployedBucketId = bucketId;
+        },
+      };
+      let bucket: CloudBucket = current;
+      let deployedBucketId: string | undefined;
+      return yield* Effect.gen(function* () {
+        let deployed: ReturnType<typeof instanceOf>;
+        if (createdNow) {
+          if (bucket.name !== name) {
+            bucket = yield* bucketUpdate(bucket.id, name);
+          }
+          deployedBucketId = bucket.id;
+          deployed = yield* ensureDeployed({ bucketId: bucket.id, ...target });
+        } else {
+          const existing: CloudBucket = bucket;
+          const config = observedConfig ?? (yield* getEnvironmentConfig(environmentId, projectId));
+          let outcome: { bucket: CloudBucket; deployed: BucketInstanceConfig | undefined };
+          if (config.buckets?.[existing.id]?.isDeleted === true) {
+            outcome = yield* replaceDeletedBucket(existing, target);
+            deployedBucketId = outcome.bucket.id;
+          } else if (isDeployed(config, existing.id)) {
+            const existingInstance = instanceOf(config, existing.id);
+            const observedRegion = existingInstance?.region ?? output?.region;
+            const requestedRegion =
+              props.region ?? (olds?.region !== undefined ? DEFAULT_BUCKET_REGION : undefined);
+            if (
+              observedRegion !== undefined &&
+              requestedRegion !== undefined &&
+              requestedRegion !== observedRegion
+            ) {
+              return yield* new BucketRegionImmutable({
+                bucketId: existing.id,
+                region: observedRegion,
+                requested: requestedRegion,
+              });
+            }
+            const renamed =
+              existing.name !== name ? yield* bucketUpdate(existing.id, name) : existing;
+            outcome = { bucket: renamed, deployed: existingInstance };
+          } else {
+            const renamed =
+              existing.name !== name ? yield* bucketUpdate(existing.id, name) : existing;
+            deployedBucketId = renamed.id;
+            outcome = yield* deployOnce({ bucketId: renamed.id, ...target }).pipe(
+              Effect.flatMap((instance) =>
+                instance !== undefined
+                  ? Effect.succeed({ bucket: renamed, deployed: instance })
+                  : replaceDeletedBucket(renamed, target),
+              ),
+            );
+            deployedBucketId = outcome.bucket.id;
+          }
+          bucket = outcome.bucket;
+          deployed = outcome.deployed;
+        }
 
-      const credentials = yield* fetchCredentials({
-        bucketId: current.id,
-        environmentId,
-        projectId,
-      });
+        const credentials = yield* fetchCredentials({
+          bucketId: bucket.id,
+          environmentId,
+          projectId,
+        });
 
-      return toAttrs(current, {
-        environmentId,
-        region: deployed?.region ?? region,
-        credentials,
-        previous: output,
-      });
+        return toAttrs(bucket, {
+          environmentId,
+          region: deployed?.region ?? region,
+          credentials,
+          previous: output,
+        });
+      }).pipe(
+        Effect.onExit((exit) => {
+          const orphanId = deployedBucketId;
+          return Exit.isSuccess(exit) || orphanId === undefined
+            ? Effect.void
+            : Effect.uninterruptible(
+                withEnvironmentConfigLock(
+                  environmentId,
+                  environmentPatchCommit({
+                    environmentId,
+                    commitMessage: `Alchemy: delete bucket ${name}`,
+                    patch: { buckets: { [orphanId]: { isDeleted: true } } },
+                  }),
+                ).pipe(
+                  Effect.catchTag("RailwayNotFound", () => Effect.void),
+                  Effect.catchCause((cause) =>
+                    Effect.logWarning(`Failed to delete orphan Railway bucket ${orphanId}`, cause),
+                  ),
+                ),
+              );
+        }),
+      );
     }),
 
     delete: Effect.fn(function* ({ output }) {
@@ -758,11 +1033,14 @@ export const BucketProvider = () =>
       const environmentId = output.environmentId;
       const projectId = output.projectId;
       if (bucketId.length === 0 || environmentId.length === 0) return;
-      yield* commitBucketPatch({
+      yield* withEnvironmentConfigLock(
         environmentId,
-        commitMessage: `Alchemy: delete bucket ${output.name}`,
-        patch: { buckets: { [bucketId]: { isDeleted: true } } },
-      }).pipe(Effect.catchTag("RailwayNotFound", () => Effect.void));
+        environmentPatchCommit({
+          environmentId,
+          commitMessage: `Alchemy: delete bucket ${output.name}`,
+          patch: { buckets: { [bucketId]: { isDeleted: true } } },
+        }),
+      ).pipe(Effect.catchTag("RailwayNotFound", () => Effect.void));
       if (projectId.length > 0) {
         yield* waitUntilGone({ bucketId, projectId, environmentId });
       }

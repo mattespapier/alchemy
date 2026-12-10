@@ -11,6 +11,7 @@ export {
   type LoginSessionCode,
 } from "./LoginSession.ts";
 export * from "./Bucket.ts";
+export { RailwayS3CredentialsMissing } from "./BucketBinding.ts";
 export * from "./Catalog.ts";
 export * from "./CloudAgent.ts";
 export * from "./DeleteObject.ts";

@@ -75,7 +75,8 @@ const data = yield* Railway.Bucket("Data", {
 });
 ```
 
-Default is `sjc`. Changing `region` replaces the Bucket.
+Default is `sjc`. A Bucket cannot change region: the deploy fails with
+`Railway.BucketRegionImmutable`.
 
 | Code | Location |
 | --- | --- |

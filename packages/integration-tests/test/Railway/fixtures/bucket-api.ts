@@ -3,7 +3,7 @@ import * as Effect from "effect/Effect";
 import { HttpServerRequest } from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Stream from "effect/Stream";
-import { Partition, Site } from "./suite-env.ts";
+import { Site } from "./bindings-shared.ts";
 
 export { Site };
 
@@ -13,40 +13,42 @@ export const OBJECT_BODY = "hello-from-railway";
 
 export const Data = Railway.Bucket("Data", {
   project: Site,
-  environment: Partition,
+});
+
+export const Spare = Railway.Bucket("Spare", {
+  project: Site,
 });
 
 /**
  * HTTP Service that puts and gets an object on a Railway bucket via
- * the S3 API.
+ * the S3 API. It also drives the other S3 bindings against `Data`, and the
+ * put, list and delete bindings against `Spare`. Only the
+ * bindings put the buckets' settings on the Service. Each route takes the
+ * object key as `?key=`.
  */
 export default class BucketApi extends Railway.Service<BucketApi>()(
   "BucketApi",
-  Effect.gen(function* () {
-    const bucket = yield* Data;
-    return {
-      project: Site,
-      environment: Partition,
-      main: import.meta.url,
-      port: BUCKET_PORT,
-      env: {
-        BUCKET_NAME: bucket.s3BucketName,
-        AWS_ACCESS_KEY_ID: bucket.accessKeyId,
-        AWS_SECRET_ACCESS_KEY: bucket.secretAccessKey,
-        AWS_ENDPOINT_URL_S3: bucket.endpoint,
-        AWS_ENDPOINT_URL: bucket.endpoint,
-        AWS_REGION: bucket.s3Region,
-      },
-    };
-  }),
+  {
+    project: Site,
+    main: import.meta.url,
+    port: BUCKET_PORT,
+  },
   Effect.gen(function* () {
     const putObject = yield* Railway.PutObject(Data);
     const getObject = yield* Railway.GetObject(Data);
+    const headObject = yield* Railway.HeadObject(Data);
+    const listObjects = yield* Railway.ListObjectsV2(Data);
+    const deleteObject = yield* Railway.DeleteObject(Data);
+    const putSpare = yield* Railway.PutObject(Spare);
+    const listSpare = yield* Railway.ListObjectsV2(Spare);
+    const deleteSpare = yield* Railway.DeleteObject(Spare);
 
     return {
       fetch: Effect.gen(function* () {
         const request = yield* HttpServerRequest;
-        const path = new URL(request.url, "http://service").pathname;
+        const url = new URL(request.url, "http://service");
+        const path = url.pathname;
+        const Key = url.searchParams.get("key") ?? OBJECT_KEY;
 
         if (path === "/health") {
           return yield* HttpServerResponse.json({ ok: true });
@@ -54,21 +56,53 @@ export default class BucketApi extends Railway.Service<BucketApi>()(
 
         if (path === "/put") {
           yield* putObject({
-            Key: OBJECT_KEY,
+            Key,
             Body: OBJECT_BODY,
             ContentType: "text/plain",
           });
-          return yield* HttpServerResponse.json({ ok: true, key: OBJECT_KEY });
+          return yield* HttpServerResponse.json({ ok: true, key: Key });
         }
 
         if (path === "/get") {
-          const obj = yield* getObject({ Key: OBJECT_KEY });
+          const obj = yield* getObject({ Key });
           const text =
             obj.Body === undefined ? "" : yield* Stream.mkString(Stream.decodeText(obj.Body));
           return yield* HttpServerResponse.json({
             ok: text === OBJECT_BODY,
             text,
           });
+        }
+
+        if (path === "/head") {
+          const head = yield* headObject({ Key });
+          return yield* HttpServerResponse.json({ ok: true, size: head.ContentLength });
+        }
+
+        if (path === "/list") {
+          const listed = yield* listObjects({ Prefix: Key });
+          const keys = (listed.Contents ?? []).map((item) => item.Key);
+          return yield* HttpServerResponse.json({ ok: true, keys });
+        }
+
+        if (path === "/delete") {
+          yield* deleteObject({ Key });
+          return yield* HttpServerResponse.json({ ok: true });
+        }
+
+        if (path === "/spare/put") {
+          yield* putSpare({ Key, Body: OBJECT_BODY, ContentType: "text/plain" });
+          return yield* HttpServerResponse.json({ ok: true, key: Key });
+        }
+
+        if (path === "/spare/list") {
+          const listed = yield* listSpare({ Prefix: Key });
+          const keys = (listed.Contents ?? []).map((item) => item.Key);
+          return yield* HttpServerResponse.json({ ok: true, keys });
+        }
+
+        if (path === "/spare/delete") {
+          yield* deleteSpare({ Key });
+          return yield* HttpServerResponse.json({ ok: true });
         }
 
         return yield* HttpServerResponse.json({ ok: false }, { status: 404 });
@@ -78,5 +112,13 @@ export default class BucketApi extends Railway.Service<BucketApi>()(
         ),
       ),
     };
-  }).pipe(Effect.provide([Railway.PutObjectHttp, Railway.GetObjectHttp])),
+  }).pipe(
+    Effect.provide([
+      Railway.PutObjectHttp,
+      Railway.GetObjectHttp,
+      Railway.HeadObjectHttp,
+      Railway.ListObjectsV2Http,
+      Railway.DeleteObjectHttp,
+    ]),
+  ),
 ) {}
