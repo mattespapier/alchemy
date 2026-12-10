@@ -294,5 +294,80 @@ describe(
         expect(removedEnvPlan.resources.Tpl?.action).toBe("replace");
       }),
     );
+
+    test(
+      "UsageLimit.diff plans delete-first replace when clearing explicit workspace or project scope",
+      Effect.gen(function* () {
+        yield* seedStack(TEST_STACK, {
+          SpendCap: createdRow(
+            "SpendCap",
+            "Railway.UsageLimit",
+            {
+              workspace: { workspaceId: "ws-explicit" },
+              limit: 100,
+            },
+            {
+              usageLimitId: "lim-1",
+              customerId: "cust-1",
+              workspaceId: "ws-explicit",
+              projectId: undefined,
+              softLimitDollars: 100,
+              hardLimitDollars: undefined,
+            },
+          ),
+        });
+
+        const clearScopePlan = yield* runPlan(
+          TEST_STACK,
+          Railway.UsageLimit("SpendCap", {
+            limit: 100,
+          }),
+        );
+        expect(clearScopePlan.resources.SpendCap?.action).toBe("replace");
+        if (clearScopePlan.resources.SpendCap?.action === "replace") {
+          expect(clearScopePlan.resources.SpendCap.deleteFirst).toBe(true);
+        }
+      }),
+    );
+
+    test(
+      "UsageLimit.diff does not plan replace on an in-place Project update",
+      Effect.gen(function* () {
+        yield* seedStack(TEST_STACK, {
+          Project: projectSeed("before"),
+          SpendCap: createdRow(
+            "SpendCap",
+            "Railway.UsageLimit",
+            {
+              project: { projectId: "proj-1", workspaceId: "ws-1" },
+              limit: 100,
+            },
+            {
+              usageLimitId: "lim-1",
+              customerId: "cust-1",
+              workspaceId: "ws-1",
+              projectId: "proj-1",
+              softLimitDollars: 100,
+              hardLimitDollars: undefined,
+            },
+          ),
+        });
+
+        const plan = yield* runPlan(
+          TEST_STACK,
+          Effect.gen(function* () {
+            const project = yield* Railway.Project("Project", {
+              description: "after",
+            });
+            yield* Railway.UsageLimit("SpendCap", {
+              project,
+              limit: 100,
+            });
+          }),
+        );
+        expect(plan.resources.Project?.action).toBe("update");
+        expect(plan.resources.SpendCap?.action).not.toBe("replace");
+      }),
+    );
   },
 );

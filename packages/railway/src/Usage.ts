@@ -8,13 +8,16 @@ import {
   type UsageLimit as RailwayUsageLimit,
   type UsageLimitSetInput,
 } from "@distilled.cloud/railway";
+import { OwnedBySomeoneElse, Unowned } from "alchemy/AdoptPolicy";
 import { isResolved } from "alchemy/Diff";
+import * as Output from "alchemy/Output";
 import * as Provider from "alchemy/Provider";
 import { Resource } from "alchemy/Resource";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import { RailwayEnvironment, resolveWorkspace } from "./Environment.ts";
 import { waitUntilDeleted } from "./GraphQL.ts";
+import { resolveAdopt } from "./internal/racedCreate.ts";
 import type { Providers } from "./Providers.ts";
 
 const usageFields = <E>(row: Query<AggregatedUsage, E>) => ({
@@ -45,7 +48,6 @@ const limitFields = <E>(limit: Query<RailwayUsageLimit, E>) => ({
   customerId: limit.customerId,
   softLimit: limit.softLimit,
   hardLimit: limit.hardLimit,
-  isOverLimit: limit.isOverLimit,
 });
 type CloudLimit = UnwrapPlan<ReturnType<typeof limitFields>>;
 
@@ -61,19 +63,34 @@ export type { EstimatedUsageResultItem, MetricMeasurement, MetricTag, UsageResul
  * Workspace identity a usage limit applies to. Accepts a
  * `Railway.Project` (`workspaceId`), `{ workspaceId }`, or `{ id }`.
  */
-export type UsageLimitWorkspace = { readonly workspaceId?: string; readonly id?: string };
+export type UsageLimitWorkspace = {
+  /** Workspace id, as a `Railway.Project` carries it. */
+  readonly workspaceId?: string;
+  /** Workspace id, as `Railway.currentWorkspace()` returns it. */
+  readonly id?: string;
+};
 
 /**
  * Project whose workspace a usage limit applies to. Accepts a
  * `Railway.Project` or a `{ workspaceId, projectId? }` stub.
  */
-export type UsageLimitProject = { readonly workspaceId: string; readonly projectId?: string };
+export type UsageLimitProject = {
+  /** Workspace the project lives in; the limit is set on it. */
+  readonly workspaceId: string;
+  /** Project id, recorded on the limit's attributes. */
+  readonly projectId?: string;
+};
 
 /**
- * Dollar cap passed to `usageLimitSet`. A number is the soft limit.
+ * Dollar cap passed to `usageLimitSet`.
  */
 export type UsageLimitAmount = {
+  /** Spend in dollars at which Railway sends usage alerts. Services keep running. */
   readonly softLimitDollars: number;
+  /**
+   * Spend in dollars at which Railway stops the workspace's services. Omit for no hard
+   * limit; removing it clears a hard limit already set.
+   */
   readonly hardLimitDollars?: number;
 };
 
@@ -143,6 +160,8 @@ export interface UsageLimitProps {
    * `Railway.Project`, `{ workspaceId }`, or `{ id }`. Defaults to the
    * current token's workspace. Changing it to a different workspace
    * replaces the limit.
+   *
+   * @default the token's workspace
    */
   workspace?: Ref<UsageLimitWorkspace>;
   /**
@@ -175,8 +194,6 @@ export type UsageLimit = Resource<
     softLimitDollars: number;
     /** Hard dollar cap, if set. */
     hardLimitDollars: number | undefined;
-    /** Whether current spend is over the soft cap. */
-    isOverLimit: boolean;
   },
   never,
   Providers
@@ -184,14 +201,14 @@ export type UsageLimit = Resource<
 
 const projectIdOf = (value: unknown): string | undefined => {
   if (typeof value === "string" && value.length > 0) return value;
-  if (value === null || typeof value !== "object") return undefined;
+  if (value == null || (typeof value !== "object" && !Output.isExpr(value))) return undefined;
   const rec = value as { projectId?: unknown };
   return typeof rec.projectId === "string" && rec.projectId.length > 0 ? rec.projectId : undefined;
 };
 
 const workspaceIdOf = (value: unknown): string | undefined => {
   if (typeof value === "string" && value.length > 0) return value;
-  if (value === null || typeof value !== "object") return undefined;
+  if (value == null || (typeof value !== "object" && !Output.isExpr(value))) return undefined;
   const rec = value as { workspaceId?: unknown; id?: unknown };
   if (typeof rec.workspaceId === "string" && rec.workspaceId.length > 0) {
     return rec.workspaceId;
@@ -239,17 +256,17 @@ const readEstimatedUsage = Query.fn(
  * Pass `measurements`. Omit `startDate` / `endDate` for the current
  * billing period. Omit `project` for the current workspace.
  *
- * @example Current workspace CPU
+ * **Example:** Current workspace CPU
  * ```typescript
  * const rows = yield* Railway.usage({
  *   measurements: ["CPU_USAGE"],
  * });
  * ```
  *
- * @example Project window
+ * **Example:** Project window
  * ```typescript
  * const rows = yield* Railway.usage({
- *   project: site,
+ *   project: "proj_123",
  *   measurements: ["CPU_USAGE", "MEMORY_USAGE_GB"],
  *   startDate: "2026-01-01T00:00:00.000Z",
  *   endDate: "2026-01-31T23:59:59.000Z",
@@ -277,7 +294,7 @@ export const Usage = usage;
 /**
  * Estimated total cost at the end of the current billing cycle.
  *
- * @example Workspace estimate
+ * **Example:** Workspace estimate
  * ```typescript
  * const rows = yield* Railway.estimatedUsage({
  *   measurements: ["CPU_USAGE"],
@@ -349,6 +366,7 @@ const UsageLimitResource = Resource<UsageLimit>("Railway.UsageLimit");
  *
  * **Example:** Soft and hard
  * ```typescript
+ * const site = yield* Railway.Project("Site");
  * const cap = yield* Railway.UsageLimit("SpendCap", {
  *   project: site,
  *   limit: { softLimitDollars: 50, hardLimitDollars: 100 },
@@ -357,6 +375,14 @@ const UsageLimitResource = Resource<UsageLimit>("Railway.UsageLimit");
  *
  * :::caution[Changing `workspace` or `project` to another workspace replaces the limit]
  * The cap is removed from the old customer, then set on the new one.
+ * :::
+ *
+ * :::caution[Existing workspace limits require `--adopt`]
+ * Railway allows one spend cap per workspace customer and carries no ownership
+ * marker on it. If a cap already exists, greenfield deploys fail with
+ * `OwnedBySomeoneElse` unless you pass `--adopt` or wrap the resource in
+ * `adopt(true)`. `alchemy nuke` skips `UsageLimit` (`singleton: true`)
+ * so it never removes a manually configured billing cap.
  * :::
  *
  * ### Module-scope declarations
@@ -383,17 +409,27 @@ export const UsageLimit: typeof UsageLimitResource = Object.assign(
   UsageLimitResource,
 );
 
+/** Railway accepted the limit but did not return it when read back. */
 export class UsageLimitNotCreated extends Data.TaggedError("Railway.UsageLimitNotCreated")<{
   customerId: string;
   workspaceId: string;
-}> {}
+}> {
+  override get message(): string {
+    return `Railway did not return a usage limit for workspace ${this.workspaceId} (customer ${this.customerId || "unknown"}) after setting it.`;
+  }
+}
 
+/** The workspace the limit names does not exist or the token cannot read it. */
 export class UsageLimitWorkspaceNotFound extends Data.TaggedError(
   "Railway.UsageLimitWorkspaceNotFound",
-)<{ workspaceId: string }> {}
+)<{ workspaceId: string }> {
+  override get message(): string {
+    return `Railway has no workspace ${this.workspaceId} to set a usage limit on.`;
+  }
+}
 
 const currentWorkspaceId = Effect.fn(function* () {
-  const env = yield* yield* RailwayEnvironment;
+  const env = yield* RailwayEnvironment.current;
   return env.workspaceId;
 });
 
@@ -417,7 +453,6 @@ const toAttrs = (
   projectId: fallback.projectId,
   softLimitDollars: limit.softLimit,
   hardLimitDollars: limit.hardLimit ?? undefined,
-  isOverLimit: limit.isOverLimit,
 });
 
 const observe = Effect.fn(function* (workspaceId: string) {
@@ -453,7 +488,9 @@ const resolveScope = Effect.fn(function* (input: {
   output?: UsageLimit["Attributes"];
 }) {
   const projectId =
-    projectIdOf(input.news?.project) ?? input.output?.projectId ?? projectIdOf(input.olds?.project);
+    input.news !== undefined
+      ? projectIdOf(input.news.project)
+      : (input.output?.projectId ?? projectIdOf(input.olds?.project));
   const workspaceId =
     workspaceIdOf(input.news?.workspace) ??
     workspaceIdOf(input.news?.project) ??
@@ -478,23 +515,53 @@ const waitUntilGone = (workspaceId: string, usageLimitId: string) =>
 
 export const UsageLimitProvider = () =>
   Provider.succeed(UsageLimit, {
+    // The workspace's one limit carries no owner, so nuke would remove a cap a person set.
+    nuke: { singleton: true },
     stables: ["usageLimitId", "customerId", "workspaceId"],
 
-    diff: Effect.fn(function* ({ news, output }) {
-      if (news === undefined || !isResolved(news)) return undefined;
-      if (output === undefined) return undefined;
-      const nextWorkspace = workspaceIdOf(news.workspace) ?? workspaceIdOf(news.project);
-      if (nextWorkspace !== undefined && nextWorkspace !== output.workspaceId) {
-        return { action: "replace" as const };
+    diff: Effect.fn(function* ({ news, olds, output }) {
+      if (news === undefined || output === undefined) return undefined;
+      if (Output.isExpr(news)) return { action: "replace" as const, deleteFirst: true };
+      const workspace = "workspace" in news ? news.workspace : undefined;
+      const project = "project" in news ? news.project : undefined;
+      if (
+        workspace === undefined &&
+        project === undefined &&
+        (olds?.workspace !== undefined || olds?.project !== undefined)
+      ) {
+        return { action: "replace" as const, deleteFirst: true };
+      }
+      const workspacePending =
+        (workspace !== undefined &&
+          workspaceIdOf(workspace) === undefined &&
+          !isResolved(workspace)) ||
+        (project !== undefined && workspaceIdOf(project) === undefined && !isResolved(project));
+      if (workspacePending) {
+        return { action: "replace" as const, deleteFirst: true };
+      }
+      const knownWorkspace = workspaceIdOf(workspace) ?? workspaceIdOf(project);
+      if (knownWorkspace !== undefined && knownWorkspace !== output.workspaceId) {
+        return { action: "replace" as const, deleteFirst: true };
       }
       return undefined;
     }),
 
-    read: Effect.fn(function* ({ olds, output }) {
+    read: Effect.fn(function* ({ olds, output, previous }) {
+      if (
+        output === undefined &&
+        ((olds?.workspace !== undefined && workspaceIdOf(olds.workspace) === undefined) ||
+          (olds?.project !== undefined && workspaceIdOf(olds.project) === undefined))
+      ) {
+        return undefined;
+      }
       const { workspaceId, projectId } = yield* resolveScope({ olds, output });
       const found = yield* observe(workspaceId);
       if (found?.limit === undefined) return undefined;
-      return toAttrs(found.limit, { workspaceId, customerId: found.customerId, projectId });
+      const attrs = toAttrs(found.limit, { workspaceId, customerId: found.customerId, projectId });
+      // The workspace's one limit carries no ownership marker, so an unrecorded cap requires `--adopt`.
+      return output !== undefined || previous?.usageLimitId === found.limit.id
+        ? attrs
+        : Unowned(attrs);
     }),
 
     list: Effect.fn(function* () {
@@ -504,7 +571,7 @@ export const UsageLimitProvider = () =>
       return [toAttrs(found.limit, { workspaceId, customerId: found.customerId })];
     }),
 
-    reconcile: Effect.fn(function* ({ news, output }) {
+    reconcile: Effect.fn(function* ({ id, fqn, news, output }) {
       const props = news ?? ({} as UsageLimitProps);
       const { workspaceId, projectId } = yield* resolveScope({ news: props, output });
       const desired = parseLimit(props.limit ?? output?.softLimitDollars ?? 0);
@@ -515,6 +582,16 @@ export const UsageLimitProvider = () =>
       }
 
       const observed = found.limit;
+      if (output === undefined && observed !== undefined && !(yield* resolveAdopt(fqn))) {
+        return yield* new OwnedBySomeoneElse({
+          message:
+            `Workspace ${workspaceId} already has a Railway usage limit (${observed.id}) ` +
+            "that this Alchemy stage did not create. Deploy again with --adopt to take it over.",
+          resourceType: "Railway.UsageLimit",
+          logicalId: id,
+          physicalName: observed.id,
+        });
+      }
       const hardChanged =
         desired.hardLimitDollars !== undefined
           ? (observed?.hardLimit ?? undefined) !== desired.hardLimitDollars
@@ -531,7 +608,7 @@ export const UsageLimitProvider = () =>
             : observed?.hardLimit != null
               ? { hardLimitDollars: null }
               : {}),
-        }).pipe(Effect.catchTag("RailwayValidationError", () => Effect.void));
+        });
         found = yield* observe(workspaceId);
       }
 

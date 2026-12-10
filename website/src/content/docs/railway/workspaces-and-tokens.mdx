@@ -50,6 +50,30 @@ alchemy profile edit --profile prod --add Railway
 alchemy deploy --stage prod --profile prod
 ```
 
+## Usage limits and audit logs
+
+Set monthly spend alerts and a hard stop on a workspace with [`Railway.UsageLimit`](/providers/railway/reference/workspace#usagelimit). Pass a number for a soft alert limit, or `{ softLimitDollars, hardLimitDollars }` for both:
+
+```typescript
+const cap = yield* Railway.UsageLimit("SpendCap", {
+  limit: { softLimitDollars: 50, hardLimitDollars: 100 },
+});
+```
+
+Read metered spend and forecasts with `Railway.usage` and `Railway.estimatedUsage`, and inspect workspace activity with `Railway.listAuditLogs`, `Railway.getAuditLog`, and `Railway.listAuditLogEventTypes` (see [`AuditLog`](/providers/railway/reference/workspace#auditlog)). These helpers query deployed project IDs directly rather than undeployed stack declarations:
+
+```typescript
+const projectId = "proj_123";
+const metered = yield* Railway.usage({
+  project: projectId,
+  measurements: ["CPU_USAGE", "MEMORY_USAGE_GB"],
+});
+const events = yield* Railway.listAuditLogs({
+  project: projectId,
+  first: 20,
+});
+```
+
 ## In CI
 
 With `CI=true`, Alchemy skips the profile and reads the token from the environment: a project token in `RAILWAY_TOKEN`, or a workspace or account token in `RAILWAY_API_TOKEN`. When both are set, `RAILWAY_TOKEN` takes precedence as a project token over `RAILWAY_API_TOKEN` (matching the Railway CLI), while `RAILWAY_PROJECT_TOKEN` fails with `ConfigError`. See [CI](/environments/ci).
