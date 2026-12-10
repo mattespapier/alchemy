@@ -23,6 +23,6 @@ The `testing` profile (or the environment) holds a Railway token:
 
 ## The shared project
 
-Most suites deploy into one standing project, `alchsuite-testlive` (`suiteProjectName.ts`), which `suiteProject.ts` finds or creates on first use, through the provider's create gate. Each test case or file gets its own environment in the project (`suitePartition`), which `stack.destroy()` removes. `pnpm nuke` never deletes the project, because Alchemy did not generate its name.
+Most suites deploy into one standing project, `alchsuite-testlive` (`suiteProjectName.ts`), which `suiteProject.ts` finds or creates on first use, through the provider's create gate. Each test case or file gets its own environment in the project (`suitePartition`, `makeRailwayPartitionTest`), which `stack.destroy()` removes. `pnpm nuke` never deletes the project, because Alchemy did not generate its name.
 
 Railway allows one environment create per 30 seconds per workspace. Concurrent runs in one workspace fail with `RailwayRateLimited: You are creating environments too quickly`; run one at a time. `--fast` skips the cases that take several minutes.

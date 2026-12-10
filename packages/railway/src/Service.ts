@@ -12,7 +12,7 @@ import {
   type RailwayHostRuntimeContext,
 } from "./hosted.ts";
 import type { ServiceBinding } from "./MountVolume.ts";
-import type { Project } from "./Project.ts";
+import type { Project, ProjectRef } from "./Project.ts";
 import type { Providers } from "./Providers.ts";
 import { serveRailwayRpc } from "./rpc-server.ts";
 import { mintRpcToken } from "./rpc-token.ts";
@@ -47,7 +47,7 @@ export interface ServiceProps extends PlatformProps {
    * Parent Railway Project. Accepts a `Railway.Project` or an Effect
    * that produces one. Changing the Project replaces the Service.
    */
-  project: Ref<Project>;
+  project: Ref<Project | ProjectRef>;
   /**
    * Environment to deploy the service instance into. Accepts a
    * `Railway.Project` (primary environment), a `Railway.Environment`, or

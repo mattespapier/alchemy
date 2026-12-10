@@ -15,7 +15,12 @@ import * as Schedule from "effect/Schedule";
 import * as Stream from "effect/Stream";
 import { environmentPatchCommit, projectBuckets, readEnvironmentConfig } from "./GraphQL.ts";
 import { createRailwayName, matchesAlchemyPhysicalName, sanitizeRailwayName } from "./Metadata.ts";
-import { ownedProjects, projectEnvironmentIds, type Project } from "./Project.ts";
+import {
+  ownedProjects,
+  projectEnvironmentIds,
+  type Project,
+  type ProjectRef,
+} from "./Project.ts";
 import type { Providers } from "./Providers.ts";
 import { withEnvironmentConfigLock } from "./transient.ts";
 
@@ -70,7 +75,7 @@ export interface BucketProps {
   /**
    * Parent Railway Project. Changing it replaces the Bucket.
    */
-  project: Ref<Project>;
+  project: Ref<Project | ProjectRef>;
   /**
    * Environment to deploy the bucket instance into. Accepts a
    * `Railway.Project` (primary environment), a `Railway.Environment`, or
@@ -154,7 +159,7 @@ const resolveBucketProps = (
     const resolved = Effect.isEffect(props) ? yield* props : props;
     if (globalThis.__ALCHEMY_RUNTIME__) return resolved;
     const project = Effect.isEffect(resolved.project)
-      ? yield* resolved.project as Effect.Effect<Project, never, Providers>
+      ? yield* resolved.project as Effect.Effect<Project | ProjectRef, never, Providers>
       : resolved.project;
     const environment =
       resolved.environment === undefined

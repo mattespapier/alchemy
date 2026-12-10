@@ -1,5 +1,6 @@
 import { AdoptPolicy, OwnedBySomeoneElse } from "alchemy/AdoptPolicy";
 import { AlchemyContext } from "alchemy/AlchemyContext";
+import type { ProviderError } from "alchemy/Provider";
 import { Stack } from "alchemy/Stack";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -56,7 +57,7 @@ export const resolveRacedCreate = <A extends { readonly id: string }>(
     readonly logicalId: string;
     readonly projectId?: string;
   },
-) =>
+): Effect.Effect<A, ProviderError, AlchemyContext | Stack> =>
   Effect.gen(function* () {
     if (input.generated) return found;
     if (input.fqn !== undefined && (yield* resolveAdopt(input.fqn))) return found;

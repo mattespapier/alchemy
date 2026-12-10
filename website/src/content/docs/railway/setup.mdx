@@ -25,7 +25,7 @@ personal workspace is created with the account. When you omit
 `workspaceId` on a [Project](/railway/compute/projects), Alchemy uses the
 token's workspace: a workspace token's own workspace, or the default
 workspace of an account token (`me.workspace ?? me.workspaces[0]`). A
-project token has no workspace scope.
+project token has no workspace scope; see [Deploy with a project token](#deploy-with-a-project-token).
 
 Workspace is **not** an Alchemy resource. Pin a workspace with
 `workspaceId` on `Railway.Project`.
@@ -64,6 +64,28 @@ credentials (in `CI`, with `--method env`, or alongside
 a `ConfigError` asking you to move it to `RAILWAY_TOKEN`. An optional
 `RAILWAY_API_URL` overrides the GraphQL host (default
 `https://backboard.railway.com`).
+
+### Deploy with a project token
+
+A project token reaches only its own project environment. Place resources
+there by id instead of creating a `Railway.Project`:
+
+```typescript
+// alchemy.run.ts
+import * as Alchemy from "alchemy";
+import * as Railway from "@alchemy.run/railway";
+import * as Effect from "effect/Effect";
+
+export default Alchemy.Stack(
+  "MyApp",
+  { providers: Railway.providers(), state: Alchemy.localState() },
+  Effect.gen(function* () {
+    const project = { projectId: "<project id>", environmentId: "<environment id>" };
+    const api = yield* Railway.Service("Api", { project, image: "hashicorp/http-echo" });
+    return { url: api.url };
+  }),
+);
+```
 
 A step that needs the workspace, such as creating a project, fails with an
 error that names the project the token reaches and says to unset

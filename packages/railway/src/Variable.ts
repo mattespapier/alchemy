@@ -11,7 +11,12 @@ import * as Redacted from "effect/Redacted";
 import * as Stream from "effect/Stream";
 import { waitUntilDeleted } from "./GraphQL.ts";
 import { createRailwayName, matchesAlchemyPhysicalName } from "./Metadata.ts";
-import { ownedProjects, projectEnvironmentIds, type Project } from "./Project.ts";
+import {
+  ownedProjects,
+  projectEnvironmentIds,
+  type Project,
+  type ProjectRef,
+} from "./Project.ts";
 import type { Providers } from "./Providers.ts";
 
 /**
@@ -37,7 +42,7 @@ export interface VariableProps {
   /**
    * Parent Railway Project. Changing it replaces the variable.
    */
-  project: Ref<Project>;
+  project: Ref<Project | ProjectRef>;
   /**
    * Environment to store the variable in. Accepts a `Railway.Project`
    * (primary environment), a `Railway.Environment`, or `{ environmentId }`.
@@ -94,7 +99,7 @@ const resolveVariableProps = (
     const resolved = Effect.isEffect(props) ? yield* props : props;
     if (globalThis.__ALCHEMY_RUNTIME__) return resolved;
     const project = Effect.isEffect(resolved.project)
-      ? yield* resolved.project as Effect.Effect<Project, never, Providers>
+      ? yield* resolved.project as Effect.Effect<Project | ProjectRef, never, Providers>
       : resolved.project;
     const environment =
       resolved.environment === undefined

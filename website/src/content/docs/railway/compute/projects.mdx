@@ -5,8 +5,9 @@ description: A workspace-scoped namespace containing Services, Environments, Vol
 import Tree from "../../../../components/diagrams/Tree.astro";
 
 A [`Railway.Project`](/providers/railway/project) is a workspace-scoped
-namespace. It owns environments and services. Names are unique per
-workspace.
+namespace. It owns environments and services. Railway allows duplicate
+project names in a workspace, so `Project.lookup({ name })` fails with
+`Railway.ProjectLookupAmbiguous` when more than one live project matches.
 
 <Tree
   nodes={[
@@ -68,7 +69,8 @@ const site = yield* Railway.Project("Site", {
 
 ## Workspace
 
-Workspace defaults to the current token
+Workspace defaults to the token's workspace: a workspace token's own
+workspace, or the default workspace of an account token
 (`me.workspace ?? me.workspaces[0]`). Pass `workspaceId` to pin it.
 
 ```diff lang="typescript"

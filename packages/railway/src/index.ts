@@ -67,7 +67,21 @@ export * from "./Mongo.ts";
 export { ConnectMongo, MongoUrlMissing, type ConnectMongoClient } from "./ConnectMongo.ts";
 export * from "./ConnectMongoHttp.ts";
 export * from "./ref.ts";
-export * from "./Project.ts";
+export {
+  createProject,
+  environmentIdOf,
+  listOwnedProjects,
+  ownedProjects,
+  Project,
+  projectEnvironmentIds,
+  ProjectLookupAmbiguous,
+  ProjectNotCreated,
+  ProjectProvider,
+  workspaceIdOf,
+  type ProjectLookup,
+  type ProjectProps,
+  type ProjectRef,
+} from "./Project.ts";
 export * from "./ProjectEnvironment.ts";
 export * from "./Providers.ts";
 export * from "./ReadRedis.ts";

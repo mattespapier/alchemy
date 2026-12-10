@@ -1,17 +1,25 @@
 import { Query, type UnwrapPlan } from "@distilled.cloud/core/query";
 import { Railway, type Project as RailwayProject } from "@distilled.cloud/railway";
-import { Unowned, stripUnowned } from "alchemy/AdoptPolicy";
+import { OwnedBySomeoneElse, Unowned } from "alchemy/AdoptPolicy";
 import { isResolved } from "alchemy/Diff";
 import * as Provider from "alchemy/Provider";
 import { Resource } from "alchemy/Resource";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 import { RailwayEnvironment } from "./Environment.ts";
-import { waitUntilDeleted } from "./GraphQL.ts";
-import { createRailwayName, matchesAlchemyPhysicalName, sanitizeRailwayName } from "./Metadata.ts";
+import { deleteResendingOnGatewayError, projectEnvironments, waitUntilDeleted } from "./GraphQL.ts";
+import { RailwayClientState } from "./internal/clientState.ts";
+import { resolveAdopt } from "./internal/racedCreate.ts";
+import {
+  createRailwayName,
+  matchesAlchemyEnvironmentName,
+  matchesAlchemyPhysicalName,
+  sanitizeRailwayName,
+} from "./Metadata.ts";
 import type { Providers } from "./Providers.ts";
-import { waitOutCreateRateLimit } from "./transient.ts";
+import { retryDeleteOnShortRateLimit, waitOutProjectCreateRateLimit } from "./transient.ts";
 
 const projectFields = <E>(project: Query<RailwayProject, E>) => ({
   id: project.id,
@@ -20,30 +28,31 @@ const projectFields = <E>(project: Query<RailwayProject, E>) => ({
   workspaceId: project.workspaceId,
   primaryEnvironmentId: project.primaryEnvironmentId,
   baseEnvironmentId: project.baseEnvironmentId,
+  createdAt: project.createdAt,
   deletedAt: project.deletedAt,
 });
 type CloudProject = UnwrapPlan<ReturnType<typeof projectFields>>;
 
 export interface ProjectProps {
   /**
-   * Project name. Unique per workspace. If omitted, a unique name is
+   * Project name. Railway lets names repeat in a workspace. If omitted, a unique name is
    * generated from the stack, stage and logical ID. Changing it updates
    * the project in place.
    */
   name?: string;
   /**
-   * Workspace to create the project in. Defaults to the current token's
-   * workspace (`me.workspace ?? me.workspaces[0]`). Changing it replaces
-   * the project.
+   * Workspace to create the project in. Changing it replaces the project.
+   *
+   * @default the token's workspace
    */
   workspaceId?: string;
-  /**
-   * Human-readable description. Updates in place.
-   */
+  /** Human-readable description. Updates in place; removing it clears it. */
   description?: string;
   /**
-   * Name of the environment created with the project (Railway's default
-   * is `production`). Create-only; ignored on update.
+   * Name of the environment created with the project. Create-only; changing
+   * it does nothing until the project is replaced.
+   *
+   * @default "production"
    */
   defaultEnvironmentName?: string;
 }
@@ -54,7 +63,7 @@ export type Project = Resource<
   {
     /** Railway project id. */
     projectId: string;
-    /** Physical project name (unique per workspace). */
+    /** Physical project name. Railway does not require it to be unique. */
     name: string;
     /** Workspace the project lives in. */
     workspaceId: string;
@@ -69,17 +78,28 @@ export type Project = Resource<
 >;
 
 /**
- * Props for {@link Project.lookup}: find a project this stack
- * doesn't manage by its id.
+ * What {@link Project.lookup} finds a project by: its id, or its name in a
+ * workspace.
  */
-export interface ProjectLookup {
-  /** Railway project id. */
-  projectId: string;
-}
+export type ProjectLookup =
+  | {
+      /** Railway project id. */
+      readonly projectId: string;
+    }
+  | {
+      /** Exact project name. Railway lets names repeat; two live matches fail the lookup. */
+      readonly name: string;
+      /**
+       * Workspace to search.
+       * @default the token's workspace
+       */
+      readonly workspaceId?: string;
+    };
 
 /**
  * A Railway.Project is a workspace-scoped namespace. It owns environments
- * and services. Names are unique per workspace.
+ * and services. Railway lets project names repeat, so the id is what
+ * identifies a project.
  *
  * @see https://docs.railway.com/guides/projects
  *
@@ -120,7 +140,7 @@ export interface ProjectLookup {
  * ```
  *
  * ### Workspace
- * Workspace defaults to the current token. Pass `workspaceId` to pin it.
+ * Workspace defaults to the token's workspace. Pass `workspaceId` to pin it.
  *
  * **Example:** Pin a workspace
  * ```typescript
@@ -145,6 +165,40 @@ export interface ProjectLookup {
  * });
  * ```
  *
+ * ### Deploy with a project token
+ * A project token reaches one environment of an existing project and cannot
+ * create a Project. Pass a {@link ProjectRef} as `project` instead.
+ *
+ * **Example:** Place a Service with a project token
+ * ```typescript
+ * // RAILWAY_TOKEN holds the project token.
+ * const project = { projectId: "<project id>", environmentId: "<environment id>" };
+ * const api = yield* Railway.Service("Api", { project, image: "hashicorp/http-echo" });
+ * ```
+ *
+ * ### Looking up an existing project
+ * `Project.lookup` references a project Alchemy doesn't manage (created in
+ * the Railway dashboard or by another stack), by id or by name. It is read
+ * during plan/deploy, never created, updated or deleted. Pass it as
+ * `project` like a declared Project. The deploy fails with
+ * `LookupNotFoundError` when nothing matches.
+ *
+ * **Example:** Deploy a Service into a project made in the dashboard
+ * ```typescript
+ * const project = Railway.Project.lookup({ name: "my-app" });
+ * const api = yield* Railway.Service("Api", {
+ *   project,
+ *   image: "hashicorp/http-echo",
+ * });
+ * ```
+ *
+ * **Example:** By id
+ * ```typescript
+ * const project = Railway.Project.lookup({
+ *   projectId: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+ * });
+ * ```
+ *
  * ### Module-scope declarations
  * Declare the Project once. Pass it into every child. Resource-valued
  * props accept the resource or an Effect producing it.
@@ -157,25 +211,54 @@ export interface ProjectLookup {
  * export const Site = Railway.Project("Site");
  * ```
  *
- * ### Looking up an existing project
- * `Project.lookup` references a project Alchemy doesn't manage (created in
- * the Railway dashboard or by another stack). It is read during
- * plan/deploy, never created, updated or deleted.
- *
- * **Example:** Add a database to an existing project
- * ```typescript
- * const project = Railway.Project.lookup({ projectId: "a1b2c3d4-…" });
- * const db = yield* Railway.Postgres("Db", { project });
- * ```
+ * ### Adopting an existing project <!-- api-prose -->
+ * A project created outside Alchemy under the same explicit `name` is never
+ * taken over silently. A deploy with no recorded state fails with
+ * `OwnedBySomeoneElse` unless you opt in with `--adopt` (or `adopt(true)`).
  *
  * @resource
  * @product Project
  */
 export const Project = Resource<Project>("Railway.Project");
 
+/**
+ * A project known by its ids instead of a `Railway.Project`, such as the one a
+ * project token in `RAILWAY_TOKEN` reaches. Resources placed in it never create
+ * or look up the project. Pass it as `project` on any resource that takes one.
+ */
+export interface ProjectRef {
+  /** Railway project id. */
+  readonly projectId: string;
+  /** Railway environment id. Resources that name no environment go here. */
+  readonly environmentId: string;
+}
+
+/** Railway answered a project create without returning the project. */
 export class ProjectNotCreated extends Data.TaggedError("Railway.ProjectNotCreated")<{
+  /** Physical name of the project that was created. */
   resourceName: string;
-}> {}
+}> {
+  override get message(): string {
+    return `Railway did not return a project named "${this.resourceName}" after creating it.`;
+  }
+}
+
+/**
+ * {@link Project.lookup} by name matched more than one live project. Railway lets
+ * project names repeat; look it up by id instead.
+ */
+export class ProjectLookupAmbiguous extends Data.TaggedError("Railway.ProjectLookupAmbiguous")<{
+  /** The project name that was looked up. */
+  projectName: string;
+  /** Workspace that was searched. */
+  workspaceId: string;
+  /** Ids of the projects with that name. */
+  projectIds: string[];
+}> {
+  override get message(): string {
+    return `${this.projectIds.length} Railway projects are named "${this.projectName}" in workspace ${this.workspaceId} (${this.projectIds.join(", ")}). Look the project up by projectId instead.`;
+  }
+}
 
 /** Workspace id from a get-by-id or list-node Project payload. */
 export const workspaceIdOf = (
@@ -247,7 +330,7 @@ const getById = (projectId: string) =>
   );
 
 const currentWorkspaceId = Effect.fn(function* () {
-  const env = yield* yield* RailwayEnvironment;
+  const env = yield* RailwayEnvironment.current;
   return env.workspaceId;
 });
 
@@ -266,7 +349,7 @@ export const createProject = (input: {
   description?: string;
   defaultEnvironmentName?: string;
 }) =>
-  waitOutCreateRateLimit(
+  waitOutProjectCreateRateLimit(
     projectCreate({
       name: input.name,
       workspaceId: input.workspaceId,
@@ -281,7 +364,9 @@ const projectUpdate = Query.fn((id: string, input: { name?: string; description?
   projectFields(Railway.projectUpdate({ id, input })),
 );
 
-const projectDelete = Query.fn((id: string) => Railway.projectDelete({ id }));
+const projectDelete = retryDeleteOnShortRateLimit(
+  Query.fn((id: string) => Railway.projectDelete({ id })),
+);
 
 const workspaceProjects = (workspaceId: string) =>
   Query.items(
@@ -298,19 +383,208 @@ const findByName = (workspaceId: string, name: string) =>
     Effect.map((option) => (option._tag === "Some" ? option.value : undefined)),
   );
 
-/**
- * Workspace projects Alchemy owns. Distilled `projects.items` plus the
- * physical-name filter — Railway has no tags. No lock, no retry override.
- */
-export const ownedProjects = Effect.fn(function* () {
+const firstByName = (workspaceId: string, name: string) =>
+  workspaceProjects(workspaceId).pipe(
+    Stream.filter((project) => !isGone(project) && project.name === name),
+    Stream.runCollect,
+    Effect.map((projects) =>
+      Array.from(projects).reduce<CloudProject | undefined>(
+        (first, project) =>
+          first === undefined ||
+          project.createdAt < first.createdAt ||
+          (project.createdAt === first.createdAt && project.id < first.id)
+            ? project
+            : first,
+        undefined,
+      ),
+    ),
+  );
+
+/** A live project's attributes by id, or `undefined` when it is gone. */
+export const lookupProjectById = (projectId: string) =>
+  getById(projectId).pipe(
+    Effect.flatMap((project) =>
+      project === undefined ? Effect.undefined : fillEnvironmentId(toAttrs(project)),
+    ),
+  );
+
+const lookupProjectByName = Effect.fn(function* (name: string, workspaceId: string) {
+  const named = yield* workspaceProjects(workspaceId).pipe(
+    Stream.filter((project) => !isGone(project) && project.name === name),
+    Stream.runCollect,
+  );
+  const matches = Array.from(named);
+  if (matches.length > 1) {
+    return yield* new ProjectLookupAmbiguous({
+      projectName: name,
+      workspaceId,
+      projectIds: matches.map((project) => project.id),
+    });
+  }
+  const [found] = matches;
+  return found === undefined
+    ? undefined
+    : yield* fillEnvironmentId(toAttrs(found, { workspaceId }));
+});
+
+const deleteProjectById = Effect.fn(function* (projectId: string) {
+  const gone = getById(projectId).pipe(Effect.map((project) => project === undefined));
+  yield* deleteResendingOnGatewayError(
+    projectDelete(projectId).pipe(Effect.catchTag("RailwayNotFound", () => Effect.void)),
+    gone,
+  );
+  yield* waitUntilDeleted("Project", projectId, gone);
+});
+
+/** Every live workspace project. */
+const workspaceLiveProjects = Effect.fn(function* () {
   const workspaceId = yield* currentWorkspaceId();
-  const projects = yield* workspaceProjects(workspaceId).pipe(Stream.runCollect);
+  const state = yield* Effect.serviceOption(RailwayClientState);
+  const projects = Option.isSome(state)
+    ? yield* state.value.readWorkspaceProjects(workspaceId)
+    : yield* workspaceProjects(workspaceId).pipe(Stream.runCollect);
   return Array.from(projects)
-    .filter((project) => !isGone(project) && matchesAlchemyPhysicalName(project.name))
+    .filter((project) => !isGone(project))
     .map((project) => toAttrs(project, { workspaceId }));
 });
 
-export const listOwnedProjects = ownedProjects;
+type OwnedKind =
+  | "project"
+  | "environment"
+  | "service"
+  | "volume"
+  | "bucket"
+  | "group"
+  | "sharedVariable"
+  | "privateNetwork"
+  | "cloudAgent"
+  | "sandbox"
+  | "sandboxCheckpoint";
+
+interface OwnedObject {
+  readonly name: string;
+  readonly id?: string | undefined;
+}
+
+interface ListedEnvironment {
+  readonly id: string;
+  readonly name: string;
+  readonly projectId: string;
+  readonly isEphemeral: boolean;
+}
+
+interface ListScope {
+  readonly environmentIds: ReadonlyArray<string>;
+  readonly environments: ReadonlyArray<ListedEnvironment>;
+  readonly owns: (kind: OwnedKind, object: OwnedObject, environmentId?: string) => boolean;
+}
+
+/**
+ * A project a child `list()` searches: the environments to read and how to
+ * judge what they hold.
+ */
+interface ProjectScan {
+  readonly project: Project["Attributes"];
+  readonly environmentIds: ReadonlyArray<string>;
+  readonly environments: ReadonlyArray<ListedEnvironment>;
+  readonly owns: ListScope["owns"];
+}
+
+const ownedByName: ListScope["owns"] = (kind, object) =>
+  kind === "environment"
+    ? matchesAlchemyEnvironmentName(object.name)
+    : matchesAlchemyPhysicalName(object.name);
+
+const nameScope = Effect.fn(function* (project: Project["Attributes"]) {
+  const generated = matchesAlchemyPhysicalName(project.name);
+  const raw = yield* projectEnvironments(project.projectId, (environment) => ({
+    id: environment.id,
+    name: environment.name,
+    projectId: environment.projectId,
+    isEphemeral: environment.isEphemeral,
+    deletedAt: environment.deletedAt,
+  }));
+  const environments: ReadonlyArray<ListedEnvironment> = raw
+    .filter((environment) => environment.deletedAt == null)
+    .map((environment) => ({
+      id: environment.id,
+      name: environment.name,
+      projectId: environment.projectId || project.projectId,
+      isEphemeral: environment.isEphemeral,
+    }));
+  return {
+    environmentIds: environments.map((environment) => environment.id),
+    environments,
+    owns: (kind: OwnedKind, object: OwnedObject) =>
+      (generated || kind !== "privateNetwork") && ownedByName(kind, object),
+  };
+});
+
+const catchDeletedProject =
+  <B>(projectId: string, fallback: B) =>
+  <A, E extends { readonly _tag: string }, R>(effect: Effect.Effect<A, E, R>) =>
+    effect.pipe(
+      Effect.catchIf(
+        (error) => error._tag === "RailwayNotFound",
+        () => Effect.succeed(fallback),
+      ),
+      Effect.catchIf(
+        (error) => error._tag === "RailwayForbidden",
+        (error) =>
+          getById(projectId).pipe(
+            Effect.flatMap((project) =>
+              project === undefined ? Effect.succeed(fallback) : Effect.fail(error),
+            ),
+          ),
+      ),
+    );
+
+/**
+ * Collect a child kind from the workspace projects that may hold Alchemy's
+ * resources. By default that is every project, and `owns` judges an object by
+ * its own generated name, except a private network, which is kept only in a
+ * project with a generated name. A project deleted mid-scan yields nothing, and
+ * of rows sharing a `key` the first is kept.
+ */
+export const listInOwnedProjects = <A, E extends { readonly _tag: string }, R>(
+  _kind: OwnedKind,
+  collect: (scan: ProjectScan) => Effect.Effect<ReadonlyArray<A>, E, R>,
+  key?: (row: A) => string,
+) =>
+  Effect.gen(function* () {
+    const projects = yield* workspaceLiveProjects();
+    const rows = yield* Effect.forEach(
+      projects,
+      (project) =>
+        Effect.gen(function* () {
+          const scope = yield* nameScope(project);
+          if (scope.environmentIds.length === 0) return [];
+          return yield* collect({ project, ...scope });
+        }).pipe(catchDeletedProject(project.projectId, [])),
+      { concurrency: 4 },
+    );
+    if (key === undefined) return rows.flat();
+    const seen = new Set<string>();
+    return rows.flat().filter((row) => {
+      const id = key(row);
+      if (seen.has(id)) return false;
+      seen.add(id);
+      return true;
+    });
+  });
+
+/**
+ * Workspace projects whose name has the shape Alchemy generates.
+ */
+export const ownedProjects = Effect.fn(function* () {
+  const projects = yield* workspaceLiveProjects();
+  return projects.filter((project) => matchesAlchemyPhysicalName(project.name));
+});
+
+/**
+ * The projects `alchemy nuke` may delete: name-shaped projects.
+ */
+export const listOwnedProjects = () => ownedProjects();
 
 /**
  * Live environment ids under a project, including the stamped primary.
@@ -333,10 +607,7 @@ export const projectEnvironmentIds = (project: { projectId: string; environmentI
     ),
   );
 
-/**
- * Observe a Project from its last known attributes or its props. `lookup`
- * passes the ids it was given as a partial `output`, as a refresh would.
- */
+/** Observe a Project from its last known attributes or its props. */
 const readProjectAttributes = Effect.fn(function* ({
   id,
   olds,
@@ -347,16 +618,22 @@ const readProjectAttributes = Effect.fn(function* ({
   output?: Partial<Project["Attributes"]>;
 }) {
   const name = yield* resolveName(id, olds?.name, output?.name);
-  const workspaceId = output?.workspaceId ?? olds?.workspaceId ?? (yield* currentWorkspaceId());
-  const found =
-    (output?.projectId !== undefined ? yield* getById(output.projectId) : undefined) ??
-    (yield* findByName(workspaceId, name));
+  let workspaceId = output?.workspaceId ?? olds?.workspaceId;
+  let found;
+  if (output !== undefined) {
+    found = output.projectId !== undefined ? yield* getById(output.projectId) : undefined;
+  } else {
+    workspaceId ??= yield* currentWorkspaceId();
+    found = yield* findByName(workspaceId, name);
+  }
   if (found === undefined) return undefined;
   const attrs = yield* fillEnvironmentId(
     toAttrs(found, { name, workspaceId, environmentId: output?.environmentId }),
   );
   if (output !== undefined) return attrs;
-  return matchesAlchemyPhysicalName(found.name) ? attrs : Unowned(attrs);
+  return olds?.name === undefined && matchesAlchemyPhysicalName(found.name)
+    ? attrs
+    : Unowned(attrs);
 });
 
 export const ProjectProvider = () =>
@@ -364,38 +641,60 @@ export const ProjectProvider = () =>
     stables: ["projectId", "workspaceId", "environmentId"],
 
     diff: Effect.fn(function* ({ news, output }) {
-      if (news === undefined || !isResolved(news)) return undefined;
-      if (output === undefined) return undefined;
+      if (news === undefined || output === undefined) return undefined;
+      const workspaceId = "workspaceId" in news ? news.workspaceId : undefined;
       const workspaceChanged =
-        news.workspaceId !== undefined && news.workspaceId !== output.workspaceId;
+        (workspaceId !== undefined &&
+          typeof workspaceId !== "string" &&
+          !isResolved(workspaceId)) ||
+        (typeof workspaceId === "string" && workspaceId !== output.workspaceId);
       if (workspaceChanged) {
         return { action: "replace" as const };
       }
       return undefined;
     }),
 
-    lookup: ({ projectId }) =>
-      // The ids find it; an empty name only stops `read` deriving a physical
-      // name, which needs a deploy's resource context. Railway answers an id
-      // it doesn't know with Not Authorized, so that is a miss too.
-      readProjectAttributes({ id: projectId, output: { projectId, name: "" } }).pipe(
-        Effect.map((attrs) => (attrs === undefined ? undefined : stripUnowned(attrs))),
+    lookup: Effect.fn(function* (props: ProjectLookup) {
+      if ("name" in props) {
+        const workspaceId = props.workspaceId ?? (yield* currentWorkspaceId());
+        return yield* lookupProjectByName(props.name, workspaceId);
+      }
+      // Railway answers an id it doesn't know with Not Authorized, so that is a miss too.
+      return yield* lookupProjectById(props.projectId).pipe(
         Effect.catchTag("RailwayForbidden", () => Effect.undefined),
-      ),
+      );
+    }),
 
     read: readProjectAttributes,
 
     list: listOwnedProjects,
 
-    reconcile: Effect.fn(function* ({ id, news, output }) {
+    reconcile: Effect.fn(function* ({ id, fqn, news, olds, output }) {
       const props = news ?? {};
       const name = yield* resolveName(id, props.name, output?.name);
       const workspaceId = props.workspaceId ?? output?.workspaceId ?? (yield* currentWorkspaceId());
 
       let current: CloudProject | undefined =
-        output?.projectId !== undefined ? yield* getById(output.projectId) : undefined;
-      if (current === undefined) {
-        current = yield* findByName(workspaceId, name);
+        output?.projectId !== undefined
+          ? yield* getById(output.projectId)
+          : yield* findByName(workspaceId, name);
+      // With no stored id, a same-named project is ours only when Alchemy generated the
+      // name or the resource adopts.
+      if (
+        output?.projectId === undefined &&
+        current !== undefined &&
+        props.name !== undefined &&
+        !(yield* resolveAdopt(fqn))
+      ) {
+        return yield* new OwnedBySomeoneElse({
+          message:
+            `Cannot create Railway project '${name}': the workspace already has one under that ` +
+            `name (${current.id}) that this Alchemy stage did not create. Choose another name, ` +
+            "or deploy again with --adopt to take it over.",
+          resourceType: "Railway.Project",
+          logicalId: id,
+          physicalName: name,
+        });
       }
 
       if (current === undefined) {
@@ -406,8 +705,27 @@ export const ProjectProvider = () =>
           ...(props.defaultEnvironmentName !== undefined
             ? { defaultEnvironmentName: props.defaultEnvironmentName }
             : {}),
-        }).pipe(Effect.catchTag("RailwayValidationError", () => Effect.undefined));
-        current = created ?? (yield* findByName(workspaceId, name));
+        });
+        // Railway lets project names repeat, so racing creators keep the first-created one.
+        const first =
+          output?.projectId === undefined ? yield* firstByName(workspaceId, name) : undefined;
+        if (first !== undefined && first.id !== created.id) {
+          yield* deleteProjectById(created.id);
+          if (props.name !== undefined && !(yield* resolveAdopt(fqn))) {
+            return yield* new OwnedBySomeoneElse({
+              message:
+                `Cannot create Railway project '${name}': another deploy created one under ` +
+                `that name (${first.id}) at the same time. Choose another name, or deploy ` +
+                "again with --adopt to take it over.",
+              resourceType: "Railway.Project",
+              logicalId: id,
+              physicalName: name,
+            });
+          }
+          current = first;
+        } else {
+          current = created;
+        }
       }
 
       if (current === undefined || isGone(current)) {
@@ -415,29 +733,29 @@ export const ProjectProvider = () =>
       }
 
       const nameChanged = current.name !== name;
-      const observedDescription = current.description ?? undefined;
+      const desiredDescription =
+        props.description ?? (olds?.description !== undefined ? "" : undefined);
       const descriptionChanged =
-        props.description !== undefined && props.description !== observedDescription;
+        desiredDescription !== undefined && desiredDescription !== (current.description ?? "");
       if (nameChanged || descriptionChanged) {
         current = yield* projectUpdate(current.id, {
           ...(nameChanged ? { name } : {}),
-          ...(descriptionChanged ? { description: props.description } : {}),
+          ...(descriptionChanged ? { description: desiredDescription } : {}),
         });
       }
 
       return yield* fillEnvironmentId(
-        toAttrs(current, { name, workspaceId, environmentId: output?.environmentId }),
+        toAttrs(current, {
+          name,
+          workspaceId,
+          environmentId: current.id === output?.projectId ? output.environmentId : undefined,
+        }),
       );
     }),
 
     delete: Effect.fn(function* ({ output }) {
       const projectId = output.projectId;
       if (projectId.length === 0) return;
-      yield* projectDelete(projectId).pipe(Effect.catchTag("RailwayNotFound", () => Effect.void));
-      yield* waitUntilDeleted(
-        "Project",
-        projectId,
-        getById(projectId).pipe(Effect.map((project) => project === undefined)),
-      );
+      yield* deleteProjectById(projectId);
     }),
   });

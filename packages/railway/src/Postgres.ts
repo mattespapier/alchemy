@@ -32,7 +32,7 @@ import {
   waitUntilDeleted,
 } from "./GraphQL.ts";
 import { createRailwayName, matchesAlchemyPhysicalName } from "./Metadata.ts";
-import { ownedProjects, type Project } from "./Project.ts";
+import { ownedProjects, type Project, type ProjectRef } from "./Project.ts";
 import type { Providers } from "./Providers.ts";
 import { waitOutVolumeCreateThrottle, withEnvironmentConfigLock } from "./transient.ts";
 
@@ -106,7 +106,7 @@ export interface PostgresProps {
    * Parent Railway Project. Accepts a `Railway.Project` or an Effect
    * that produces one. Changing the Project replaces Postgres.
    */
-  project: Ref<Project>;
+  project: Ref<Project | ProjectRef>;
   /**
    * Environment to deploy into. Accepts a `Railway.Project` (primary
    * environment), a `Railway.Environment`, or `{ environmentId }`.
@@ -228,7 +228,7 @@ const resolvePostgresProps = (
     const resolved = Effect.isEffect(props) ? yield* props : props;
     if (globalThis.__ALCHEMY_RUNTIME__) return resolved;
     const project = Effect.isEffect(resolved.project)
-      ? yield* resolved.project as Effect.Effect<Project, never, Providers>
+      ? yield* resolved.project as Effect.Effect<Project | ProjectRef, never, Providers>
       : resolved.project;
     const environment =
       resolved.environment === undefined
