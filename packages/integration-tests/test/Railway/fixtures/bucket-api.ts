@@ -4,8 +4,9 @@ import { HttpServerRequest } from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Stream from "effect/Stream";
 import { Site } from "./bindings-shared.ts";
+import { BucketApi } from "./bucket-api-tag.ts";
 
-export { Site };
+export { BucketApi, Site };
 
 export const BUCKET_PORT = 3000;
 export const OBJECT_KEY = "alchemy-marker.txt";
@@ -26,8 +27,7 @@ export const Spare = Railway.Bucket("Spare", {
  * bindings put the buckets' settings on the Service. Each route takes the
  * object key as `?key=`.
  */
-export default class BucketApi extends Railway.Service<BucketApi>()(
-  "BucketApi",
+export const BucketApiLive = BucketApi.make(
   {
     project: Site,
     main: import.meta.url,
@@ -44,6 +44,7 @@ export default class BucketApi extends Railway.Service<BucketApi>()(
     const deleteSpare = yield* Railway.DeleteObject(Spare);
 
     return {
+      ping: () => Effect.succeed("pong"),
       fetch: Effect.gen(function* () {
         const request = yield* HttpServerRequest;
         const url = new URL(request.url, "http://service");
@@ -121,4 +122,6 @@ export default class BucketApi extends Railway.Service<BucketApi>()(
       Railway.DeleteObjectHttp,
     ]),
   ),
-) {}
+);
+
+export default BucketApiLive;

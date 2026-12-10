@@ -19,7 +19,8 @@ import { MinimumLogLevel } from "effect/References";
 import * as Schedule from "effect/Schedule";
 import * as Stream from "effect/Stream";
 import { Site } from "./fixtures/bindings-shared.ts";
-import BucketApi, {
+import BucketApiLive, {
+  BucketApi,
   Data as BucketData,
   OBJECT_BODY,
   OBJECT_KEY,
@@ -134,10 +135,12 @@ const Stack = Alchemy.Stack(
       environment: cache,
       applicationPort: Railway.REDIS_PORT,
     });
-    const redisApi = yield* RedisApi;
     const bucket = yield* BucketData;
     const spare = yield* SpareBucket;
-    const bucketApi = yield* BucketApi;
+    const { redisApi, bucketApi } = yield* Effect.all({
+      redisApi: RedisApi,
+      bucketApi: BucketApi,
+    }).pipe(Effect.provide(BucketApiLive));
     return {
       redisProjectId: cache.projectId,
       redisEnvironmentId: cache.environmentId,
@@ -402,6 +405,34 @@ describe(
             expect(spareListed.keys).toEqual(["own-spare.txt"]);
             yield* getJson(out.bucketUrl!, "/delete?key=own-data.txt");
             yield* getJson(out.bucketUrl!, "/spare/delete?key=own-spare.txt");
+          }).pipe(logLevel),
+          { timeout: 120_000 },
+        );
+      },
+    );
+
+    describe(
+      "bindService",
+      { tags: ["provider:railway:bind", "provider:railway:variable"] },
+      () => {
+        test(
+          "calls a tagged Service over .railway.internal and surfaces RpcUnauthorized and RpcCallError",
+          Effect.gen(function* () {
+            const out = yield* stack;
+            const rpc = (yield* getJson(out.redisUrl!, "/rpc-check")) as {
+              ok?: boolean;
+              pong?: string;
+              unauthorizedTag?: string;
+              unauthorizedMethod?: string;
+              callErrorTag?: string;
+              callErrorMessage?: string;
+            };
+            expect(rpc.ok).toEqual(true);
+            expect(rpc.pong).toEqual("pong");
+            expect(rpc.unauthorizedTag).toEqual("Railway.RpcUnauthorized");
+            expect(rpc.unauthorizedMethod).toEqual("ping");
+            expect(rpc.callErrorTag).toEqual("Railway.RpcCallError");
+            expect(rpc.callErrorMessage).toContain('HTTP 404: Unknown RPC method "missing"');
           }).pipe(logLevel),
           { timeout: 120_000 },
         );

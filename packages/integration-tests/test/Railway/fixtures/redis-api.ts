@@ -1,11 +1,21 @@
 import * as Railway from "@alchemy.run/railway";
+import { rpcEnvKeys } from "@alchemy.run/railway/rpc-token";
+import {
+  CurrentRuntimeContext,
+  RuntimeContext,
+  type BaseRuntimeContext,
+} from "alchemy/RuntimeContext";
 import * as Effect from "effect/Effect";
 import { HttpServerRequest } from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
-import { Cache, REDIS_KEY, REDIS_VALUE, Site } from "./redis-shared.ts";
-import { Partition } from "./suite-env.ts";
+import * as Redacted from "effect/Redacted";
+import { Site } from "./bindings-shared.ts";
+import { BucketApi } from "./bucket-api-tag.ts";
+import { REDIS_KEY, REDIS_VALUE } from "./redis-shared.ts";
 
-export { Cache, REDIS_KEY, REDIS_VALUE, Site };
+export const Cache = Railway.Redis("Cache", { project: Site });
+
+export { REDIS_KEY, REDIS_VALUE, Site };
 
 export const REDIS_PORT = 3000;
 
@@ -17,12 +27,12 @@ export default class RedisApi extends Railway.Service<RedisApi>()(
   "RedisApi",
   {
     project: Site,
-    environment: Partition,
     main: import.meta.url,
     port: REDIS_PORT,
   },
   Effect.gen(function* () {
     const cache = yield* Railway.ReadWriteRedis(Cache);
+    const bucketRpc = yield* Railway.bindService(BucketApi);
 
     return {
       fetch: Effect.gen(function* () {
@@ -44,6 +54,55 @@ export default class RedisApi extends Railway.Service<RedisApi>()(
           return yield* HttpServerResponse.json({
             ok: value === REDIS_VALUE,
             value,
+          });
+        }
+
+        if (path === "/rpc-check") {
+          const pong = yield* bucketRpc.ping();
+          const rpcKeys = rpcEnvKeys("BucketApi");
+          const currentRuntime = yield* CurrentRuntimeContext;
+          const wrongTokenRuntime: BaseRuntimeContext = {
+            Type: "Railway.Service",
+            id: "RedisApi",
+            env: {},
+            get: <T>(key: string) =>
+              key === rpcKeys.token
+                ? Effect.succeed(Redacted.make("wrong-rpc-token") as T)
+                : currentRuntime !== undefined
+                  ? currentRuntime.get<T>(key)
+                  : Effect.undefined,
+            set: (key) => Effect.succeed(key),
+          };
+          const wrongStub = yield* Railway.bindService(BucketApi).pipe(
+            Effect.provideService(RuntimeContext, wrongTokenRuntime),
+          );
+          const unauthorized: unknown = yield* Effect.flip(
+            wrongStub.ping() as Effect.Effect<string, unknown>,
+          );
+          const missingMethod: unknown = Reflect.get(bucketRpc, "missing");
+          // Probing an undeclared RPC method on the Proxy stub requires narrowing its Effect return type.
+          const missingEffect =
+            typeof missingMethod === "function"
+              ? (missingMethod() as Effect.Effect<unknown, unknown>)
+              : undefined;
+          const unknownMethod: unknown =
+            missingEffect !== undefined ? yield* Effect.flip(missingEffect) : undefined;
+          return yield* HttpServerResponse.json({
+            ok: true,
+            pong,
+            unauthorizedTag:
+              unauthorized instanceof Error && unauthorized instanceof Railway.RpcUnauthorized
+                ? unauthorized._tag
+                : "unexpected",
+            unauthorizedMethod:
+              unauthorized instanceof Error && unauthorized instanceof Railway.RpcUnauthorized
+                ? unauthorized.method
+                : undefined,
+            callErrorTag:
+              unknownMethod instanceof Error && unknownMethod instanceof Railway.RpcCallError
+                ? unknownMethod._tag
+                : "unexpected",
+            callErrorMessage: String(unknownMethod),
           });
         }
 
