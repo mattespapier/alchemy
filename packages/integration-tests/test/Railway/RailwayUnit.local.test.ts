@@ -1,10 +1,15 @@
+import * as net from "node:net";
 import * as Railway from "@alchemy.run/railway";
 import { RAILWAY_AUTH_PROVIDER_NAME, RailwayAuth } from "@alchemy.run/railway/AuthProvider";
 import type {
   RailwayAuthConfig,
   RailwayResolvedCredentials,
 } from "@alchemy.run/railway/AuthProvider";
-import { createRailwayHostedSupport } from "@alchemy.run/railway/hosted";
+import {
+  createRailwayFunctionRuntimeContext,
+  createRailwayFunctionSupport,
+  createRailwayHostedSupport,
+} from "@alchemy.run/railway/hosted";
 import {
   matchesAlchemyEnvironmentName,
   matchesAlchemyPhysicalName,
@@ -22,9 +27,13 @@ import * as ConfigProvider from "effect/ConfigProvider";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import { ChildProcess } from "effect/process";
+import { ChildProcessSpawner } from "effect/process/ChildProcessSpawner";
 import * as Redacted from "effect/Redacted";
+import * as Schedule from "effect/Schedule";
 
 const unitTags = ["unit", "provider:railway", "local"];
 
@@ -191,5 +200,199 @@ describe("Railway hosted build errors", { tags: unitTags }, () => {
         actions: {},
       }),
     ),
+  );
+
+  it.effect(
+    "fails with FunctionBundleNotSingleFile when a Function bundle emits multiple output files",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const virtualEntryPlugin = yield* Bundle.virtualEntryPlugin;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "alchemy-railway-fn-bundle-" });
+        const entry = path.join(root, "handler.ts");
+        yield* fs.writeFileString(
+          entry,
+          "export default async function handler() { return new Response('ok'); }\n",
+        );
+
+        const hosted = createRailwayFunctionSupport({
+          stackName: "railway-unit",
+          stage: "unit",
+          virtualEntryPlugin,
+        });
+
+        const error = yield* hosted
+          .bundleToSource({
+            main: entry,
+            isExternal: true,
+            build: {
+              output: { sourcemap: true },
+            },
+          })
+          .pipe(Effect.flip);
+
+        expect(error).toBeInstanceOf(Railway.FunctionBundleNotSingleFile);
+        expect(error._tag).toBe("Railway.FunctionBundleNotSingleFile");
+        if (error instanceof Railway.FunctionBundleNotSingleFile) {
+          expect(error.files.length).toBeGreaterThan(1);
+          expect(error.files).toContain("index.mjs");
+        }
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("resolves Function package pin versions from the user project directory first", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const virtualEntryPlugin = yield* Bundle.virtualEntryPlugin;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "alchemy-railway-fn-pin-" });
+      const pkgDir = path.join(root, "node_modules", "user-pin-example");
+      yield* fs.makeDirectory(pkgDir, { recursive: true });
+      yield* fs.writeFileString(
+        path.join(root, "package.json"),
+        JSON.stringify({ name: "user-project", private: true }),
+      );
+      yield* fs.writeFileString(
+        path.join(pkgDir, "package.json"),
+        JSON.stringify({ name: "user-pin-example", version: "2.3.4", main: "index.js" }),
+      );
+      yield* fs.writeFileString(path.join(pkgDir, "index.js"), "export const tag = 'ok';\n");
+      const entry = path.join(root, "handler.ts");
+      yield* fs.writeFileString(
+        entry,
+        `import { tag } from "user-pin-example";\nexport default async function handler() { return new Response(tag); }\n`,
+      );
+
+      const hosted = createRailwayFunctionSupport({
+        stackName: "railway-unit",
+        stage: "unit",
+        virtualEntryPlugin,
+      });
+
+      const result = yield* hosted.bundleToSource({
+        main: entry,
+        isExternal: true,
+        build: { install: ["user-pin-example"] },
+      });
+
+      expect(result.source).toContain('import "user-pin-example@2.3.4";');
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.live(
+    "redacts HTTP 500 error bodies in both createRailwayFunctionRuntimeContext and async canvas wrapper",
+    () =>
+      Effect.gen(function* () {
+        const secret = "top-secret-500-redaction-token";
+
+        const runtimeGlobals = globalThis as typeof globalThis & {
+          __aFF?: (request: Request) => Promise<Response>;
+        };
+        yield* Effect.acquireRelease(
+          Effect.sync(() => {
+            const prevRuntime = globalThis.__ALCHEMY_RUNTIME__;
+            const prevHandler = runtimeGlobals.__aFF;
+            globalThis.__ALCHEMY_RUNTIME__ = true;
+            return { prevRuntime, prevHandler };
+          }),
+          ({ prevRuntime, prevHandler }) =>
+            Effect.sync(() => {
+              globalThis.__ALCHEMY_RUNTIME__ = prevRuntime;
+              runtimeGlobals.__aFF = prevHandler;
+            }),
+        );
+        const rc = createRailwayFunctionRuntimeContext("Railway.Function")("RedactedFn");
+        yield* rc.serve(
+          Effect.succeed(
+            HttpServerResponse.text("ok", {
+              headers: { [`x-bad\r\n${secret}`]: "1" },
+            }),
+          ),
+        );
+        const registered = runtimeGlobals.__aFF;
+        expect(registered).toBeDefined();
+        const effectResponse = yield* Effect.tryPromise(() =>
+          registered!(new Request("http://127.0.0.1/")),
+        );
+        const effectBody = yield* Effect.tryPromise(() => effectResponse.text());
+        expect(effectResponse.status).toBe(500);
+        expect(effectBody).toBe("Internal Server Error");
+        expect(effectBody).not.toContain(secret);
+
+        yield* rc.serve(Effect.die(new Error(`handler-boom:${secret}`)));
+        const handlerFailure = yield* Effect.tryPromise(() =>
+          runtimeGlobals.__aFF!(new Request("http://127.0.0.1/")),
+        );
+        const handlerBody = yield* Effect.tryPromise(() => handlerFailure.text());
+        expect(handlerFailure.status).toBe(500);
+        expect(handlerBody).not.toContain(secret);
+        expect(handlerBody).not.toContain("handler-boom");
+
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const spawner = yield* ChildProcessSpawner;
+        const virtualEntryPlugin = yield* Bundle.virtualEntryPlugin;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "alchemy-railway-fn-500-" });
+        const entry = path.join(root, "handler.ts");
+        yield* fs.writeFileString(
+          entry,
+          `export default async function handler() {\n  throw new Error(${JSON.stringify(`async-boom:${secret}`)});\n}\n`,
+        );
+
+        const hosted = createRailwayFunctionSupport({
+          stackName: "railway-unit",
+          stage: "unit",
+          virtualEntryPlugin,
+        });
+        const bundled = yield* hosted.bundleToSource({
+          main: entry,
+          isExternal: true,
+        });
+        const wrapperPath = path.join(root, "wrapper.mjs");
+        yield* fs.writeFileString(wrapperPath, bundled.source);
+
+        const port = yield* Effect.tryPromise(
+          () =>
+            new Promise<number>((resolve, reject) => {
+              const server = net.createServer();
+              server.unref();
+              server.on("error", reject);
+              server.listen(0, "127.0.0.1", () => {
+                const address = server.address();
+                if (address === null || typeof address === "string") {
+                  server.close(() => reject(new Error("failed to allocate loopback port")));
+                  return;
+                }
+                const assigned = address.port;
+                server.close((err) => (err ? reject(err) : resolve(assigned)));
+              });
+            }),
+        );
+
+        yield* spawner.spawn(
+          ChildProcess.make("bun", [wrapperPath], {
+            env: { PORT: String(port) },
+            extendEnv: true,
+            stdout: "ignore",
+            stderr: "ignore",
+          }),
+        );
+
+        const asyncResponse = yield* Effect.tryPromise(() =>
+          fetch(`http://127.0.0.1:${port}/`, { headers: { connection: "close" } }),
+        ).pipe(
+          Effect.retry({
+            schedule: Schedule.spaced("50 millis"),
+            times: 60,
+          }),
+        );
+        const asyncBody = yield* Effect.tryPromise(() => asyncResponse.text());
+        expect(asyncResponse.status).toBe(500);
+        expect(asyncBody).toBe("Internal Server Error");
+        expect(asyncBody).not.toContain(secret);
+        expect(asyncBody).not.toContain("async-boom");
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+    { exclusive: true },
   );
 });

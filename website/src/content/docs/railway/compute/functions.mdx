@@ -5,9 +5,9 @@ description: Effect-native canvas Functions, marketplace templates, sandboxes, a
 
 A [`Railway.Function`](/providers/railway/function) is an Effect
 program on Railway's canvas Function runtime: a **single TypeScript
-file** on Bun. No GitHub repo. No Docker. No registry. Distinct from
-Effect-native [`Service({ main })`](/railway/compute/services),
-which uploads a generated Dockerfile. Cap is 96KB once encoded.
+file** on Bun. No GitHub repo, no local Docker, no registry. Distinct
+from Effect-native [`Service({ main })`](/railway/compute/services),
+which uploads a generated Dockerfile you can customize.
 
 Marketplace [`Template`](/providers/railway/template)s deploy a
 serialized config into a Project. [`Sandbox`](/providers/railway/sandbox)
@@ -41,15 +41,27 @@ export default class Ping extends Railway.Function<Ping>()(
 ```
 
 `main: import.meta.url` is the bundle entrypoint. Alchemy bundles
-this file with Rolldown into one JS file and writes it as the
-Function's `startCommand`. Railway does **not** pull a registry
-image.
+this file with Rolldown into one JS file. Railway caps a Function's
+start command at 96KB once encoded:
+
+- A bundle that fits is written into the `startCommand`, and the
+  deploy is quick.
+- A bigger bundle (any Effect-native Function, which carries Alchemy's
+  runtime) is uploaded the way `railway up` uploads a Service. Railway
+  builds a two-line image `FROM` the Function runtime with the bundle
+  in it, and the start command keeps only a loader. The build makes the
+  deploy slower; you need no Docker or registry of your own.
+
+The service stays a canvas Function on the runtime image either way.
+A bundle that grows past the cap or shrinks back under it switches on
+the next deploy. Inline `source` or `path` over the cap fails with
+`Railway.FunctionTooLarge`.
 
 ## Schemaless RPC
 
-Return methods next to `fetch`. Run `yield* Railway.enableRailwayRpc()` in the constructor
-(the canvas start command is capped at 96KB, so the dispatcher is
-opt-in). Another Function or Service binds the class and calls
+Return methods next to `fetch`. Run `yield* Railway.enableRailwayRpc()` in init
+(the dispatcher is opt-in, so a Function without RPC stays small).
+Another Function or Service binds the class and calls
 them over `{name}.railway.internal` with a shared token. Public
 `*.up.railway.app` traffic to `/__rpc__/*` gets 401 even with the
 token — this is not a public API.
@@ -179,7 +191,7 @@ const agent = yield* Railway.CloudAgent("Coder", {
 ## Where next
 
 [Services](/railway/compute/services) is the container when you need
-Docker (`main`). Functions stay on the canvas runtime.
+your own image or Dockerfile. Functions stay on the canvas runtime.
 The [`Function`](/providers/railway/function),
 [`Template`](/providers/railway/template),
 [`Sandbox`](/providers/railway/sandbox), and

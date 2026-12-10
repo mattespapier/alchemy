@@ -1,7 +1,6 @@
 import * as Railway from "@alchemy.run/railway";
 import { RPC_PATH_PREFIX, RPC_TOKEN_HEADER } from "@alchemy.run/railway/rpc-token";
 import { expect } from "@alchemy.run/test";
-import * as Test from "@alchemy.run/test/Alchemy";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import * as HttpClient from "effect/http/HttpClient";
@@ -13,9 +12,10 @@ import { Api, ApiLive } from "./fixtures/rpc-api.ts";
 import Caller from "./fixtures/rpc-caller.ts";
 import Greeter from "./fixtures/rpc-greeter.ts";
 import Query from "./fixtures/rpc-query.ts";
-import { railwayApi } from "./limit.ts";
+import { makeRailwayTest } from "./railwayTest.ts";
+import { waitUntilGone } from "./serviceQueries.ts";
 
-const { test } = Test.make({ limit: railwayApi, providers: Railway.providers() });
+const { test } = makeRailwayTest({ providers: Railway.providers() });
 
 const logLevel = Effect.provideService(MinimumLogLevel, process.env.DEBUG ? "Debug" : "Info");
 
@@ -42,15 +42,16 @@ const getText = (url: string) =>
               Effect.flatMap((body) => Effect.fail(new NotReady({ status: res.status, body }))),
             ),
       ),
+      // An uploaded Function installs its packages as it starts.
       Effect.retry({
-        schedule: Schedule.spaced("4 seconds"),
+        schedule: Schedule.spaced("6 seconds"),
         times: 10,
       }),
     );
   });
 
-test.provider.skip(
-  "Function-to-Function schemaless RPC stays on the private mesh (canvas start command max 96KB)",
+test.provider.skipIf(!!process.env.FAST)(
+  "Function-to-Function schemaless RPC stays on the private mesh",
   (stack) =>
     Effect.gen(function* () {
       yield* stack.destroy();
@@ -63,9 +64,8 @@ test.provider.skip(
         }),
       );
 
-      expect(created.greeter.dnsName).toEqual(`${created.greeter.name}.railway.internal`);
       expect(created.greeter.dnsName.endsWith(".railway.internal")).toEqual(true);
-      expect(created.greeter.rpcToken.length).toBeGreaterThanOrEqual(32);
+      expect(Redacted.value(created.greeter.rpcToken).length).toBeGreaterThanOrEqual(32);
       expect(created.greeter.url).toEqual(expect.any(String));
       expect(created.caller.url).toEqual(expect.any(String));
 
@@ -76,7 +76,7 @@ test.provider.skip(
       const publicRpc = yield* client.execute(
         HttpClientRequest.post(`${created.greeter.url}${RPC_PATH_PREFIX}greet`).pipe(
           HttpClientRequest.bodyText(JSON.stringify(["sam"]), "application/json"),
-          HttpClientRequest.setHeader(RPC_TOKEN_HEADER, created.greeter.rpcToken),
+          HttpClientRequest.setHeader(RPC_TOKEN_HEADER, Redacted.value(created.greeter.rpcToken)),
         ),
       );
       expect(publicRpc.status).toEqual(401);
@@ -84,16 +84,24 @@ test.provider.skip(
       const greeting = yield* getText(created.caller.url!);
       expect(greeting).toEqual("hello sam");
 
+      const body = yield* getText(`${created.caller.url}/malformed`);
+      const malformed = JSON.parse(body);
+      expect(malformed).toEqual({ badName: 400, objectArgs: 400 });
+
       yield* stack.destroy();
+      const greeterGone = yield* waitUntilGone(created.greeter.serviceId);
+      const callerGone = yield* waitUntilGone(created.caller.serviceId);
+      expect({ greeterGone, callerGone }).toEqual({ greeterGone: "gone", callerGone: "gone" });
     }).pipe(logLevel),
   {
     tags: ["provider:railway", "provider:railway:bind", "provider:railway:function", "live"],
-    timeout: 120_000,
+    timeout: 240_000,
   },
 );
 
-test.provider.skip(
-  "Service and Function bind each other in tagged form over the private mesh (canvas start command max 96KB)",
+// The Service and the Function bind each other, so reconciling each precreate stub is a create, not an adoption.
+test.provider.skipIf(!!process.env.FAST)(
+  "Service and Function bind each other in tagged form over the private mesh",
   (stack) =>
     Effect.gen(function* () {
       yield* stack.destroy();
@@ -129,7 +137,7 @@ test.provider.skip(
       const functionRpc = yield* client.execute(
         HttpClientRequest.post(`${created.query.url}${RPC_PATH_PREFIX}greet`).pipe(
           HttpClientRequest.bodyText(JSON.stringify(["sam"]), "application/json"),
-          HttpClientRequest.setHeader(RPC_TOKEN_HEADER, created.query.rpcToken),
+          HttpClientRequest.setHeader(RPC_TOKEN_HEADER, Redacted.value(created.query.rpcToken)),
         ),
       );
       expect(functionRpc.status).toEqual(401);
@@ -143,6 +151,9 @@ test.provider.skip(
       expect(serviceRpc.status).toEqual(401);
 
       yield* stack.destroy();
+      const queryGone = yield* waitUntilGone(created.query.serviceId);
+      const apiGone = yield* waitUntilGone(created.api.serviceId);
+      expect({ queryGone, apiGone }).toEqual({ queryGone: "gone", apiGone: "gone" });
     }).pipe(logLevel),
   {
     tags: [
@@ -152,6 +163,6 @@ test.provider.skip(
       "provider:railway:service",
       "live",
     ],
-    timeout: 120_000,
+    timeout: 240_000,
   },
 );

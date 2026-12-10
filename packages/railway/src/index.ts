@@ -21,7 +21,7 @@ export * from "./GetObjectHttp.ts";
 export { CreateOutcomeUnknown, DeleteNeedsAdmin, ResourceDeletionPending } from "./GraphQL.ts";
 export * from "./HeadObject.ts";
 export * from "./HeadObjectHttp.ts";
-export { ExtraFileMissing } from "./hosted.ts";
+export { ExtraFileMissing, FunctionBundleNotSingleFile, FunctionPinUnresolved } from "./hosted.ts";
 export { DeploymentListTimedOut } from "./internal/deploymentWait.ts";
 export { MountDeploymentPending } from "./internal/serviceInstance.ts";
 export * from "./ListObjectsV2.ts";

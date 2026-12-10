@@ -12,6 +12,7 @@ import { ResourceContext } from "alchemy/ResourceContext";
 import * as Stack from "alchemy/Stack";
 import { Stage } from "alchemy/Stage";
 import { InMemoryService, State, type ResourceState } from "alchemy/State";
+import { sha256 } from "alchemy/Util/sha256";
 import { ServerProvider as WebsiteServerProvider } from "alchemy/Website/Server";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
@@ -1567,6 +1568,171 @@ describe(
         expect(otherEnvPlan.resources.Api?.action).toBe("replace");
         if (otherEnvPlan.resources.Api?.action === "replace") {
           expect(otherEnvPlan.resources.Api.deleteFirst).toBe(true);
+        }
+      }),
+    );
+
+    test(
+      "Function.diff plans an in-place update for plain-string persisted rpcToken and noop when Redacted",
+      Effect.gen(function* () {
+        const ref = { projectId: "proj-1", environmentId: "env-1", workspaceId: "ws-1" };
+        const rpcToken = Redacted.make("tok-1");
+        const source = "export default { fetch: () => new Response('ok') };";
+        const codeHash = yield* sha256(source);
+        const baseFnAttr = {
+          serviceId: "svc-fn",
+          name: "fn",
+          projectId: "proj-1",
+          environmentId: "env-1",
+          image: "ghcr.io/railwayapp/function-bun:latest",
+          runtime: "bun",
+          cronSchedule: undefined,
+          sleepApplication: undefined,
+          region: "us-west2",
+          port: undefined,
+          dnsName: "fn.railway.internal",
+          url: undefined,
+          domain: undefined,
+          domainId: undefined,
+          deploymentId: "dep-fn",
+          code: { hash: codeHash },
+        };
+        const fnProps = {
+          project: ref,
+          environment: undefined,
+          source,
+          rpcToken,
+          isExternal: true,
+        };
+        const tokenRow: ResourceState = {
+          ...createdRow("FnRpcToken", "Alchemy.Random", {}, { text: rpcToken }),
+          downstream: ["Fn"],
+        };
+
+        yield* seedStack(TEST_STACK, {
+          FnRpcToken: tokenRow,
+          Fn: createdRow("Fn", "Railway.Function", fnProps, {
+            ...baseFnAttr,
+            rpcToken: "tok-1",
+          }),
+        });
+        const legacyPlan = yield* runPlan(
+          TEST_STACK,
+          Railway.Function("Fn", {
+            project: ref,
+            source,
+          }),
+        );
+        expect(legacyPlan.resources.Fn?.action).toBe("update");
+
+        yield* seedStack(OTHER_STACK, {
+          FnRpcToken: tokenRow,
+          Fn: createdRow("Fn", "Railway.Function", fnProps, {
+            ...baseFnAttr,
+            rpcToken,
+          }),
+        });
+        const redactedPlan = yield* runPlan(
+          OTHER_STACK,
+          Railway.Function("Fn", {
+            project: ref,
+            source,
+          }),
+        );
+        expect(redactedPlan.resources.Fn?.action).toBe("noop");
+      }),
+    );
+
+    test(
+      "Function.diff replaces delete-first on pending placement only with matching explicit name",
+      Effect.gen(function* () {
+        const ref = { projectId: "proj-1", environmentId: "env-1", workspaceId: "ws-1" };
+        const source = 'export default { fetch: () => new Response("ok") };';
+        const rpcToken = Redacted.make("tok-1");
+        const tokenRow: ResourceState = {
+          ...createdRow("FnRpcToken", "Alchemy.Random", {}, { text: rpcToken }),
+          downstream: ["Fn"],
+        };
+        yield* seedStack(TEST_STACK, {
+          FnRpcToken: tokenRow,
+          Fn: createdRow(
+            "Fn",
+            "Railway.Function",
+            {
+              project: ref,
+              environment: undefined,
+              name: "worker",
+              source,
+              rpcToken,
+              isExternal: true,
+            },
+            {
+              serviceId: "svc-fn",
+              name: "worker",
+              projectId: "proj-1",
+              environmentId: "env-1",
+              image: "ghcr.io/railwayapp/function-bun:latest",
+              runtime: "bun",
+              cronSchedule: undefined,
+              sleepApplication: undefined,
+              region: "us-west2",
+              port: undefined,
+              dnsName: "worker.railway.internal",
+              url: undefined,
+              domain: undefined,
+              domainId: undefined,
+              deploymentId: "dep-fn",
+              code: { hash: "" },
+              rpcToken,
+            },
+          ),
+        });
+
+        const pendingNamedPlan = yield* runPlan(
+          TEST_STACK,
+          Effect.gen(function* () {
+            const freshEnv = yield* Railway.Environment("FreshEnv", { project: ref });
+            yield* Railway.Function("Fn", {
+              project: ref,
+              environment: freshEnv,
+              name: "worker",
+              source,
+            });
+          }),
+        );
+        expect(pendingNamedPlan.resources.Fn?.action).toBe("replace");
+        if (pendingNamedPlan.resources.Fn?.action === "replace") {
+          expect(pendingNamedPlan.resources.Fn.deleteFirst).toBe(true);
+        }
+
+        const pendingGeneratedPlan = yield* runPlan(
+          TEST_STACK,
+          Effect.gen(function* () {
+            const freshEnv = yield* Railway.Environment("FreshEnv", { project: ref });
+            yield* Railway.Function("Fn", {
+              project: ref,
+              environment: freshEnv,
+              source,
+            });
+          }),
+        );
+        expect(pendingGeneratedPlan.resources.Fn?.action).toBe("replace");
+        if (pendingGeneratedPlan.resources.Fn?.action === "replace") {
+          expect(pendingGeneratedPlan.resources.Fn.deleteFirst).not.toBe(true);
+        }
+
+        const otherEnvPlan = yield* runPlan(
+          TEST_STACK,
+          Railway.Function("Fn", {
+            project: ref,
+            environment: { environmentId: "env-2" },
+            name: "worker",
+            source,
+          }),
+        );
+        expect(otherEnvPlan.resources.Fn?.action).toBe("replace");
+        if (otherEnvPlan.resources.Fn?.action === "replace") {
+          expect(otherEnvPlan.resources.Fn.deleteFirst).toBe(true);
         }
       }),
     );

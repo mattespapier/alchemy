@@ -8,12 +8,13 @@ import {
   type PackageInstall,
 } from "alchemy/Bundle/InstalledPackages";
 import { findCwdForBundle, getStableContextDir, resolveMainPath } from "alchemy/Bundle/TempRoot";
-import { safeHttpEffect } from "alchemy/Http";
+import { isScopeEjected, safeHttpEffect, serveAsRequestRoot, type HttpEffect } from "alchemy/Http";
 import * as Output from "alchemy/Output";
 import type { ResourceBinding } from "alchemy/Resource";
 import { createContainerRuntimeContext, type HostRuntimeContext } from "alchemy/Runtime/Process";
 import { envString, envStrings, isRedactedMarker } from "alchemy/RuntimeContext";
 import { Self } from "alchemy/Self";
+import { buildEventTelemetry } from "alchemy/Telemetry";
 import {
   copyExtraFiles,
   contextRootOf,
@@ -25,16 +26,24 @@ import {
   type ExtraFile,
 } from "alchemy/Util/extraFiles";
 import { sha256, sha256Object } from "alchemy/Util/sha256";
+import * as Context from "effect/Context";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as HttpClient from "effect/http/HttpClient";
+import * as EffectHttp from "effect/http/HttpEffect";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Redacted from "effect/Redacted";
+import * as Scope from "effect/Scope";
 import type * as rolldown from "rolldown";
 import { sanitizeRailwayName } from "./Metadata.ts";
 import type { MountSpec, ServiceBinding } from "./MountVolume.ts";
+import type { serveRailwayRpc } from "./rpc-server.ts";
 import { DEFAULT_RPC_PORT } from "./rpc-token.ts";
 
 export type RailwayHostRuntimeContext = HostRuntimeContext;
@@ -56,37 +65,83 @@ export const createRailwayFunctionRuntimeContext =
   (type: string) =>
   (id: string): HostRuntimeContext => {
     const base = createContainerRuntimeContext(type)(id);
-    return {
+    const rc = {
       ...base,
       serve: ((handler, options) =>
-        Effect.sync(() => {
+        Effect.gen(function* () {
           if (!globalThis.__ALCHEMY_RUNTIME__) return;
-          const run = safeHttpEffect((globalThis as any).__R?.(options?.shape, handler) ?? handler);
+          const callerContext = yield* Effect.context<never>();
+          const runtimeContext = Option.isNone(
+            Context.getOption(callerContext, HttpClient.HttpClient),
+          )
+            ? Context.add(
+                callerContext,
+                HttpClient.HttpClient,
+                yield* Effect.provide(HttpClient.HttpClient, FetchHttpClient.layer),
+              )
+            : callerContext;
+          const runPromise = Effect.runPromiseWith(runtimeContext);
+          const serveRpc = (globalThis as { __R?: typeof serveRailwayRpc }).__R;
+          // oxlint-disable-next-line effecttsgo/unsafe-effect-type-assertion -- the host provides the request and scope at call time
+          const http = handler as HttpEffect;
+          const routed = serveRpc !== undefined ? serveRpc(options?.shape ?? {}, http) : http;
+          const run = routed.pipe(safeHttpEffect, serveAsRequestRoot);
           (
             globalThis as typeof globalThis & {
               __aFF?: (request: Request) => Promise<Response>;
             }
-          ).__aFF = async (request: Request) => {
-            try {
-              const response = await Effect.runPromise(
-                run.pipe(
-                  Effect.provideService(
-                    HttpServerRequest.HttpServerRequest,
-                    HttpServerRequest.fromWeb(request),
-                  ),
-                  Effect.scoped,
+          ).__aFF = (request: Request) => {
+            const scope = Scope.makeUnsafe();
+            const withoutBody = request.method === "HEAD";
+            return runPromise(
+              Effect.gen(function* () {
+                const context = yield* Effect.context<never>();
+                const telemetry = yield* buildEventTelemetry(context, scope, rc.telemetry);
+                return yield* Effect.gen(function* () {
+                  let response = yield* run;
+                  if (!HttpServerResponse.omitsBody(response, withoutBody)) {
+                    response = EffectHttp.scopeTransferToStream(response);
+                  }
+                  const responseContext = yield* Effect.context<never>();
+                  return HttpServerResponse.toWeb(response, {
+                    withoutBody,
+                    context: responseContext,
+                  });
+                }).pipe(Effect.provideContext(telemetry));
+              }).pipe(
+                Effect.provideService(
+                  HttpServerRequest.HttpServerRequest,
+                  HttpServerRequest.fromWeb(request),
                 ),
-              );
-              return HttpServerResponse.toWeb(response);
-            } catch (error) {
-              return new Response(String(error), { status: 500 });
-            }
+                Effect.provideService(Scope.Scope, scope),
+                // The tracer ends the request span in a later macrotask, so close the scope after
+                // it and after the reply unless HttpEffect ejected it to a streaming consumer.
+                Effect.onExit((exit) =>
+                  Exit.isSuccess(exit) && isScopeEjected(scope)
+                    ? Effect.void
+                    : Scope.close(scope, exit).pipe(
+                        Effect.delay(0),
+                        Effect.ignoreCause({ log: "Warn" }),
+                        Effect.forkDetach,
+                        Effect.asVoid,
+                      ),
+                ),
+                // The error text can hold secrets, so it goes to the deploy logs and the caller
+                // gets a fixed body.
+                Effect.catchCause((cause) =>
+                  Effect.logError(cause).pipe(
+                    Effect.as(new Response("Internal Server Error", { status: 500 })),
+                  ),
+                ),
+              ),
+            );
           };
         })) as HostRuntimeContext["serve"],
       exports: Effect.sync(() => ({
         program: Effect.void,
       })),
     } as HostRuntimeContext;
+    return rc;
   };
 
 export const DEFAULT_BASE_IMAGE = "node:26-slim";
@@ -341,12 +396,31 @@ export class FunctionBundleNotSingleFile extends Data.TaggedError(
   "Railway.FunctionBundleNotSingleFile",
 )<{
   files: readonly string[];
-}> {}
+}> {
+  override get message(): string {
+    return `Railway Function bundle must be one file, but the bundler produced ${this.files.length}: ${this.files.join(", ")}.`;
+  }
+}
+
+/**
+ * Alchemy could not read the installed version of a package a Function's start
+ * command must pin. Railway installs an unpinned import at npm `latest`.
+ */
+export class FunctionPinUnresolved extends Data.TaggedError("Railway.FunctionPinUnresolved")<{
+  packageName: string;
+}> {
+  override get message(): string {
+    return `Railway Function: could not read the installed version of "${this.packageName}" to pin it in the start command. Install it in the project that runs alchemy.`;
+  }
+}
 
 const decodeBundleText = (content: string | Uint8Array): string =>
   typeof content === "string" ? content : new TextDecoder().decode(content);
 
 const IMPORT_SPEC = /(?:from|import)\s*\(\s*["']([^"']+)["']|(?:from|import)\s+["']([^"']+)["']/g;
+
+// The import scan reads the bundle's text, so it also matches plain strings.
+const NPM_PACKAGE_NAME = /^(?:@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/;
 
 const CANVAS_PINNED = new Set(["effect", "@effect/platform-bun"]);
 
@@ -366,20 +440,70 @@ const collectCanvasPackageRoots = (
     const spec = match[1] ?? match[2];
     if (spec === undefined) continue;
     const root = parsePackageRootFromSpecifier(spec);
-    if (root !== undefined && !skipCanvasPin(root)) roots.add(root);
+    if (root !== undefined && NPM_PACKAGE_NAME.test(root) && !skipCanvasPin(root)) roots.add(root);
   }
   return [...roots].sort();
 };
 
-const readPackageVersion = (name: string): string | undefined => {
-  try {
-    const req = createRequire(import.meta.url);
-    const version = (req(`${name}/package.json`) as { version?: string }).version;
-    return typeof version === "string" && version.length > 0 ? version : undefined;
-  } catch {
-    return undefined;
+const readPackageVersion = (
+  name: string,
+  bases: ReadonlyArray<string> = [import.meta.url],
+): string | undefined => {
+  for (const base of bases) {
+    try {
+      const req = createRequire(base);
+      const version = (req(`${name}/package.json`) as { version?: string }).version;
+      if (typeof version === "string" && version.length > 0) return version;
+    } catch {
+      continue;
+    }
   }
+  return undefined;
 };
+
+/**
+ * Railway installs from the pins with no lockfile, so a range would resolve to
+ * the newest release, which can need a newer `effect`.
+ */
+const readEffectDependencyVersions = (
+  name: string,
+  bases: ReadonlyArray<string> = [import.meta.url],
+) =>
+  Effect.gen(function* () {
+    const { beside, deps } = yield* Effect.try({
+      try: () => {
+        for (const base of bases) {
+          try {
+            const req = createRequire(base);
+            const manifestPath = req.resolve(`${name}/package.json`);
+            const manifest = req(manifestPath) as { dependencies?: Record<string, string> };
+            return {
+              beside: createRequire(manifestPath),
+              deps: Object.keys(manifest.dependencies ?? {})
+                .filter((dep) => dep.startsWith("@effect/"))
+                .sort(),
+            };
+          } catch {
+            continue;
+          }
+        }
+        throw new Error(`Could not resolve ${name}/package.json`);
+      },
+      catch: () => new FunctionPinUnresolved({ packageName: name }),
+    });
+    return yield* Effect.forEach(deps, (dep) =>
+      Effect.try({
+        try: () => (beside(`${dep}/package.json`) as { version?: unknown }).version,
+        catch: () => new FunctionPinUnresolved({ packageName: dep }),
+      }).pipe(
+        Effect.flatMap((version) =>
+          typeof version === "string" && version.length > 0
+            ? Effect.succeed([dep, version] as const)
+            : Effect.fail(new FunctionPinUnresolved({ packageName: dep })),
+        ),
+      ),
+    );
+  });
 
 const pinImport = (name: string, version?: string): string => {
   const spec =
@@ -387,78 +511,123 @@ const pinImport = (name: string, version?: string): string => {
   return `import ${JSON.stringify(spec)};`;
 };
 
+/** Path of the bundled module inside an uploaded Function image. */
+export const FUNCTION_UPLOAD_MODULE_PATH = "/alchemy/i.mjs";
+
+type CanvasModule = { readonly inline: string } | { readonly path: string };
+
+const writeCanvasModule = (module: CanvasModule) =>
+  `const u=new URL("./i.mjs",import.meta.url);
+await Bun.write(u,${"inline" in module ? JSON.stringify(module.inline) : `Bun.file(${JSON.stringify(module.path)})`});`;
+
+/**
+ * Resolve static `import "pkg@version"` pins for a Canvas Function wrapper.
+ * Railway's installer installs an unpinned import at npm `latest`, so `effect`
+ * and the remaining externals are pinned once and shared by inline and upload wrappers.
+ */
+const resolveCanvasPins = (
+  inner: string,
+  install: Readonly<Record<string, string>> = {},
+  bases: ReadonlyArray<string> = [import.meta.url],
+) =>
+  Effect.gen(function* () {
+    const usesBun = inner.includes("@effect/platform-bun");
+    const effectVersion = yield* Effect.sync(() => readPackageVersion("effect", bases));
+    if (effectVersion === undefined) {
+      return yield* new FunctionPinUnresolved({ packageName: "effect" });
+    }
+    const bunVersion = usesBun
+      ? yield* Effect.sync(() => readPackageVersion("@effect/platform-bun", bases))
+      : undefined;
+    if (usesBun && bunVersion === undefined) {
+      return yield* new FunctionPinUnresolved({ packageName: "@effect/platform-bun" });
+    }
+    const bunDependencyPins = usesBun
+      ? yield* readEffectDependencyVersions("@effect/platform-bun", bases)
+      : [];
+    const pinnedBunDeps = new Set(bunDependencyPins.map(([dep]) => dep));
+    return yield* Effect.sync(() => {
+      const extraPins = collectCanvasPackageRoots(inner, install)
+        .filter((name) => !pinnedBunDeps.has(name))
+        .map((name) => {
+          const requested = install[name];
+          const version =
+            requested !== undefined && requested !== "*"
+              ? requested
+              : readPackageVersion(name, bases);
+          return pinImport(name, version);
+        });
+      return [
+        pinImport("effect", effectVersion),
+        ...(usesBun
+          ? [
+              pinImport("@effect/platform-bun", bunVersion),
+              ...bunDependencyPins.map(([dep, version]) => pinImport(dep, version)),
+            ]
+          : []),
+        ...extraPins,
+      ].join("\n");
+    });
+  });
+
 /**
  * Canvas wrapper that listens first, then import()s the bundled module.
- * Static `import "pkg@version"` pins are for Railway's AST installer —
- * `effect` is 4.x here, 3.x on npm without a pin. Extra pins come from
- * remaining external imports (`pg`, `drizzle-orm`, `@effect/sql-pg`).
  */
-const wrapCanvasListener = (inner: string, install: Readonly<Record<string, string>> = {}) =>
-  Effect.sync(() => {
-    const effectVersion = readPackageVersion("effect") ?? "latest";
-    const bunVersion = readPackageVersion("@effect/platform-bun") ?? "latest";
-    const extraPins = collectCanvasPackageRoots(inner, install).map((name) => {
-      const requested = install[name];
-      const version =
-        requested !== undefined && requested !== "*" ? requested : readPackageVersion(name);
-      return pinImport(name, version);
-    });
-    const pins = [
-      pinImport("effect", effectVersion),
-      ...(inner.includes("@effect/platform-bun")
-        ? [pinImport("@effect/platform-bun", bunVersion)]
-        : []),
-      ...extraPins,
-    ].join("\n");
-    return `${pins}
+const renderCanvasListener = (pins: string, module: CanvasModule) => `${pins}
 const g=globalThis,port=Number(process.env.PORT??3000);
+const fail=()=>new Response("Internal Server Error",{status:500});
 g.__aFF??=async()=>new Response("");
-Bun.serve({hostname:"0.0.0.0",port,fetch:r=>g.__aFF(r)});
+Bun.serve({hostname:"0.0.0.0",port,development:false,fetch:r=>g.__aFF(r),error(e){console.error(e);return fail();}});
 try{
-const u=new URL("./i.mjs",import.meta.url);
-await Bun.write(u,${JSON.stringify(inner)});
+${writeCanvasModule(module)}
 await import(u.href);
 }catch(e){
-g.__aFF=async()=>new Response(String(e),{status:500});
+console.error(e);
+g.__aFF=async()=>fail();
 }
 `;
-  });
+
+const resolveAsyncCanvasPins = (
+  inner: string,
+  install: Readonly<Record<string, string>> = {},
+  bases: ReadonlyArray<string> = [import.meta.url],
+) =>
+  Effect.sync(() =>
+    collectCanvasPackageRoots(inner, install)
+      .map((name) => {
+        const requested = install[name];
+        const version =
+          requested !== undefined && requested !== "*"
+            ? requested
+            : readPackageVersion(name, bases);
+        return pinImport(name, version);
+      })
+      .join("\n"),
+  );
 
 /**
  * Canvas wrapper for async (non-Effect) Functions. No Effect pin, no
  * `__aFF` bridge — the user's `export default { fetch }` is the handler,
  * with `process.env` as the second argument (Cloudflare `env`).
  */
-const wrapAsyncCanvasListener = (
-  inner: string,
-  handler: string,
-  install: Readonly<Record<string, string>> = {},
-) =>
-  Effect.sync(() => {
-    const extraPins = collectCanvasPackageRoots(inner, install).map((name) => {
-      const requested = install[name];
-      const version =
-        requested !== undefined && requested !== "*" ? requested : readPackageVersion(name);
-      return pinImport(name, version);
-    });
-    const pins = extraPins.join("\n");
-    const handlerLit = JSON.stringify(handler);
-    return `${pins}
+const renderAsyncCanvasListener = (pins: string, handler: string, module: CanvasModule) => {
+  const handlerLit = JSON.stringify(handler);
+  return `${pins}
 const port=Number(process.env.PORT??3000);
-const fail=e=>new Response(String(e),{status:500});
+const fail=()=>new Response("Internal Server Error",{status:500});
 try{
-const u=new URL("./i.mjs",import.meta.url);
-await Bun.write(u,${JSON.stringify(inner)});
+${writeCanvasModule(module)}
 const m=await import(u.href);
 const e=m[${handlerLit}];
 const f=typeof e==="function"?e:e?.fetch;
 if(typeof f!=="function")throw new Error("async Function missing fetch");
-Bun.serve({hostname:"0.0.0.0",port,fetch:r=>f(r,process.env)});
+Bun.serve({hostname:"0.0.0.0",port,development:false,fetch:r=>f(r,process.env),error(e){console.error(e);return fail();}});
 }catch(e){
-Bun.serve({hostname:"0.0.0.0",port,fetch:()=>fail(e)});
+console.error(e);
+Bun.serve({hostname:"0.0.0.0",port,fetch:fail});
 }
 `;
-  });
+};
 
 const isCanvasFunctionExternal = (moduleId: string): boolean => {
   if (moduleId.startsWith("@effect/platform-node")) return false;
@@ -532,7 +701,7 @@ const createBundleProgram = (
     /**
      * Extra unresolved specifiers to leave as imports. Canvas Functions
      * auto-install npm packages; leaving `effect` external keeps the
-     * encoded start command under 96KB.
+     * encoded start command smaller.
      */
     canvasExternals?: boolean;
     bootstrap?: (handler: string) => (importPath: string) => string;
@@ -634,7 +803,7 @@ const createBundleProgram = (
 
 /**
  * Bundle an Effect-native Railway.Function into a single TypeScript/JS
- * file for the canvas function runtime. No Docker. No registry.
+ * file for the canvas function runtime. No registry.
  */
 export const createRailwayFunctionSupport = ({
   stackName,
@@ -670,6 +839,10 @@ export const createRailwayFunctionSupport = ({
   });
 
   const bundleToSource = Effect.fn(function* (props: HostedProgramProps) {
+    const path = yield* Path.Path;
+    const realMain = yield* resolveMainPath(props.main);
+    const cwd = yield* findCwdForBundle(realMain);
+    const bases = [path.join(cwd, "package.json"), import.meta.url];
     const bundled =
       props.isExternal === true ? yield* asyncBundleProgram(props) : yield* bundleProgram(props);
     if (bundled.files.length !== 1) {
@@ -679,12 +852,21 @@ export const createRailwayFunctionSupport = ({
     }
     const inner = decodeBundleText(bundled.files[0]!.content);
     const install = yield* normalizeInstallTargets(props.build?.install);
-    const source =
+    const pins =
       props.isExternal === true
-        ? yield* wrapAsyncCanvasListener(inner, props.handler ?? "default", install)
-        : yield* wrapCanvasListener(inner, install);
+        ? yield* resolveAsyncCanvasPins(inner, install, bases)
+        : yield* resolveCanvasPins(inner, install, bases);
+    const render = (module: CanvasModule) =>
+      props.isExternal === true
+        ? renderAsyncCanvasListener(pins, props.handler ?? "default", module)
+        : renderCanvasListener(pins, module);
+    const source = render({ inline: inner });
     const hash = yield* sha256(source);
-    return { source, hash };
+    const upload = {
+      source: render({ path: FUNCTION_UPLOAD_MODULE_PATH }),
+      module: inner,
+    };
+    return { source, hash, upload };
   });
 
   const hash = Effect.fn(function* (props: HostedProgramProps) {

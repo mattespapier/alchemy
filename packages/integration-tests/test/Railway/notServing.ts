@@ -6,3 +6,20 @@ export class NotServing extends Data.TaggedError("NotServing")<{ status: number;
     return `status ${this.status}: ${this.body}`;
   }
 }
+
+/** A deploy step failed; carries the deployment's build and deploy logs. */
+export class DeploymentFailed extends Data.TaggedError("DeploymentFailed")<{
+  reason: string;
+  build: ReadonlyArray<string>;
+  deploy: ReadonlyArray<string>;
+}> {
+  override get message() {
+    return [
+      this.reason,
+      "--- build logs ---",
+      ...this.build,
+      "--- deploy logs ---",
+      ...this.deploy,
+    ].join("\n");
+  }
+}
