@@ -7,6 +7,7 @@ import {
   matchesAlchemyEnvironmentName,
   matchesAlchemyPhysicalName,
 } from "@alchemy.run/railway/Metadata";
+import { queuedUploadOf, uploadMessage } from "@alchemy.run/railway/Up";
 import { describe, expect, it } from "@alchemy.run/test";
 import { ConfigError } from "@distilled.cloud/core/errors";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -106,4 +107,27 @@ describe("Railway token variables", { tags: unitTags }, () => {
         expect(error.message).toContain("RAILWAY_PROJECT_TOKEN");
       }),
   );
+});
+
+describe("Railway /up upload helpers", { tags: unitTags }, () => {
+  it("matches only in-flight or built uploads carrying the exact uploadMessage", () => {
+    const message = uploadMessage("web", "abc123");
+    expect(message).toBe("alchemy web abc123");
+    expect(
+      queuedUploadOf({ id: "dep-1", status: "BUILDING", meta: { cliMessage: message } }, message),
+    ).toBe("dep-1");
+    expect(
+      queuedUploadOf({ id: "dep-2", status: "SUCCESS", meta: { cliMessage: message } }, message),
+    ).toBe("dep-2");
+    expect(
+      queuedUploadOf({ id: "dep-3", status: "FAILED", meta: { cliMessage: message } }, message),
+    ).toBeUndefined();
+    expect(
+      queuedUploadOf({ id: "dep-4", status: "BUILDING", meta: { cliMessage: "other" } }, message),
+    ).toBeUndefined();
+    expect(
+      queuedUploadOf({ id: "dep-5", status: "BUILDING", meta: null }, message),
+    ).toBeUndefined();
+    expect(queuedUploadOf(undefined, message)).toBeUndefined();
+  });
 });
