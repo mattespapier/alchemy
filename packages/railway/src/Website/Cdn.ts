@@ -13,44 +13,13 @@ import * as Provider from "alchemy/Provider";
 import { Resource } from "alchemy/Resource";
 import { yieldDeclared } from "alchemy/Util/effect";
 import * as Data from "effect/Data";
-import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
-import * as Result from "effect/Result";
 import * as Schedule from "effect/Schedule";
 import { idPending, placementChanged, environmentIdOf, idOf } from "../GraphQL.ts";
 import { resolveAdopt } from "../internal/racedCreate.ts";
+import { writeEdgeSetting } from "../internal/serviceEdge.ts";
 import type { Providers } from "../Providers.ts";
-
-const EDGE_SETTING_WRITE_RESENDS = 4;
-
-const writeEdgeSetting = Effect.fn(function* <
-  A,
-  E extends { readonly _tag: string },
-  R,
-  O,
-  EO,
-  RO,
->(input: {
-  send: Effect.Effect<A, E, R>;
-  observe: Effect.Effect<O, EO, RO>;
-  matches: (observed: O) => boolean;
-}) {
-  for (let resends = 0; ; resends++) {
-    const sent = yield* Effect.result(input.send);
-    if (Result.isSuccess(sent)) return sent.success;
-    if (sent.failure._tag !== "RailwayRequestProcessingError") {
-      return yield* Effect.fail(sent.failure);
-    }
-    if (resends < EDGE_SETTING_WRITE_RESENDS) {
-      yield* Effect.sleep(Duration.seconds(2 * 2 ** resends));
-    }
-    const after = yield* Effect.result(input.observe);
-    if (Result.isFailure(after)) return yield* Effect.fail(sent.failure);
-    if (input.matches(after.success)) return after.success;
-    if (resends >= EDGE_SETTING_WRITE_RESENDS) return yield* Effect.fail(sent.failure);
-  }
-});
 
 type Ref<T> = T | Effect.Effect<T, never, Providers>;
 

@@ -1021,20 +1021,44 @@ inPartition(
   },
 );
 
-// Slow, so left out under FAST: the pre-deploy timeout steps each redeploy nginx.
-const fast = !!process.env.FAST;
+const readEdgeRules = Query.fn((environmentId: string, serviceId: string) =>
+  RailwayApi.serviceInstance({ environmentId, serviceId }).edgeConfig.pipe(
+    Query.map((config) => ({ edgeRules: config.edgeRules })),
+  ),
+);
 
-inPartition.skipIf(fast)(
-  "set, change, keep, and clear the pre-deploy timeout",
+const liveRules = (environmentId: string, serviceId: string) =>
+  readEdgeRules(environmentId, serviceId).pipe(
+    Effect.map((config) => {
+      const rules = (config?.edgeRules as { rules?: unknown } | null | undefined)?.rules;
+      return Array.isArray(rules) ? (rules as Array<Record<string, unknown>>) : [];
+    }),
+  );
+
+// Slow, so left out under FAST: the pre-deploy timeout steps each redeploy nginx, and the edge-rule
+// steps make six more deploys with requests through Railway's edge.
+inPartition.skipIf(!!process.env.FAST)(
+  "set, change, keep, and clear the pre-deploy timeout and edge rules",
   (stack) =>
     Effect.gen(function* () {
       yield* stack.destroy();
 
-      const program = (props: { timeoutSeconds?: number | null } = {}) =>
+      const block = (path: string, status: number) => ({
+        description: `Block ${path}`,
+        priority: 10,
+        if: { attr: "http.path" as const, op: "matches" as const, value: `${path}*` },
+        then: { action: "block" as const, params: { status, body: "edge-blocked" } },
+      });
+      const program = (
+        props: {
+          timeoutSeconds?: number | null;
+          edgeRules?: Railway.EdgeRule[] | null;
+        } = {},
+      ) =>
         Effect.gen(function* () {
           const { project, environment } = yield* sharedPartition;
           // http-echo has no shell for the pre-deploy command.
-          const api = yield* Railway.Service("PreDeploy", {
+          const api = yield* Railway.Service("Edge", {
             project,
             environment,
             image: "nginx:alpine",
@@ -1044,6 +1068,7 @@ inPartition.skipIf(fast)(
               props.timeoutSeconds === undefined
                 ? { command: "echo predeploy" }
                 : { command: "echo predeploy", timeoutSeconds: props.timeoutSeconds },
+            ...(props.edgeRules === undefined ? {} : { edgeRules: props.edgeRules }),
           });
           return { api };
         });
@@ -1056,13 +1081,30 @@ inPartition.skipIf(fast)(
           })),
         );
       const command = ["echo predeploy"];
+      const client = yield* HttpClient.HttpClient;
+      const statusOf = (url: string, expected: number) =>
+        client.get(url).pipe(
+          Effect.map((res) => res.status),
+          Effect.filterOrFail(
+            (status) => status === expected,
+            (status) => new NotServing({ status, body: "" }),
+          ),
+          // Railway edge-rule propagation to the live edge takes up to ~45s after deploy.
+          Effect.retry({ schedule: Schedule.spaced("5 seconds"), times: 10 }),
+        );
 
-      const set = yield* stack.deploy(program({ timeoutSeconds: 120 }));
-      const { environmentId, serviceId } = set.api;
+      const set = yield* stack.deploy(
+        program({ timeoutSeconds: 120, edgeRules: [block("/blocked", 403)] }),
+      );
+      const { environmentId, serviceId, url } = set.api;
       expect(yield* readPreDeploy(environmentId, serviceId)).toEqual({
         command,
         timeoutSeconds: 120,
       });
+      const first = yield* liveRules(environmentId, serviceId);
+      expect(first.length).toEqual(1);
+      expect(first[0]).toMatchObject({ priority: 10, then: { action: "block" } });
+      expect(yield* statusOf(`${url}/blocked`, 403)).toEqual(403);
 
       yield* stack.deploy(program({ timeoutSeconds: 600 }));
       expect(yield* readPreDeploy(environmentId, serviceId)).toEqual({
@@ -1090,6 +1132,48 @@ inPartition.skipIf(fast)(
         timeoutSeconds: null,
       });
 
+      yield* stack.deploy(program({ edgeRules: [block("/teapot", 418)] }));
+      const second = yield* liveRules(environmentId, serviceId);
+      expect(second.length).toEqual(1);
+      expect(second[0]).toMatchObject({ if: { value: "/teapot*" } });
+      expect(yield* statusOf(`${url}/teapot`, 418)).toEqual(418);
+
+      // The same rules write nothing: Railway would assign a new rule id. Another prop changes
+      // so the deploy reaches reconcile.
+      yield* stack.deploy(program({ edgeRules: [block("/teapot", 418)], timeoutSeconds: 300 }));
+      expect((yield* liveRules(environmentId, serviceId))[0]?.id).toEqual(second[0]?.id);
+
+      // Dropping the status override is a change.
+      yield* stack.deploy(
+        program({
+          edgeRules: [{ ...block("/teapot", 418), then: { action: "block" } }],
+          timeoutSeconds: 300,
+        }),
+      );
+      const bare = yield* liveRules(environmentId, serviceId);
+      expect(bare.length).toEqual(1);
+      expect(bare[0]?.then).not.toMatchObject({ params: { status: 418 } });
+
+      const refused = yield* Effect.flip(
+        stack.deploy(program({ edgeRules: [block("/bad", 200)] })),
+      );
+      assert(refused instanceof Railway.ServiceEdgeRulesInvalid);
+      expect(refused.diagnostics.length).toBeGreaterThan(0);
+      expect((yield* liveRules(environmentId, serviceId))[0]).toMatchObject({
+        if: { value: "/teapot*" },
+      });
+
+      // Omitting `edgeRules` leaves the live rules alone.
+      yield* stack.deploy(program());
+      expect((yield* liveRules(environmentId, serviceId))[0]).toMatchObject({
+        if: { value: "/teapot*" },
+      });
+
+      // Explicit `edgeRules: []` clears the live rules.
+      yield* stack.deploy(program({ edgeRules: [] }));
+      expect(yield* liveRules(environmentId, serviceId)).toEqual([]);
+      expect(yield* statusOf(`${url}/teapot`, 404)).toEqual(404);
+
       yield* stack.destroy();
       expect(yield* waitUntilGone(serviceId)).toEqual("gone");
     }).pipe(logLevel),
@@ -1100,7 +1184,7 @@ inPartition.skipIf(fast)(
       "provider:railway:service",
       "live",
     ],
-    timeout: 300_000,
+    timeout: 480_000,
   },
 );
 

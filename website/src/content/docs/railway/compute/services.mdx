@@ -304,10 +304,14 @@ const api = yield* Railway.Service("Api", {
 });
 ```
 
-## Outbound IPv6
+## Outbound IPv6 and edge rules
 
 `ipv6Egress` enables or disables outbound IPv6 connections from the
-service. Omit `ipv6Egress` to leave the current setting alone.
+service. `edgeRules` evaluates priority-ordered rules (`block`, `allow`,
+`challenge`, `redirect`, `cache_override`) across every public domain on
+the service; omit either prop to leave the current setting alone, pass
+`edgeRules: []` or `null` to clear edge rules, and an invalid ruleset
+fails with `ServiceEdgeRulesInvalid` before writing any edge rules.
 
 ```typescript
 const api = yield* Railway.Service("Api", {
@@ -315,6 +319,14 @@ const api = yield* Railway.Service("Api", {
   image: "hashicorp/http-echo",
   port: 5678,
   ipv6Egress: true,
+  edgeRules: [
+    {
+      priority: 1,
+      description: "Block admin path",
+      if: { attr: "http.path", op: "matches", value: "/admin*" },
+      then: { action: "block", params: { status: 403 } },
+    },
+  ],
 });
 ```
 

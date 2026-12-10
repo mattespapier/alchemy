@@ -11,6 +11,7 @@ import {
   type RailwayBuildOptions,
   type RailwayHostRuntimeContext,
 } from "./hosted.ts";
+import type { EdgeRule } from "./internal/serviceEdge.ts";
 import type { RegistryCredentials } from "./internal/serviceRegistryCredentials.ts";
 import type { ServiceBinding } from "./MountVolume.ts";
 import type { Project, ProjectRef } from "./Project.ts";
@@ -406,7 +407,26 @@ export interface ServiceProps extends PlatformProps {
    * kept.
    */
   watchPatterns?: string[];
+  /**
+   * Rules Railway applies at its edge, in priority order: block, allow,
+   * challenge, redirect or override caching. They apply to every domain of the
+   * service, so it needs a public domain. An invalid ruleset fails with
+   * `Railway.ServiceEdgeRulesInvalid` and leaves existing edge rules unchanged. Omit to leave
+   * existing rules alone; pass `[]` or `null` to clear them on Railway.
+   *
+   * @default unset (keeps existing Railway rules)
+   * @see https://docs.railway.com/networking/edge-rules
+   */
+  edgeRules?: EdgeRule[] | null;
 }
+
+export type {
+  EdgeRule,
+  EdgeRuleAction,
+  EdgeRuleCondition,
+  EdgeRuleDiagnostic,
+  EdgeRuleExpression,
+} from "./internal/serviceEdge.ts";
 
 export type Service = Resource<
   "Railway.Service",
@@ -816,6 +836,38 @@ const createServiceRuntimeContext = (id: string): ServiceRuntimeContext => {
  *   project: site,
  *   image: "hashicorp/http-echo",
  *   preDeploy: { command: "bun --cwd apps/api migrate", timeoutSeconds: 300 },
+ * });
+ * ```
+ *
+ * ### Edge rules
+ * `edgeRules` handles matching requests at Railway's edge. Put narrow
+ * exceptions at a lower `priority` than broad terminal rules.
+ *
+ * **Example:** Let an office network reach `/admin` and block everyone else
+ * ```typescript
+ * const api = yield* Railway.Service("Api", {
+ *   project: site,
+ *   image: "nginx:alpine",
+ *   port: 80,
+ *   edgeRules: [
+ *     {
+ *       description: "Allow office access to admin",
+ *       priority: 10,
+ *       if: {
+ *         and: [
+ *           { attr: "http.path", op: "matches", value: "/admin*" },
+ *           { attr: "ipv4.src", op: "in", value: ["203.0.113.0/24"] },
+ *         ],
+ *       },
+ *       then: { action: "allow" },
+ *     },
+ *     {
+ *       description: "Block other admin requests",
+ *       priority: 20,
+ *       if: { attr: "http.path", op: "matches", value: "/admin*" },
+ *       then: { action: "block", params: { status: 403, body: "Forbidden" } },
+ *     },
+ *   ],
  * });
  * ```
  *

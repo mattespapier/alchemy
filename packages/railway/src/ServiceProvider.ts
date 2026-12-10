@@ -49,6 +49,7 @@ import {
 } from "./hosted.ts";
 import { DeploymentListTimedOut, watchDeployment } from "./internal/deploymentWait.ts";
 import { resolveRacedCreate } from "./internal/racedCreate.ts";
+import { syncServiceEdge } from "./internal/serviceEdge.ts";
 import {
   addServiceInstance,
   deployAwaitingApproval,
@@ -146,6 +147,7 @@ export {
   ServiceReplicasNeedRegion,
   ServiceReplicasNotApplied,
 } from "./ServiceRegion.ts";
+export { ServiceEdgeDomainPending, ServiceEdgeRulesInvalid } from "./internal/serviceEdge.ts";
 
 // Under restart `NEVER` Railway keeps a crashed deployment `SUCCESS`; only its
 // instance reads `CRASHED`.
@@ -1785,6 +1787,10 @@ export const ServiceProvider = () =>
             typeof olds?.publicDomain === "object" && olds.publicDomain !== null
               ? olds.publicDomain.adopt
               : undefined;
+          const desiredEdgeRules = props.edgeRules;
+          const clearingEdgeRules =
+            desiredEdgeRules === null ||
+            (Array.isArray(desiredEdgeRules) && desiredEdgeRules.length === 0);
           let domain: ServiceDomainRecord | undefined;
           if (publicDomain) {
             // Railway's generated-domain API refuses a service that already
@@ -1818,6 +1824,15 @@ export const ServiceProvider = () =>
               });
             }
           } else {
+            if (clearingEdgeRules) {
+              // Clear edge rules while the public domain is still active so Railway
+              // accepts the edgeConfig write before domain teardown.
+              yield* syncServiceEdge({
+                environmentId,
+                serviceId: current.id,
+                edgeRules: desiredEdgeRules,
+              });
+            }
             // Only the recorded generated domain belongs to this resource.
             // Adoption does not populate domainId/domain, so a foreign
             // domain stays.
@@ -2074,6 +2089,17 @@ export const ServiceProvider = () =>
             const previousPort = domain.targetPort;
             domain = yield* syncServiceDomainTargetPort(domain, port);
             if (domain.targetPort !== previousPort) {
+              knownConfig = undefined;
+            }
+          }
+
+          if (publicDomain || !clearingEdgeRules) {
+            const edgeChanged = yield* syncServiceEdge({
+              environmentId,
+              serviceId: current.id,
+              edgeRules: desiredEdgeRules,
+            });
+            if (edgeChanged) {
               knownConfig = undefined;
             }
           }
