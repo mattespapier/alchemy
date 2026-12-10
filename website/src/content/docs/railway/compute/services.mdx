@@ -225,6 +225,28 @@ const api = yield* Railway.Service("Api", {
 });
 ```
 
+## Private registry credentials
+
+`registryCredentials` pulls a private `image` with a `username` and a
+`Redacted` `password`. Railway never returns plaintext credentials, so the
+service attributes record a salted `Redacted` SHA-256 fingerprint
+(`registryCredentialsDigest`) to detect changes and skip unchanged writes.
+Omit `registryCredentials` to leave credentials already stored on Railway
+alone; pass `null` to clear them.
+
+```typescript
+const token = yield* Config.Redacted("GHCR_TOKEN");
+const api = yield* Railway.Service("Api", {
+  project: site,
+  image: "ghcr.io/acme/api:1.4.0",
+  registryCredentials: {
+    username: "acme-bot",
+    password: token,
+  },
+  port: 3000,
+});
+```
+
 ## Automatic image updates
 
 `imageUpdates` configures Railway's auto-update policy for Docker Hub

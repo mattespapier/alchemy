@@ -70,6 +70,14 @@ import {
   serviceUpdate,
 } from "./internal/serviceQueries.ts";
 import {
+  clearServiceRegistryCredentials,
+  hasStoredRegistryCredentials,
+  registryCredentialsDigest,
+  registryCredentialsToSend,
+  sameRegistryCredentialsDigest,
+  validateRegistryCredentials,
+} from "./internal/serviceRegistryCredentials.ts";
+import {
   hashRailwayLocalContext,
   prepareRailwayLocalContext,
   resolveRailwayServiceSource,
@@ -121,6 +129,10 @@ import { retryDeleteOnShortRateLimit, withEnvironmentConfigLock } from "./transi
 import { queuedUploadOf, uploadDeployTarball, uploadMessage } from "./Up.ts";
 import { listServiceVolumes } from "./Volume.ts";
 
+export {
+  ServiceRegistryCredentialsInvalid,
+  ServiceRegistryCredentialsNotCleared,
+} from "./internal/serviceRegistryCredentials.ts";
 export { ServiceWaitForChecksNotApplied } from "./ServiceChecks.ts";
 export {
   ServiceImageUpdatesInvalid,
@@ -349,6 +361,9 @@ const instanceSettingsDelta = (input: {
   sourceImage: string | undefined;
   sourceRepo: string | undefined;
   imageUpdates?: ObservedImageUpdates;
+  registryCredentials?:
+    | { readonly username: string; readonly password: Redacted.Redacted<string> }
+    | undefined;
   props: {
     replicas?: number;
     rootDirectory?: string;
@@ -384,6 +399,11 @@ const instanceSettingsDelta = (input: {
     !isAutoUpdatedImage(instance?.source?.image, input.sourceImage, input.imageUpdates)
   ) {
     delta.source = { image: input.sourceImage };
+    changed = true;
+  }
+
+  if (input.registryCredentials !== undefined) {
+    delta.registryCredentials = input.registryCredentials;
     changed = true;
   }
 
@@ -993,15 +1013,22 @@ const decodeServiceConfigAttrs = Effect.fn(function* (input: {
 }) {
   if (input.config === undefined) {
     return {
-      limits: undefined,
-      ipv6Egress: undefined,
-      imageUpdates: undefined,
-      waitForChecks: undefined,
+      hasRegistryCredentials: false,
+      attrs: {
+        limits: undefined,
+        ipv6Egress: undefined,
+        imageUpdates: undefined,
+        waitForChecks: undefined,
+      },
     };
   }
   const limits = yield* serviceLimits(input.config, input.serviceId).pipe(
     Effect.catchTag("SchemaError", () => Effect.succeed(undefined)),
   );
+  const hasRegistryCredentials = yield* hasStoredRegistryCredentials(
+    input.config,
+    input.serviceId,
+  ).pipe(Effect.catchTag("SchemaError", () => Effect.succeed(false)));
   const rawIpv6Egress = yield* serviceIpv6Egress(input.config, input.serviceId).pipe(
     Effect.catchTag("SchemaError", () => Effect.succeedNone),
   );
@@ -1015,7 +1042,10 @@ const decodeServiceConfigAttrs = Effect.fn(function* (input: {
         Effect.catchTag("SchemaError", () => Effect.succeed(undefined)),
       )
     : undefined;
-  return { limits, ipv6Egress, imageUpdates, waitForChecks };
+  return {
+    hasRegistryCredentials,
+    attrs: { limits, ipv6Egress, imageUpdates, waitForChecks },
+  };
 });
 
 const toAttrs = (input: {
@@ -1031,6 +1061,7 @@ const toAttrs = (input: {
   region: string | undefined;
   replicas?: number | undefined;
   limits?: ServiceLimits | undefined;
+  registryCredentialsDigest?: Redacted.Redacted<string> | undefined;
   ipv6Egress: boolean | undefined;
   imageUpdates?: ObservedImageUpdates | undefined;
   waitForChecks?: boolean | undefined;
@@ -1047,6 +1078,7 @@ const toAttrs = (input: {
   healthcheckTimeout: input.instance?.healthcheckTimeout ?? undefined,
   replicas: input.replicas ?? input.instance?.numReplicas ?? undefined,
   limits: input.limits,
+  registryCredentialsDigest: input.registryCredentialsDigest,
   buildCommand: input.instance?.buildCommand ?? undefined,
   startCommand: input.instance?.startCommand || undefined,
   cronSchedule: input.instance?.cronSchedule ?? undefined,
@@ -1151,14 +1183,18 @@ export const ServiceProvider = () =>
                   fallbackReplicas: instance?.numReplicas,
                 })
               : undefined;
-          const configAttrs = yield* decodeServiceConfigAttrs({
+          const configDecoded = yield* decodeServiceConfigAttrs({
             config: placement?.config,
             serviceId: found.id,
             hasRepo: instance?.source?.repo != null,
           });
           const preservedImage =
             output?.image !== undefined &&
-            isAutoUpdatedImage(instance?.source?.image, output.image, configAttrs.imageUpdates)
+            isAutoUpdatedImage(
+              instance?.source?.image,
+              output.image,
+              configDecoded.attrs.imageUpdates,
+            )
               ? output.image
               : undefined;
           const privateHost =
@@ -1182,7 +1218,10 @@ export const ServiceProvider = () =>
               rpcToken: plainEnvValue(output?.rpcToken) ?? "",
               region: placement?.region,
               replicas: placement?.replicas,
-              ...configAttrs,
+              ...configDecoded.attrs,
+              registryCredentialsDigest: configDecoded.hasRegistryCredentials
+                ? output?.registryCredentialsDigest
+                : undefined,
               boundEnvKeys: output?.boundEnvKeys,
             }),
             output,
@@ -1280,6 +1319,23 @@ export const ServiceProvider = () =>
               return { action: "update" as const };
             }
           }
+          if (output.serviceId.length > 0) {
+            if (
+              news.registryCredentials === null &&
+              output.registryCredentialsDigest !== undefined
+            ) {
+              return { action: "update" as const };
+            }
+            if (news.registryCredentials != null) {
+              const nextDigest = yield* registryCredentialsDigest(
+                output.serviceId,
+                news.registryCredentials,
+              );
+              if (!sameRegistryCredentialsDigest(nextDigest, output.registryCredentialsDigest)) {
+                return { action: "update" as const };
+              }
+            }
+          }
           return undefined;
         }),
 
@@ -1331,7 +1387,7 @@ export const ServiceProvider = () =>
               instance.region,
               instance.numReplicas,
             );
-            const configAttrs = yield* decodeServiceConfigAttrs({
+            const configDecoded = yield* decodeServiceConfigAttrs({
               config,
               serviceId: found.id,
               hasRepo: instance.source?.repo != null,
@@ -1370,7 +1426,8 @@ export const ServiceProvider = () =>
               rpcToken: "",
               region: placement.region,
               replicas: placement.replicas,
-              ...configAttrs,
+              ...configDecoded.attrs,
+              registryCredentialsDigest: undefined,
             });
           },
           // Railway answers an id it doesn't know with Not Authorized, so that is a miss too.
@@ -1459,6 +1516,7 @@ export const ServiceProvider = () =>
             healthcheckTimeout: undefined,
             replicas: undefined,
             limits: undefined,
+            registryCredentialsDigest: undefined,
             buildCommand: undefined,
             startCommand: undefined,
             cronSchedule: undefined,
@@ -1509,7 +1567,14 @@ export const ServiceProvider = () =>
           }
           const name = yield* resolveName(id, props.name, output?.name);
           yield* validateServiceLimits(props.limits);
+          yield* validateRegistryCredentials(props.registryCredentials);
           const source = yield* resolveRailwayServiceSource(props);
+          if (props.registryCredentials != null && source.mode !== "image") {
+            return yield* new ServiceSourceInvalid({
+              message:
+                "Railway.Service `registryCredentials` applies only to a service that runs an `image` (without `main`, `context` or `repo`).",
+            });
+          }
           // Image update policy belongs to `source.image`. `main`, `context`
           // and `repo` services have no image source to update, so fail
           // before any cloud call instead of writing a policy Railway ignores.
@@ -1632,7 +1697,10 @@ export const ServiceProvider = () =>
             }
           }
 
-          const initialSource = sourceImage !== undefined ? { image: sourceImage } : undefined;
+          const initialSource =
+            sourceImage !== undefined && props.registryCredentials == null
+              ? { image: sourceImage }
+              : undefined;
           const existed = current !== undefined;
           const attachRepoAfterSettings = sourceRepo !== undefined;
           if (current === undefined) {
@@ -1840,6 +1908,12 @@ export const ServiceProvider = () =>
                 ? { ...observedPolicy, ...desiredImageUpdates }
                 : observedPolicy;
           }
+          const clearRegistryCredentials = props.registryCredentials === null;
+          const credentialsPlan = yield* registryCredentialsToSend(
+            current.id,
+            props.registryCredentials,
+            output?.registryCredentialsDigest,
+          );
           // Effect-native images must answer HTTP before Railway
           // stamps SUCCESS — otherwise waitForDeploymentById returns
           // while `/up` is still building and public GET hangs.
@@ -1864,6 +1938,7 @@ export const ServiceProvider = () =>
             sourceImage,
             sourceRepo: repoPending ? undefined : sourceRepo,
             imageUpdates: effectiveImageUpdates,
+            registryCredentials: credentialsPlan.send,
             props: {
               ...props,
               dockerfilePath,
@@ -1950,6 +2025,16 @@ export const ServiceProvider = () =>
             const preIpv6 = yield* placeIpv6Egress(knownConfig);
             knownConfig = preIpv6.knownConfig;
             if (preIpv6.changed) needsDeploy = true;
+          }
+
+          if (clearRegistryCredentials) {
+            const cleared = yield* clearServiceRegistryCredentials({
+              environmentId,
+              projectId,
+              serviceId,
+              knownConfig,
+            });
+            knownConfig = cleared.knownConfig;
           }
 
           if (uploadSource) {
@@ -2246,7 +2331,7 @@ export const ServiceProvider = () =>
             restartPolicyType: props.restartPolicyType,
           });
 
-          const configAttrs = yield* decodeServiceConfigAttrs({
+          const configDecoded = yield* decodeServiceConfigAttrs({
             config: finalConfig,
             serviceId: current.id,
             hasRepo: instance?.source?.repo != null,
@@ -2274,7 +2359,12 @@ export const ServiceProvider = () =>
             rpcToken,
             region: placement.region,
             replicas: placement.replicas,
-            ...configAttrs,
+            ...configDecoded.attrs,
+            registryCredentialsDigest:
+              clearRegistryCredentials ||
+              (props.registryCredentials === undefined && !configDecoded.hasRegistryCredentials)
+                ? undefined
+                : credentialsPlan.digest,
             boundEnvKeys: Object.keys(bound.env),
           });
         }),

@@ -11,6 +11,7 @@ import {
   type RailwayBuildOptions,
   type RailwayHostRuntimeContext,
 } from "./hosted.ts";
+import type { RegistryCredentials } from "./internal/serviceRegistryCredentials.ts";
 import type { ServiceBinding } from "./MountVolume.ts";
 import type { Project, ProjectRef } from "./Project.ts";
 import type { Providers } from "./Providers.ts";
@@ -25,7 +26,13 @@ import type { ServiceLimits, ServiceLimitsInput } from "./ServiceLimits.ts";
  */
 type Ref<T> = T | Effect.Effect<T, never, Providers>;
 
-export type { ExtraFile, RailwayBuildOptions, ServiceLimits, ServiceLimitsInput };
+export type {
+  ExtraFile,
+  RailwayBuildOptions,
+  RegistryCredentials,
+  ServiceLimits,
+  ServiceLimitsInput,
+};
 export type {
   ImageUpdates,
   ImageUpdateTagMode,
@@ -109,6 +116,19 @@ export interface ServiceProps extends PlatformProps {
    * Dockerfile's `FROM` (default `node:26-slim`).
    */
   image?: string;
+  /**
+   * Credentials for pulling a private {@link image} (for example a GHCR token
+   * with `read:packages`). Railway never returns plaintext credentials, so
+   * Alchemy stores a salted `Redacted` SHA-256 fingerprint and writes them
+   * only on create, adoption, or when they change.
+   *
+   * Only applies to a service that runs an `image` (without `main`, `context`,
+   * or `repo`). Omit to leave existing Railway credentials alone; pass `null`
+   * to clear them on Railway.
+   *
+   * @default unset (keeps existing Railway credentials)
+   */
+  registryCredentials?: RegistryCredentials | null;
   /**
    * Region the service runs in (`us-west2`, `europe-west4-drams3a`, …).
    * Railway places replicas with `deploy.multiRegionConfig`. Omit this
@@ -442,6 +462,8 @@ export type Service = Resource<
      * not be read.
      */
     waitForChecks: boolean | undefined;
+    /** Salted SHA-256 fingerprint of the last `registryCredentials` written. */
+    registryCredentialsDigest: Redacted.Redacted<string> | undefined;
     /** Port published on the generated service domain. */
     port: number | undefined;
     /** Public `https://{domain}` URL (`*.up.railway.app`). */
@@ -654,6 +676,22 @@ const createServiceRuntimeContext = (id: string): ServiceRuntimeContext => {
  *   image: "hashicorp/http-echo",
  *   port: 5678,
  *   region: "us-west2",
+ * });
+ * ```
+ *
+ * ### Private registry credentials
+ * `registryCredentials` pulls a private `image` with a `username` and a
+ * `Redacted` `password`. Omit it to leave stored credentials alone; pass
+ * `null` to clear them on Railway.
+ *
+ * **Example:** Pull from GHCR with a token
+ * ```typescript
+ * const token = yield* Config.Redacted("GHCR_TOKEN");
+ * const api = yield* Railway.Service("Api", {
+ *   project: site,
+ *   image: "ghcr.io/acme/api:1.4.0",
+ *   registryCredentials: { username: "acme-bot", password: token },
+ *   port: 3000,
  * });
  * ```
  *

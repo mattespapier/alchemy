@@ -1,4 +1,11 @@
 import {
+  ServiceRegistryCredentialsInvalid,
+  hasStoredRegistryCredentials,
+  registryCredentialsDigest,
+  registryCredentialsToSend,
+  validateRegistryCredentials,
+} from "@alchemy.run/railway/internal/serviceRegistryCredentials";
+import {
   ServiceLimitsInvalid,
   limitsPatch,
   serviceLimits,
@@ -6,6 +13,7 @@ import {
 } from "@alchemy.run/railway/ServiceLimits";
 import { describe, expect, it } from "@alchemy.run/test";
 import * as Effect from "effect/Effect";
+import * as Redacted from "effect/Redacted";
 
 const tags = ["unit", "provider:railway", "local"];
 
@@ -141,6 +149,112 @@ describe("Railway service resource limits", { tags }, () => {
       ]) {
         const error = yield* validateServiceLimits(invalid).pipe(Effect.flip);
         expect(error).toBeInstanceOf(ServiceLimitsInvalid);
+      }
+    }),
+  );
+});
+
+describe("Railway service registry credentials", { tags }, () => {
+  const serviceId = "svc-1";
+  const credentials = { username: "deploy-bot", password: Redacted.make("ghp_example") };
+
+  it.effect("sends credentials that were never written and records a Redacted salted digest", () =>
+    Effect.gen(function* () {
+      const plan = yield* registryCredentialsToSend(serviceId, credentials, undefined);
+      expect(plan.send?.username).toBe("deploy-bot");
+      expect(Redacted.isRedacted(plan.send?.password)).toBe(true);
+      expect(Redacted.value(plan.send!.password)).toBe("ghp_example");
+      expect(Redacted.isRedacted(plan.digest)).toBe(true);
+      expect(Redacted.value(plan.digest!)).toMatch(/^[0-9a-f]{64}$/);
+    }),
+  );
+
+  it.effect("salts the fingerprint by serviceId", () =>
+    Effect.gen(function* () {
+      const first = yield* registryCredentialsDigest("svc-1", credentials);
+      const second = yield* registryCredentialsDigest("svc-2", credentials);
+      expect(Redacted.value(first)).not.toEqual(Redacted.value(second));
+    }),
+  );
+
+  it.effect("skips credentials whose salted fingerprint was already recorded", () =>
+    Effect.gen(function* () {
+      const recorded = yield* registryCredentialsDigest(serviceId, credentials);
+      const plan = yield* registryCredentialsToSend(serviceId, credentials, recorded);
+      expect(plan.send).toBeUndefined();
+      expect(Redacted.value(plan.digest!)).toEqual(Redacted.value(recorded));
+    }),
+  );
+
+  it.effect("sends a rotated password or a changed username", () =>
+    Effect.gen(function* () {
+      const recorded = yield* registryCredentialsDigest(serviceId, credentials);
+      const rotated = yield* registryCredentialsToSend(
+        serviceId,
+        { ...credentials, password: Redacted.make("ghp_rotated") },
+        recorded,
+      );
+      expect(rotated.send?.username).toBe("deploy-bot");
+      expect(Redacted.isRedacted(rotated.send?.password)).toBe(true);
+      expect(Redacted.value(rotated.send!.password)).toBe("ghp_rotated");
+      expect(Redacted.value(rotated.digest!)).not.toEqual(Redacted.value(recorded));
+
+      const renamed = yield* registryCredentialsToSend(
+        serviceId,
+        { ...credentials, username: "other" },
+        recorded,
+      );
+      expect(renamed.send?.username).toBe("other");
+      expect(Redacted.isRedacted(renamed.send?.password)).toBe(true);
+      expect(Redacted.value(renamed.send!.password)).toBe("ghp_example");
+    }),
+  );
+
+  it.effect("keeps recorded fingerprint when omitted and clears when null", () =>
+    Effect.gen(function* () {
+      const recorded = yield* registryCredentialsDigest(serviceId, credentials);
+      const omitted = yield* registryCredentialsToSend(serviceId, undefined, recorded);
+      expect(omitted.send).toBeUndefined();
+      expect(Redacted.value(omitted.digest!)).toEqual(Redacted.value(recorded));
+
+      const cleared = yield* registryCredentialsToSend(serviceId, null, recorded);
+      expect(cleared.send).toBeUndefined();
+      expect(cleared.digest).toBeUndefined();
+    }),
+  );
+
+  it.effect("detects stored deploy.registryCredentials in environment.config", () =>
+    Effect.gen(function* () {
+      const present = {
+        services: {
+          api: {
+            deploy: { registryCredentials: { username: "*****", password: "*****" } },
+          },
+        },
+      };
+      expect(yield* hasStoredRegistryCredentials(present, "api")).toBe(true);
+
+      const cleared = { services: { api: { deploy: { registryCredentials: null } } } };
+      expect(yield* hasStoredRegistryCredentials(cleared, "api")).toBe(false);
+
+      const withBrokenSibling = {
+        services: {
+          api: { deploy: { registryCredentials: { username: "*****", password: "*****" } } },
+          sibling: { deploy: { registryCredentials: "malformed" } },
+        },
+      };
+      expect(yield* hasStoredRegistryCredentials(withBrokenSibling, "api")).toBe(true);
+    }),
+  );
+
+  it.effect("rejects empty username or empty Redacted password", () =>
+    Effect.gen(function* () {
+      for (const invalid of [
+        { username: "   ", password: Redacted.make("ghp_example") },
+        { username: "deploy-bot", password: Redacted.make("") },
+      ]) {
+        const error = yield* validateRegistryCredentials(invalid).pipe(Effect.flip);
+        expect(error).toBeInstanceOf(ServiceRegistryCredentialsInvalid);
       }
     }),
   );

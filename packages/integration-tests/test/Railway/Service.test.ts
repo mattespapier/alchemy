@@ -3348,3 +3348,179 @@ inPartition(
     timeout: 300_000,
   },
 );
+
+inPartition(
+  "sets, keeps when omitted, rotates, and clears service registry credentials on null",
+  (stack) =>
+    Effect.gen(function* () {
+      yield* stack.destroy();
+
+      const invalidSource = yield* stack
+        .deploy(
+          Effect.gen(function* () {
+            const { project, environment } = yield* sharedPartition;
+            return yield* Railway.Service("RegistryRepoBad", {
+              project,
+              environment,
+              repo: "acme/web",
+              publicDomain: false,
+              registryCredentials: {
+                username: "deploy-bot",
+                password: Redacted.make("secret-one"),
+              },
+            });
+          }),
+        )
+        .pipe(Effect.flip);
+      expect(invalidSource).toMatchObject({ _tag: "Railway.ServiceSourceInvalid" });
+
+      const invalidCreds = yield* stack
+        .deploy(
+          Effect.gen(function* () {
+            const { project, environment } = yield* sharedPartition;
+            return yield* Railway.Service("RegistryEmptyBad", {
+              project,
+              environment,
+              image: "hashicorp/http-echo",
+              publicDomain: false,
+              registryCredentials: {
+                username: "deploy-bot",
+                password: Redacted.make(""),
+              },
+            });
+          }),
+        )
+        .pipe(Effect.flip);
+      expect(invalidCreds).toMatchObject({ _tag: "Railway.ServiceRegistryCredentialsInvalid" });
+
+      const deploy = (
+        registryCredentials: Railway.RegistryCredentials | null | undefined,
+        options?: { force?: boolean },
+      ) =>
+        stack.deploy(
+          Effect.gen(function* () {
+            const { project, environment } = yield* sharedPartition;
+            const api = yield* Railway.Service("RegistryLive", {
+              project,
+              environment,
+              image: "hashicorp/http-echo",
+              port: 5678,
+              publicDomain: false,
+              registryCredentials,
+            });
+            return { api };
+          }),
+          options,
+        );
+
+      const firstCreds = {
+        username: "deploy-bot",
+        password: Redacted.make("secret-one"),
+      };
+      const maskedRegistryCredentials = (
+        config: EnvironmentConfig | null | undefined,
+        serviceId: string,
+      ): { readonly username: string; readonly password: string } | undefined => {
+        const creds = config?.services?.[serviceId]?.deploy?.registryCredentials;
+        if (
+          creds == null ||
+          typeof creds.username !== "string" ||
+          typeof creds.password !== "string"
+        ) {
+          return undefined;
+        }
+        return { username: creds.username, password: creds.password };
+      };
+      const created = yield* deploy(firstCreds);
+      expect(created.api.deploymentId).toEqual(expect.any(String));
+      expect(
+        (yield* readLatestDeployment(created.api.environmentId, created.api.serviceId))
+          .latestDeployment?.status,
+      ).toEqual("SUCCESS");
+      expect(Redacted.isRedacted(created.api.registryCredentialsDigest)).toBe(true);
+      expect(Redacted.value(created.api.registryCredentialsDigest!)).toMatch(/^[0-9a-f]{64}$/);
+      const createdConfig = yield* readEnvironmentConfig(
+        created.api.environmentId,
+        created.api.projectId,
+      );
+      expect(maskedRegistryCredentials(createdConfig.config, created.api.serviceId)).toEqual({
+        username: "*****",
+        password: "*****",
+      });
+
+      const createdDrift = yield* Drift.detect(stack).pipe(Effect.provide(stack.state));
+      expect(createdDrift.resources.RegistryLive?.action).toEqual("unchanged");
+
+      const forced = yield* deploy(firstCreds, { force: true });
+      expect(forced.api.deploymentId).toEqual(created.api.deploymentId);
+      expect(Redacted.value(forced.api.registryCredentialsDigest!)).toEqual(
+        Redacted.value(created.api.registryCredentialsDigest!),
+      );
+
+      // Omitting `registryCredentials` leaves stored credentials alone on Railway.
+      const omitted = yield* deploy(undefined);
+      expect(omitted.api.deploymentId).toEqual(created.api.deploymentId);
+      expect(Redacted.value(omitted.api.registryCredentialsDigest!)).toEqual(
+        Redacted.value(created.api.registryCredentialsDigest!),
+      );
+      const omittedConfig = yield* readEnvironmentConfig(
+        omitted.api.environmentId,
+        omitted.api.projectId,
+      );
+      expect(maskedRegistryCredentials(omittedConfig.config, omitted.api.serviceId)).toEqual({
+        username: "*****",
+        password: "*****",
+      });
+
+      const omittedDrift = yield* Drift.detect(stack).pipe(Effect.provide(stack.state));
+      expect(omittedDrift.resources.RegistryLive?.action).toEqual("unchanged");
+
+      const rotated = yield* deploy({
+        username: "deploy-bot",
+        password: Redacted.make("secret-two"),
+      });
+      expect(rotated.api.deploymentId).toEqual(expect.any(String));
+      expect(rotated.api.deploymentId).not.toEqual(created.api.deploymentId);
+      expect(
+        (yield* readLatestDeployment(rotated.api.environmentId, rotated.api.serviceId))
+          .latestDeployment?.status,
+      ).toEqual("SUCCESS");
+      expect(Redacted.value(rotated.api.registryCredentialsDigest!)).not.toEqual(
+        Redacted.value(created.api.registryCredentialsDigest!),
+      );
+      const rotatedConfig = yield* readEnvironmentConfig(
+        rotated.api.environmentId,
+        rotated.api.projectId,
+      );
+      expect(maskedRegistryCredentials(rotatedConfig.config, rotated.api.serviceId)).toEqual({
+        username: "*****",
+        password: "*****",
+      });
+
+      const cleared = yield* deploy(null);
+      expect(cleared.api.registryCredentialsDigest).toBeUndefined();
+      const clearedConfig = yield* readEnvironmentConfig(
+        cleared.api.environmentId,
+        cleared.api.projectId,
+      );
+      expect(
+        maskedRegistryCredentials(clearedConfig.config, cleared.api.serviceId),
+      ).toBeUndefined();
+
+      const clearedDrift = yield* Drift.detect(stack).pipe(Effect.provide(stack.state));
+      expect(clearedDrift.resources.RegistryLive?.action).toEqual("unchanged");
+
+      yield* stack.destroy();
+      expect(yield* waitUntilGone(created.api.serviceId)).toEqual("gone");
+    }).pipe(Effect.ensuring(stack.destroy().pipe(Effect.ignore)), logLevel),
+  {
+    tags: [
+      "provider:railway",
+      "provider:railway:project",
+      "provider:railway:projectenvironment",
+      "provider:railway:service",
+      "live",
+    ],
+    timeout: 240_000,
+  },
+);
