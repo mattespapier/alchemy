@@ -75,8 +75,6 @@ describe(
       "provider:railway:project",
       "provider:railway:bucket",
       "provider:cloudflare",
-      "provider:aws",
-      "provider:aws:s3",
       "live",
     ],
   },

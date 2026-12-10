@@ -3,12 +3,11 @@ import { RailwayAuth } from "@alchemy.run/railway/AuthProvider";
 import { fromAuthProvider } from "@alchemy.run/railway/Credentials";
 import { describe, expect } from "@alchemy.run/test";
 import * as Test from "@alchemy.run/test/Alchemy";
-import { fromCredentials } from "@distilled.cloud/aws/Credentials";
-import * as AwsEndpoint from "@distilled.cloud/aws/Endpoint";
-import type { RegionName } from "@distilled.cloud/aws/Region";
-import * as S3 from "@distilled.cloud/aws/s3";
 import { Query } from "@distilled.cloud/core/query";
 import { GraphQLLive, Railway as RailwayApi } from "@distilled.cloud/railway";
+import * as S3 from "@distilled.cloud/s3";
+import { Credentials } from "@distilled.cloud/s3/Credentials";
+import { Endpoint } from "@distilled.cloud/s3/Endpoint";
 import * as Alchemy from "alchemy";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
@@ -110,14 +109,16 @@ const withBucketS3 = <A, E, R>(
   operation.pipe(
     Effect.provide(
       Layer.mergeAll(
-        fromCredentials(
-          {
+        Layer.succeed(
+          Credentials,
+          Effect.succeed({
             accessKeyId: Redacted.make(creds.accessKeyId),
             secretAccessKey: creds.secretAccessKey,
-          },
-          creds.region as RegionName,
+            sessionToken: undefined,
+            region: creds.region,
+          }),
         ),
-        AwsEndpoint.of(creds.endpoint),
+        Layer.succeed(Endpoint, Effect.succeed(creds.endpoint)),
       ),
     ),
   );
@@ -296,63 +297,55 @@ describe(
       );
     });
 
-    describe(
-      "PutObject / GetObject",
-      { tags: ["provider:aws", "provider:aws:s3", "provider:railway:variable"] },
-      () => {
-        test(
-          "puts and gets an object",
-          Effect.gen(function* () {
-            const out = yield* stack;
-            if (out.mode === "effect") {
-              const put = (yield* getJson(out.bucketUrl!, "/put")) as { ok?: boolean };
-              expect(put.ok).toEqual(true);
-              const got = (yield* getJson(out.bucketUrl!, "/get")) as {
-                ok?: boolean;
-                text?: string;
-              };
-              expect(got.ok).toEqual(true);
-              expect(got.text).toEqual(OBJECT_BODY);
-              return;
-            }
+    describe("PutObject / GetObject", { tags: ["provider:railway:variable"] }, () => {
+      test(
+        "puts and gets an object",
+        Effect.gen(function* () {
+          const out = yield* stack;
+          if (out.mode === "effect") {
+            const put = (yield* getJson(out.bucketUrl!, "/put")) as { ok?: boolean };
+            expect(put.ok).toEqual(true);
+            const got = (yield* getJson(out.bucketUrl!, "/get")) as {
+              ok?: boolean;
+              text?: string;
+            };
+            expect(got.ok).toEqual(true);
+            expect(got.text).toEqual(OBJECT_BODY);
+            return;
+          }
 
-            // Public image fallback: docker push is impossible without a
-            // registry. PutObject/GetObject still packed RAILWAY_BUCKET_* onto the
-            // Service; put/get runs over the S3 API from the test process.
-            const vars = yield* distilled(
-              readServiceVariables(
-                out.bucketProjectId,
-                out.bucketEnvironmentId,
-                out.bucketServiceId,
-              ),
-            );
-            expect((vars.RAILWAY_BUCKET_DATA_ACCESS_KEY_ID ?? "").length).toBeGreaterThan(0);
-            expect((vars.RAILWAY_BUCKET_DATA_NAME ?? "").length).toBeGreaterThan(0);
+          // Public image fallback: docker push is impossible without a
+          // registry. PutObject/GetObject still packed RAILWAY_BUCKET_* onto the
+          // Service; put/get runs over the S3 API from the test process.
+          const vars = yield* distilled(
+            readServiceVariables(out.bucketProjectId, out.bucketEnvironmentId, out.bucketServiceId),
+          );
+          expect((vars.RAILWAY_BUCKET_DATA_ACCESS_KEY_ID ?? "").length).toBeGreaterThan(0);
+          expect((vars.RAILWAY_BUCKET_DATA_NAME ?? "").length).toBeGreaterThan(0);
 
-            const creds = yield* distilled(
-              firstCredentials(out.bucketId, out.bucketEnvironmentId, out.bucketProjectId),
-            );
-            yield* withBucketS3(
-              creds,
-              S3.putObject({
-                Bucket: creds.bucketName,
-                Key: OBJECT_KEY,
-                Body: OBJECT_BODY,
-                ContentType: "text/plain",
-              }),
-            );
-            const got = yield* withBucketS3(
-              creds,
-              S3.getObject({ Bucket: creds.bucketName, Key: OBJECT_KEY }),
-            );
-            const text =
-              got.Body === undefined ? "" : yield* Stream.mkString(Stream.decodeText(got.Body));
-            expect(text).toEqual(OBJECT_BODY);
-          }).pipe(logLevel),
-          { timeout: 120_000 },
-        );
-      },
-    );
+          const creds = yield* distilled(
+            firstCredentials(out.bucketId, out.bucketEnvironmentId, out.bucketProjectId),
+          );
+          yield* withBucketS3(
+            creds,
+            S3.putObject({
+              Bucket: creds.bucketName,
+              Key: OBJECT_KEY,
+              Body: OBJECT_BODY,
+              ContentType: "text/plain",
+            }),
+          );
+          const got = yield* withBucketS3(
+            creds,
+            S3.getObject({ Bucket: creds.bucketName, Key: OBJECT_KEY }),
+          );
+          const text =
+            got.Body === undefined ? "" : yield* Stream.mkString(Stream.decodeText(got.Body));
+          expect(text).toEqual(OBJECT_BODY);
+        }).pipe(logLevel),
+        { timeout: 120_000 },
+      );
+    });
 
     describe(
       "HeadObject / ListObjectsV2 / DeleteObject",

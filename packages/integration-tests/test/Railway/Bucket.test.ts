@@ -1,12 +1,11 @@
 import * as Railway from "@alchemy.run/railway";
 import { projectBuckets } from "@alchemy.run/railway/GraphQL";
 import { expect } from "@alchemy.run/test";
-import { fromCredentials } from "@distilled.cloud/aws/Credentials";
-import * as AwsEndpoint from "@distilled.cloud/aws/Endpoint";
-import type { RegionName } from "@distilled.cloud/aws/Region";
-import * as S3 from "@distilled.cloud/aws/s3";
 import { Query } from "@distilled.cloud/core/query";
 import { Railway as RailwayApi } from "@distilled.cloud/railway";
+import * as S3 from "@distilled.cloud/s3";
+import { Credentials } from "@distilled.cloud/s3/Credentials";
+import { Endpoint } from "@distilled.cloud/s3/Endpoint";
 import { adopt } from "alchemy/AdoptPolicy";
 import * as Drift from "alchemy/Drift";
 import * as Provider from "alchemy/Provider";
@@ -96,14 +95,16 @@ const withBucketS3 = <A, E, R>(
   operation.pipe(
     Effect.provide(
       Layer.mergeAll(
-        fromCredentials(
-          {
+        Layer.succeed(
+          Credentials,
+          Effect.succeed({
             accessKeyId: Redacted.make(creds.accessKeyId),
             secretAccessKey: creds.secretAccessKey,
-          },
-          creds.region as RegionName,
+            sessionToken: undefined,
+            region: creds.region,
+          }),
         ),
-        AwsEndpoint.of(creds.endpoint),
+        Layer.succeed(Endpoint, Effect.succeed(creds.endpoint)),
       ),
     ),
   );
@@ -288,8 +289,6 @@ inPartition(
     }).pipe(logLevel),
   {
     tags: [
-      "provider:aws",
-      "provider:aws:s3",
       "provider:railway",
       "provider:railway:bucket",
       "provider:railway:project",

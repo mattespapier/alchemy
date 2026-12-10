@@ -1,6 +1,6 @@
-import { Credentials, fromCredentials } from "@distilled.cloud/aws/Credentials";
-import * as AwsEndpoint from "@distilled.cloud/aws/Endpoint";
-import type { RegionName } from "@distilled.cloud/aws/Region";
+import { Credentials } from "@distilled.cloud/s3/Credentials";
+import { Endpoint } from "@distilled.cloud/s3/Endpoint";
+import type { RegionName } from "@distilled.cloud/s3/Region";
 import * as Binding from "alchemy/Binding";
 import * as Output from "alchemy/Output";
 import {
@@ -31,7 +31,7 @@ import { isRailwayHost } from "./MountVolume.ts";
  * - registers the bucket on a Railway host (`RAILWAY_BUCKET_<ID>_*` env vars)
  *   or in a non-Railway host's `RuntimeContext` (`Cloudflare.Worker`,
  *   `AWS.Lambda.Function`, `ExternalHost`)
- * - calls `@distilled.cloud/aws/s3` with those credentials and endpoint
+ * - calls `@distilled.cloud/s3` with those credentials and endpoint
  */
 export class RailwayS3CredentialsMissing extends Data.TaggedError("Railway.S3CredentialsMissing")<{
   resourceName: string;
@@ -51,7 +51,7 @@ export interface RailwayS3Scope {
   secretAccessKey: Redacted.Redacted<string>;
   /** Public S3-compatible HTTPS endpoint URL for the bucket. */
   endpoint: string;
-  /** AWS SDK signing region (`"auto"` for Railway buckets). */
+  /** S3 signing region (`"auto"` for Railway buckets). */
   region: RegionName;
 }
 
@@ -155,22 +155,23 @@ const resolveScope = (bucket: Bucket, keys: ReturnType<typeof bucketEnvKeys>) =>
       accessKeyId,
       secretAccessKey,
       endpoint,
-      // Railway's S3-compatible region (`auto`) is not in the AWS RegionName union.
-      region: region as RegionName,
+      region,
     } satisfies RailwayS3Scope;
   });
 
 const authorize = (scope: RailwayS3Scope) => ({
   bucketName: scope.bucketName,
   layer: Layer.mergeAll(
-    fromCredentials(
-      {
+    Layer.succeed(
+      Credentials,
+      Effect.succeed({
         accessKeyId: scope.accessKeyId,
         secretAccessKey: scope.secretAccessKey,
-      },
-      scope.region,
+        sessionToken: undefined,
+        region: scope.region,
+      }),
     ),
-    AwsEndpoint.of(scope.endpoint),
+    Layer.succeed(Endpoint, Effect.succeed(scope.endpoint)),
     FetchHttpClient.layer,
   ),
 });
