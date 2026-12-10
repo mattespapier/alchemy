@@ -1,16 +1,19 @@
 import { AlchemyContext } from "alchemy/AlchemyContext";
 import * as Command from "alchemy/Command";
 import * as Namespace from "alchemy/Namespace";
-import type * as Output from "alchemy/Output";
+import * as Output from "alchemy/Output";
 import { ProviderModePolicy } from "alchemy/ProviderMode";
 import { initialCwd } from "alchemy/Util/Node";
 import { loadFrontendCore } from "alchemy/Website/FrontendCore";
+import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import * as Path from "effect/Path";
-import * as Redacted from "effect/Redacted";
+import type * as Redacted from "effect/Redacted";
 import { CustomDomain } from "../CustomDomain.ts";
+import { buildEnvRecord } from "../internal/websiteEnv.ts";
 import { Project } from "../Project.ts";
 import { Service } from "../Service.ts";
+import { Cdn } from "./Cdn.ts";
 import {
   publishWebsiteDomainDns,
   WEBSITE_PORT,
@@ -39,8 +42,9 @@ export interface StaticSiteProps
      */
     command: string;
     /**
-     * Working directory for {@link command}. Defaults to
-     * {@link Command.BuildProps.cwd}.
+     * Working directory for {@link command}.
+     *
+     * @default Command.BuildProps.cwd
      */
     cwd?: string;
     /**
@@ -66,19 +70,11 @@ export interface StaticSiteProps
   errorPage?: string;
 }
 
-const envRecord = (
-  env:
-    | Record<string, string | Redacted.Redacted<string> | Output.Output<string | undefined>>
-    | undefined,
-): Record<string, string | Output.Output<string | undefined>> | undefined => {
-  if (env === undefined) return undefined;
-  return Object.fromEntries(
-    Object.entries(env).map(([key, value]) => [
-      key,
-      Redacted.isRedacted(value) ? Redacted.value(value) : value,
-    ]),
-  );
-};
+export class StaticSiteConfigError extends Data.TaggedError(
+  "Railway.Website.StaticSiteConfigError",
+)<{
+  readonly message: string;
+}> {}
 
 /**
  * A Railway Service that serves static assets built by a shell command.
@@ -93,8 +89,9 @@ const envRecord = (
  * which handles building automatically.
  *
  * Cloudflare DX: top-level `command` + `outdir` (`Command.BuildProps`).
- * Only `Command.Build("Build")` / `Command.Dev("Dev")` are pushed under
- * the site id; the Service stays in the caller namespace.
+ * `Command.Build("Build")` / `Command.Dev("Dev")`, `Project`, `Cdn("Cdn")`,
+ * and `Domain` are pushed under the site id; the Service stays in the caller
+ * namespace.
  *
  * During `alchemy dev`, `dev.command` skips the build and is the site.
  * Without `dev.command`, the site still builds and a local static server
@@ -143,6 +140,11 @@ const envRecord = (
  */
 export const StaticSite = (id: string, props: StaticSiteProps) =>
   Effect.gen(function* () {
+    if (props.spa === true && props.errorPage !== undefined) {
+      return yield* new StaticSiteConfigError({
+        message: `Railway.Website.StaticSite "${id}": set "spa" or "errorPage", not both. A SPA answers misses with the index page (200); "errorPage" answers them with a 404.`,
+      });
+    }
     const ctx = yield* AlchemyContext;
     const remoted = yield* ProviderModePolicy;
     const isLocal = ctx.dev && remoted !== true;
@@ -152,7 +154,7 @@ export const StaticSite = (id: string, props: StaticSiteProps) =>
       const dev = yield* Command.Dev("Dev", {
         command: props.dev.command,
         cwd: props.dev.cwd ?? props.cwd,
-        env: props.dev.env ?? props.env,
+        env: props.dev.env ?? buildEnvRecord(props.env),
       }).pipe(Namespace.push(id));
       return {
         url: props.dev.url ?? dev.url,
@@ -161,12 +163,12 @@ export const StaticSite = (id: string, props: StaticSiteProps) =>
       } satisfies Website;
     }
 
-    yield* Command.Build("Build", {
+    const build = yield* Command.Build("Build", {
       command: props.command,
       cwd: props.cwd,
       memo: props.memo,
       outdir: props.outdir,
-      env: props.env,
+      env: buildEnvRecord(props.env),
       shell: props.shell,
       timeout: props.timeout,
     }).pipe(Namespace.push(id));
@@ -188,16 +190,31 @@ export const StaticSite = (id: string, props: StaticSiteProps) =>
       clientDirExpression: relativeClientDirExpression(servePath, clientAbs),
       notFoundHandling:
         props.errorPage !== undefined ? "404-page" : props.spa === true ? "spa" : "none",
+      errorPage: props.errorPage,
       printUrl: isLocal,
       platform: "node",
     });
 
     if (isLocal) {
-      const runtime = yield* Effect.sync(() => process.execPath);
+      const { platform, runtime } = yield* Effect.sync(() => ({
+        platform: process.platform,
+        runtime: process.execPath,
+      }));
+      const needsShell = /\s/.test(runtime) || /\s/.test(servePath);
+      const quoteArg = (arg: string) =>
+        platform === "win32" ? JSON.stringify(arg) : `'${arg.replaceAll("'", "'\\''")}'`;
       const dev = yield* Command.Dev("Dev", {
-        command: `${runtime} ${servePath}`,
+        command: needsShell
+          ? `${quoteArg(runtime)} ${quoteArg(servePath)}`
+          : `${runtime} ${servePath}`,
+        ...(needsShell ? { shell: true } : {}),
         cwd: path.dirname(servePath),
-        env: { ...props.env, PORT: "0", HOST: "127.0.0.1" },
+        env: {
+          ...buildEnvRecord(props.env),
+          ALCHEMY_BUILD_HASH: Output.map(build.hash.output, (hash) => hash ?? ""),
+          PORT: "0",
+          HOST: "127.0.0.1",
+        },
       }).pipe(Namespace.push(id));
       return { url: dev.url, service: undefined, project: undefined } satisfies Website;
     }
@@ -219,9 +236,21 @@ export const StaticSite = (id: string, props: StaticSiteProps) =>
       port: WEBSITE_PORT,
       healthcheck: "/health",
       isExternal: true,
-      env: envRecord(props.env),
-      extraFiles: [{ source: clientAbs, dest: path.basename(clientAbs) }],
+      env: props.env,
+      extraFiles: [
+        {
+          // Keep the build dependency so planning cannot hash the previous artifact.
+          source: Output.map(build.outdir, (dir) => path.resolve(initialCwd, dir)),
+          dest: path.basename(clientAbs),
+        },
+      ],
     });
+    yield* Cdn("Cdn", {
+      service,
+      environment,
+      htmlCaching: "AUTO",
+      purgeOnDeploy: "HTML",
+    }).pipe(Namespace.push(id));
 
     const domainName = websiteDomainName(props.domain);
     if (domainName !== undefined && domainName.length > 0) {

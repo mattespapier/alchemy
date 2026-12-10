@@ -17,9 +17,10 @@ import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
-import * as Redacted from "effect/Redacted";
+import type * as Redacted from "effect/Redacted";
 import { CustomDomain } from "../CustomDomain.ts";
 import type { ExtraFile } from "../hosted.ts";
+import { buildEnvRecord } from "../internal/websiteEnv.ts";
 import { Project, type Project as ProjectResource } from "../Project.ts";
 import type { Environment as EnvironmentResource } from "../ProjectEnvironment.ts";
 import type { Providers } from "../Providers.ts";
@@ -121,9 +122,10 @@ export interface FrameworkSiteProps {
    */
   memo?: MemoOptions | boolean;
   /**
-   * Process environment for the deployed Service (and, under
-   * `alchemy dev`, the framework dev server). Accepts `Output`s
-   * (e.g. `VITE_API_URL: api.url`).
+   * Process environment for the deployed Service (and, under `alchemy dev`,
+   * the framework dev server). Accepts `Output`s (e.g.
+   * `VITE_API_URL: api.url`). `Redacted` values are sent to the deployed
+   * Railway Service only and are omitted from local builds and `alchemy dev`.
    */
   env?: Record<string, string | Redacted.Redacted<string> | Output.Output<string | undefined>>;
   /**
@@ -235,20 +237,6 @@ export class FrameworkServerError extends Data.TaggedError("Railway.Website.Fram
   readonly cause?: unknown;
 }> {}
 
-const envRecord = (
-  env:
-    | Record<string, string | Redacted.Redacted<string> | Output.Output<string | undefined>>
-    | undefined,
-): Record<string, string | Output.Output<string | undefined>> | undefined => {
-  if (env === undefined) return undefined;
-  return Object.fromEntries(
-    Object.entries(env).map(([key, value]) => [
-      key,
-      Redacted.isRedacted(value) ? Redacted.value(value) : value,
-    ]),
-  );
-};
-
 /**
  * Shared implementation behind the Railway framework website composites:
  * build the framework through its Node deploy target, then deploy one
@@ -273,14 +261,25 @@ const runFrameworkSite = Effect.fn("Railway.Website.FrameworkSite")(function* (
   const fs = yield* FileSystem.FileSystem;
   const root = path.resolve(initialCwd, props.rootDir ?? ".");
   const bake = config.bake ?? "client";
+  const handling = props.assets?.notFoundHandling;
+  const notFoundHandling = handling === "single-page-application" ? "spa" : handling;
+  const htmlHandling = props.assets?.htmlHandling;
+  const targetConfig = {
+    ...(notFoundHandling !== undefined ? { notFoundHandling } : {}),
+    ...(htmlHandling !== undefined ? { htmlHandling } : {}),
+  };
+  const options =
+    Object.keys(targetConfig).length === 0
+      ? config.options
+      : { ...config.options, ...targetConfig, targetConfig };
 
   const build = yield* FrameworkServer("Build", {
     framework: config.framework,
     target: config.target,
     runtime: config.runtime,
     root: props.rootDir,
-    env: envRecord(props.env),
-    options: config.options,
+    env: buildEnvRecord(props.env),
+    options,
     memo: props.memo,
     dev: props.dev,
   });
@@ -354,7 +353,7 @@ const runFrameworkSite = Effect.fn("Railway.Website.FrameworkSite")(function* (
     port: WEBSITE_PORT,
     healthcheck: "/health",
     isExternal: true,
-    env: envRecord(props.env),
+    env: props.env,
     extraFiles: extraFiles as unknown as ExtraFile[] | undefined,
     build: config.install !== undefined ? { install: config.install } : undefined,
   });

@@ -17,7 +17,9 @@ import { ServerProvider as WebsiteServerProvider } from "alchemy/Website/Server"
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as Redacted from "effect/Redacted";
+import { cloneFixture } from "../Cloudflare/Utils/Fixture.ts";
 
 const TEST_STACK = "railway-plan-diff";
 const OTHER_STACK = "railway-plan-diff-other";
@@ -1734,6 +1736,239 @@ describe(
         if (otherEnvPlan.resources.Fn?.action === "replace") {
           expect(otherEnvPlan.resources.Fn.deleteFirst).toBe(true);
         }
+      }),
+    );
+
+    test(
+      "Cdn.diff upgrades legacy state, detects drift, replaces delete-first on target change, and no-ops on in-place Service updates",
+      Effect.gen(function* () {
+        const ref = { projectId: "proj-1", environmentId: "env-1", workspaceId: "ws-1" };
+        const baseServiceRow = (port: number) =>
+          createdRow(
+            "Api",
+            "Railway.Service",
+            { project: ref, image: "hashicorp/http-echo", port },
+            {
+              serviceId: "svc-1",
+              name: "api",
+              projectId: "proj-1",
+              environmentId: "env-1",
+              port,
+              code: { hash: "" },
+              rpcToken: "",
+            },
+          );
+        const fullCdnAttr = {
+          serviceId: "svc-1",
+          environmentId: "env-1",
+          edgeConfigId: "edge-1",
+          enabled: true,
+          htmlCaching: "auto",
+          purgeOnDeploy: "HTML",
+          defaultTtlSeconds: 7200,
+        };
+
+        yield* seedStack(TEST_STACK, {
+          Cache: createdRow(
+            "Cache",
+            "Railway.Website.Cdn",
+            { service: { serviceId: "svc-1" }, environment: { environmentId: "env-1" } },
+            {
+              serviceId: "svc-1",
+              environmentId: "env-1",
+              edgeConfigId: "edge-1",
+              enabled: true,
+            },
+          ),
+        });
+        const legacyUpgrade = yield* runPlan(
+          TEST_STACK,
+          Railway.Website.Cdn("Cache", {
+            service: { serviceId: "svc-1" },
+            environment: { environmentId: "env-1" },
+          }),
+        );
+        expect(legacyUpgrade.resources.Cache?.action).toBe("update");
+
+        yield* seedStack(TEST_STACK, {
+          Cache: createdRow(
+            "Cache",
+            "Railway.Website.Cdn",
+            { service: { serviceId: "svc-1" }, environment: { environmentId: "env-1" } },
+            { ...fullCdnAttr, enabled: false },
+          ),
+        });
+        const disabledDrift = yield* runPlan(
+          TEST_STACK,
+          Railway.Website.Cdn("Cache", {
+            service: { serviceId: "svc-1" },
+            environment: { environmentId: "env-1" },
+          }),
+        );
+        expect(disabledDrift.resources.Cache?.action).toBe("update");
+
+        yield* seedStack(TEST_STACK, {
+          Cache: createdRow(
+            "Cache",
+            "Railway.Website.Cdn",
+            { service: { serviceId: "svc-1" }, environment: { environmentId: "env-1" } },
+            fullCdnAttr,
+          ),
+        });
+        const cachingDrift = yield* runPlan(
+          TEST_STACK,
+          Railway.Website.Cdn("Cache", {
+            service: { serviceId: "svc-1" },
+            environment: { environmentId: "env-1" },
+            htmlCaching: "FORCE",
+            defaultTtlSeconds: 3600,
+            purgeOnDeploy: "ALL",
+          }),
+        );
+        expect(cachingDrift.resources.Cache?.action).toBe("update");
+
+        const changedService = yield* runPlan(
+          TEST_STACK,
+          Railway.Website.Cdn("Cache", {
+            service: { serviceId: "svc-2" },
+            environment: { environmentId: "env-1" },
+          }),
+        );
+        expect(changedService.resources.Cache?.action).toBe("replace");
+        if (changedService.resources.Cache?.action === "replace") {
+          expect(changedService.resources.Cache.deleteFirst).toBe(true);
+        }
+
+        const changedEnv = yield* runPlan(
+          TEST_STACK,
+          Railway.Website.Cdn("Cache", {
+            service: { serviceId: "svc-1" },
+            environment: { environmentId: "env-2" },
+          }),
+        );
+        expect(changedEnv.resources.Cache?.action).toBe("replace");
+        if (changedEnv.resources.Cache?.action === "replace") {
+          expect(changedEnv.resources.Cache.deleteFirst).toBe(true);
+        }
+
+        const pendingService = yield* runPlan(
+          TEST_STACK,
+          Effect.gen(function* () {
+            const fresh = yield* Railway.Service("Fresh", {
+              project: ref,
+              image: "hashicorp/http-echo",
+              port: 5678,
+            });
+            return yield* Railway.Website.Cdn("Cache", {
+              service: fresh,
+              environment: ref,
+            });
+          }),
+        );
+        expect(pendingService.resources.Cache?.action).toBe("replace");
+        if (pendingService.resources.Cache?.action === "replace") {
+          expect(pendingService.resources.Cache.deleteFirst).toBe(true);
+        }
+
+        yield* seedStack(TEST_STACK, {
+          Api: baseServiceRow(5678),
+          Cache: createdRow(
+            "Cache",
+            "Railway.Website.Cdn",
+            { service: { serviceId: "svc-1" }, environment: { environmentId: "env-1" } },
+            fullCdnAttr,
+          ),
+        });
+        const inPlaceServiceUpdate = yield* runPlan(
+          TEST_STACK,
+          Effect.gen(function* () {
+            const api = yield* Railway.Service("Api", {
+              project: ref,
+              image: "hashicorp/http-echo",
+              port: 8080,
+            });
+            return yield* Railway.Website.Cdn("Cache", {
+              service: api,
+              environment: ref,
+            });
+          }),
+        );
+        expect(inPlaceServiceUpdate.resources.Api?.action).toBe("update");
+        expect(inPlaceServiceUpdate.resources.Cache?.action).toBe("noop");
+      }),
+    );
+
+    test(
+      "StaticSite hands a Redacted env value to its Service still redacted",
+      Effect.gen(function* () {
+        yield* seedStack(TEST_STACK, { Project: projectSeed("initial") });
+        const path = yield* Path.Path;
+        const cwd = yield* cloneFixture(
+          path.join(import.meta.dirname, "Website", "fixtures", "staticsite"),
+          {
+            prefix: "alchemy-staticsite-env-",
+            tempRoot: path.join(import.meta.dirname, "..", "..", ".tmp"),
+            entries: ["src", "build.sh"],
+          },
+        );
+        const plan = yield* runPlan(
+          TEST_STACK,
+          Effect.gen(function* () {
+            const project = yield* Railway.Project("Project", { description: "initial" });
+            return yield* Railway.Website.StaticSite("Blog", {
+              project,
+              cwd,
+              command: "bash build.sh",
+              shell: true,
+              outdir: "dist",
+              env: { PUBLIC: "ok", SECRET: Redacted.make("hunter2") },
+            });
+          }),
+        );
+        const node = plan.resources.Blog;
+        expect(node?.action).toEqual("create");
+        const env = node?.action === "create" ? node.props.env : undefined;
+        expect(Redacted.isRedacted(env?.SECRET)).toBe(true);
+        const buildNode = Object.values(plan.resources).find(
+          (entry) => entry?.resource.LogicalId === "Build",
+        );
+        expect(buildNode?.action).toEqual("create");
+        const buildEnv = buildNode?.action === "create" ? buildNode.props.env : undefined;
+        expect(buildEnv).toEqual({ PUBLIC: "ok" });
+      }),
+    );
+
+    test(
+      "a framework site hands a Redacted env value to its Service still redacted",
+      Effect.gen(function* () {
+        yield* seedStack(TEST_STACK, { Project: projectSeed("initial") });
+        const path = yield* Path.Path;
+        const rootDir = yield* cloneFixture(
+          path.resolve(import.meta.dirname, "../Cloudflare/Website/vite-spa-fixture"),
+          {
+            prefix: "alchemy-vite-env-railway-",
+            tempRoot: path.join(import.meta.dirname, "..", "..", ".tmp"),
+            entries: ["index.html", "package.json", "src"],
+          },
+        );
+        const plan = yield* runPlan(
+          TEST_STACK,
+          Effect.gen(function* () {
+            const project = yield* Railway.Project("Project", { description: "initial" });
+            return yield* Railway.Website.Vite("Web", {
+              project,
+              rootDir,
+              env: { SECRET: Redacted.make("hunter2") },
+            });
+          }),
+        );
+        const envOf = (logicalId: string) => {
+          const node = Object.values(plan.resources).find(
+            (node) => node?.resource.LogicalId === logicalId,
+          );
+          return node?.action === "create" ? node.props.env : undefined;
+        };
+        expect(Redacted.isRedacted(envOf("Service")?.SECRET)).toBe(true);
       }),
     );
   },

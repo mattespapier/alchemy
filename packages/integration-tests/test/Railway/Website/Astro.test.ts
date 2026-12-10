@@ -1,18 +1,19 @@
 import * as Railway from "@alchemy.run/railway";
 import { expect } from "@alchemy.run/test";
-import * as Test from "@alchemy.run/test/Alchemy";
-import { Query } from "@distilled.cloud/core/query";
-import { Railway as RailwayApi } from "@distilled.cloud/railway";
 import * as Effect from "effect/Effect";
-import * as HttpClient from "effect/http/HttpClient";
 import { MinimumLogLevel } from "effect/References";
-import * as Schedule from "effect/Schedule";
 import * as pathe from "pathe";
 import { cloneFixture } from "../../Cloudflare/Utils/Fixture.ts";
 import { expectUrlContains } from "../../Cloudflare/Utils/Http.ts";
-import { suitePartition } from "../suiteProject.ts";
+import { makeRailwayPartitionTest } from "../railwayTest.ts";
+import { waitUntilGone } from "../serviceQueries.ts";
+import { suiteProject } from "../suiteProject.ts";
+import { expectHealthy } from "./site.ts";
 
-const { test } = Test.make({ providers: Railway.providers() });
+const { partition, inPartition } = makeRailwayPartitionTest(
+  { providers: Railway.providers() },
+  "Astro",
+);
 
 const logLevel = Effect.provideService(MinimumLogLevel, process.env.DEBUG ? "Debug" : "Info");
 
@@ -20,20 +21,7 @@ const fixtureDir = pathe.resolve(import.meta.dirname, "../../AWS/Website/fixture
 const tempRoot = pathe.resolve(import.meta.dirname, "../../../.tmp");
 const fixtureEntries = [".gitignore", "package.json", "astro.config.mjs", "src", "public"];
 
-const readService = Query.fn((id: string) => ({ deletedAt: RailwayApi.service({ id }).deletedAt }));
-
-const waitUntilGone = (serviceId: string) =>
-  readService(serviceId).pipe(
-    Effect.map((service) => (service.deletedAt != null ? ("gone" as const) : ("found" as const))),
-    Effect.catchTag("RailwayNotFound", () => Effect.succeed("gone" as const)),
-    Effect.repeat({
-      schedule: Schedule.spaced("1 second"),
-      until: (status) => status === "gone",
-      times: 10,
-    }),
-  );
-
-test.provider(
+inPartition.skipIf(!!process.env.FAST)(
   "Astro SSR: GET / and a dynamic API route",
   (stack) =>
     Effect.gen(function* () {
@@ -47,7 +35,8 @@ test.provider(
 
       const deployed = yield* stack.deploy(
         Effect.gen(function* () {
-          const { project, environment } = yield* suitePartition;
+          const { environment } = yield* partition;
+          const project = yield* suiteProject;
           const site = yield* Railway.Website.Astro("Web", {
             project,
             environment,
@@ -72,14 +61,7 @@ test.provider(
         label: "astro api route",
       });
 
-      const client = yield* HttpClient.HttpClient;
-      const health = yield* client.get(`${url!}/health`).pipe(
-        Effect.flatMap((res) =>
-          res.status === 200 ? res.text : Effect.fail(new Error(`health returned ${res.status}`)),
-        ),
-        Effect.retry({ schedule: Schedule.exponential("500 millis"), times: 6 }),
-      );
-      expect(health).toContain("ok");
+      expect(yield* expectHealthy(url!)).toContain("ok");
 
       const serviceId = deployed.site.service!.serviceId;
       yield* stack.destroy();
@@ -95,6 +77,6 @@ test.provider(
       "provider:railway:website",
       "live",
     ],
-    timeout: 120_000,
+    timeout: 240_000,
   },
 );

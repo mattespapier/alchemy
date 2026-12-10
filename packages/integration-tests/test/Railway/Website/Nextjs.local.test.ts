@@ -23,7 +23,7 @@ describe(
   "Railway.Website.Nextjs local",
   { tags: ["provider:railway", "provider:railway:website", "local"] },
   () => {
-    test.provider(
+    test.provider.skipIf(!!process.env.FAST)(
       "dev runs the framework server with no cloud resources",
       (stack) =>
         Effect.gen(function* () {

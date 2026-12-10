@@ -29,15 +29,17 @@ import * as Effect from "effect/Effect";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientError from "effect/http/HttpClientError";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import { MinimumLogLevel } from "effect/References";
 import * as Schedule from "effect/Schedule";
 import * as Stream from "effect/Stream";
 import * as pathe from "pathe";
 import { cloneFixture } from "../../Cloudflare/Utils/Fixture.ts";
 import { stageHash } from "../../stageHash.ts";
+import { makeRailwayTest } from "../railwayTest.ts";
 import { suitePartition } from "../suiteProject.ts";
 
-const { test } = Test.make({
+const { test } = makeRailwayTest({
   providers: Layer.mergeAll(Railway.providers(), Cloudflare.providers(), AWS.providers()),
 });
 
@@ -49,12 +51,15 @@ const SUFFIX = stageHash(Test.defaultStage());
 const HOSTNAME = `rw-dns-${SUFFIX}.${ZONE}`;
 const R53_ZONE = `rw-dns-r53-${SUFFIX}.${ZONE}`;
 const R53_HOSTNAME = `www.${R53_ZONE}`;
-const MARKER = "StaticSite fixture v1";
+const MARKER = "Railway StaticSite fixture";
 
-const fixtureDir = pathe.resolve(
-  import.meta.dirname,
-  "../../Cloudflare/Website/staticsite-fixture",
-);
+// Full DNS propagation and certificate issuance take minutes; `--fast` keeps
+// only the record-publication checks.
+const slow = !process.env.FAST;
+
+// These cases publish records in the Cloudflare test zone and a Route 53 zone, so they need
+// Cloudflare and AWS in the profile, which a Railway-only profile lacks.
+const dnsCases = !!process.env.RAILWAY_TEST_DNS;
 const tempRoot = pathe.resolve(import.meta.dirname, "../../../.tmp");
 
 const tags = [
@@ -65,6 +70,11 @@ const tags = [
   "provider:cloudflare:dns",
   "live",
 ];
+
+class DnsLookupFailed extends Data.TaggedError("DnsLookupFailed")<{
+  readonly name: string;
+  readonly cause: unknown;
+}> {}
 
 class RecordNotPublished extends Data.TaggedError("RecordNotPublished")<{
   readonly server: string;
@@ -235,11 +245,18 @@ const waitForAuthoritative = (
   records: ReadonlyArray<CustomDomainDnsRecord>,
 ) =>
   Effect.gen(function* () {
-    const servers = (yield* Effect.forEach(nameServers, (ns) =>
-      Effect.tryPromise(() => resolve4(trimDot(ns))).pipe(Effect.orDie),
+    const servers = (yield* Effect.forEach(
+      nameServers,
+      (ns) =>
+        Effect.tryPromise({
+          try: () => resolve4(trimDot(ns)),
+          catch: (cause) => new DnsLookupFailed({ name: trimDot(ns), cause }),
+        }),
+      { concurrency: "unbounded" },
     )).flat();
-    yield* Effect.forEach(servers, (server) =>
-      Effect.forEach(records, (record) =>
+    yield* Effect.forEach(
+      servers.flatMap((server) => records.map((record) => ({ server, record }))),
+      ({ server, record }) =>
         Effect.gen(function* () {
           const resolver = yield* Effect.sync(() => {
             const r = new Resolver();
@@ -268,8 +285,9 @@ const waitForAuthoritative = (
               }),
             );
           }
+          // Env-gated slow DNS propagation across authoritative Cloudflare/Route 53 nameservers (up to 60s).
         }).pipe(Effect.retry({ schedule: Schedule.spaced("3 seconds"), times: 20 })),
-      ),
+      { concurrency: "unbounded" },
     );
   });
 
@@ -287,6 +305,7 @@ const waitUntilVerified = (customDomainId: string, projectId: string) =>
           ),
     ),
     Effect.tapError((error) => Effect.logInfo("Railway domain pending", error)),
+    // Env-gated slow DNS ownership check + Let's Encrypt ACME certificate issuance (up to 5m).
     Effect.retry({
       while: (error) => error._tag === "DomainNotVerified",
       schedule: Schedule.spaced("10 seconds"),
@@ -308,6 +327,7 @@ const waitUntilServing = (hostname: string) =>
           `https://${hostname} not serving yet: ${error._tag === "SiteNotServing" ? `HTTP ${error.status}` : error.message}`,
         ),
       ),
+      // Env-gated slow Railway edge TLS certificate propagation after ACME issuance (up to 5m).
       Effect.retry({ schedule: Schedule.spaced("10 seconds"), times: 30 }),
     );
   });
@@ -326,22 +346,25 @@ const waitUntilDomainGone = (customDomainId: string, projectId: string) =>
     ),
     Effect.catchTag("RailwayNotFound", () => Effect.succeed("gone" as const)),
     Effect.repeat({
-      schedule: Schedule.spaced("2 seconds"),
+      schedule: Schedule.spaced("3 seconds"),
       until: (status) => status === "gone",
-      times: 15,
+      times: 10,
     }),
   );
 
-const cloneSite = cloneFixture(fixtureDir, {
-  prefix: "alchemy-railway-dns-",
-  tempRoot,
-  entries: ["src", "build.sh"],
+const cloneSite = Effect.gen(function* () {
+  const path = yield* Path.Path;
+  return yield* cloneFixture(path.join(import.meta.dirname, "fixtures", "staticsite"), {
+    prefix: "alchemy-railway-dns-",
+    tempRoot,
+    entries: ["src", "build.sh"],
+  });
 });
 
 // Sequential: concurrent Railway builds in the shared suite project can
 // outlast the Service's bounded deploy wait.
 describe.sequential("Railway.Website domain.dns (live)", () => {
-  test.provider(
+  test.provider.skipIf(!dnsCases)(
     "Cloudflare DNS publishes Railway's records; the hostname verifies and serves HTTPS",
     (stack) =>
       Effect.gen(function* () {
@@ -401,20 +424,23 @@ describe.sequential("Railway.Website domain.dns (live)", () => {
           })),
         );
 
-        yield* waitForAuthoritative(zone.nameServers, attrs.dnsRecords);
-        const verified = yield* waitUntilVerified(attrs.customDomainId, attrs.projectId);
-        expect(verified.status.verified).toBe(true);
-        expect(yield* waitUntilServing(HOSTNAME)).toContain(MARKER);
+        if (slow) {
+          yield* waitForAuthoritative(zone.nameServers, attrs.dnsRecords);
+          const verified = yield* waitUntilVerified(attrs.customDomainId, attrs.projectId);
+          expect(verified.status.verified).toBe(true);
+          expect(yield* waitUntilServing(HOSTNAME)).toContain(MARKER);
+        }
 
         yield* stack.destroy();
 
         expect(yield* cloudflareRecordsUnder(zone.id, HOSTNAME)).toEqual([]);
         expect(yield* waitUntilDomainGone(attrs.customDomainId, attrs.projectId)).toBe("gone");
       }).pipe(logLevel),
+    // Env-gated (RAILWAY_TEST_DNS): slow mode waits for DNS propagation + ACME TLS issuance + edge HTTPS (up to ~10m).
     { tags, timeout: 900_000 },
   );
 
-  test.provider(
+  test.provider.skipIf(!dnsCases)(
     "Route 53 (delegated from Cloudflare) publishes Railway's records; the hostname verifies and serves HTTPS",
     (stack) =>
       Effect.gen(function* () {
@@ -434,10 +460,7 @@ describe.sequential("Railway.Website domain.dns (live)", () => {
                 zoneId: zone.id,
                 name: R53_ZONE,
                 type: "NS",
-                content: Output.map(
-                  hostedZone.nameServers,
-                  (servers) => servers[index]!,
-                ) as unknown as string,
+                content: Output.map(hostedZone.nameServers, (servers) => servers[index]!),
                 ttl: 300,
               }),
             );
@@ -482,10 +505,12 @@ describe.sequential("Railway.Website domain.dns (live)", () => {
             .sort(),
         ).toEqual(nameServers.map(trimDot).sort());
 
-        yield* waitForAuthoritative(nameServers, attrs.dnsRecords);
-        const verified = yield* waitUntilVerified(attrs.customDomainId, attrs.projectId);
-        expect(verified.status.verified).toBe(true);
-        expect(yield* waitUntilServing(R53_HOSTNAME)).toContain(MARKER);
+        if (slow) {
+          yield* waitForAuthoritative(nameServers, attrs.dnsRecords);
+          const verified = yield* waitUntilVerified(attrs.customDomainId, attrs.projectId);
+          expect(verified.status.verified).toBe(true);
+          expect(yield* waitUntilServing(R53_HOSTNAME)).toContain(MARKER);
+        }
 
         yield* stack.destroy();
 
@@ -501,6 +526,7 @@ describe.sequential("Railway.Website domain.dns (live)", () => {
         expect(Array.from(remaining)).toEqual([]);
         expect(yield* waitUntilDomainGone(attrs.customDomainId, attrs.projectId)).toBe("gone");
       }).pipe(logLevel),
+    // Env-gated (RAILWAY_TEST_DNS): Route 53 sub-zone NS delegation + ACME TLS issuance + edge HTTPS (up to ~10m).
     {
       tags: [...tags, "provider:aws", "provider:aws:route53"],
       timeout: 900_000,

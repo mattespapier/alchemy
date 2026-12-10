@@ -1,42 +1,30 @@
 import * as Railway from "@alchemy.run/railway";
 import { describe, expect } from "@alchemy.run/test";
-import * as Test from "@alchemy.run/test/Alchemy";
-import { Query } from "@distilled.cloud/core/query";
-import { Railway as RailwayApi } from "@distilled.cloud/railway";
 import * as Effect from "effect/Effect";
 import { MinimumLogLevel } from "effect/References";
-import * as Schedule from "effect/Schedule";
 import {
   effectUIFixture,
   effectUIMemo,
   effectUIModes,
   verifyEffectUIRendering,
 } from "../../Website/EffectUI.ts";
-import { suitePartition } from "../suiteProject.ts";
+import { makeRailwayPartitionTest } from "../railwayTest.ts";
+import { readServiceDeletedAt, waitUntilGone } from "../serviceQueries.ts";
+import { suiteProject } from "../suiteProject.ts";
 
-const { test } = Test.make({ providers: Railway.providers() });
+const { partition, inPartition } = makeRailwayPartitionTest(
+  { providers: Railway.providers() },
+  "EffectUI",
+);
 
 const logLevel = Effect.provideService(MinimumLogLevel, process.env.DEBUG ? "Debug" : "Info");
-
-const readService = Query.fn((id: string) => ({ deletedAt: RailwayApi.service({ id }).deletedAt }));
-
-const waitUntilGone = (serviceId: string) =>
-  readService(serviceId).pipe(
-    Effect.map((service) => (service.deletedAt != null ? ("gone" as const) : ("found" as const))),
-    Effect.catchTag("RailwayNotFound", () => Effect.succeed("gone" as const)),
-    Effect.repeat({
-      schedule: Schedule.spaced("1 second"),
-      until: (status) => status === "gone",
-      times: 10,
-    }),
-  );
 
 describe.sequential(
   "Railway EffectUI rendering modes",
   { tags: ["provider:railway", "provider:railway:website", "live"] },
   () => {
     for (const mode of effectUIModes) {
-      test.provider.skipIf(mode !== "spa" && !!process.env.FAST)(
+      inPartition.skipIf(mode !== "spa" && !!process.env.FAST)(
         `${mode}: renders every route and cleans up`,
         (stack) =>
           Effect.gen(function* () {
@@ -44,7 +32,8 @@ describe.sequential(
             const rootDir = yield* effectUIFixture(mode);
             const site = yield* stack.deploy(
               Effect.gen(function* () {
-                const { project, environment } = yield* suitePartition;
+                const { environment } = yield* partition;
+                const project = yield* suiteProject;
                 return yield* Railway.Website.EffectUI("Web", {
                   rootDir,
                   memo: effectUIMemo,
@@ -56,7 +45,7 @@ describe.sequential(
             expect(site.url).toBeDefined();
             expect(site.service).toBeDefined();
             const serviceId = site.service!.serviceId;
-            expect((yield* readService(serviceId)).deletedAt == null).toBe(true);
+            expect((yield* readServiceDeletedAt(serviceId)).deletedAt == null).toBe(true);
             yield* verifyEffectUIRendering(site.url!, mode, { runtime: /Node\.js/ });
 
             yield* stack.destroy();

@@ -115,10 +115,11 @@ that emits a directory of files.
 
 ## Environment variables
 
-Top-level `env` is copied onto `process.env` before build and
-dev, and onto the Railway Service at deploy. Client inlining is
-whatever the framework already does (`VITE_*` for Vite). It is
-not Worker bindings and not AWS `server.environment`.
+Plain entries in top-level `env` are copied onto `process.env` before
+build and `alchemy dev`, while `Redacted` entries are omitted locally
+and sent only to the deployed Railway Service. Client inlining is
+whatever the framework already does (`VITE_*` for Vite). It is not
+Worker bindings and not AWS `server.environment`.
 
 ```typescript
 const site = yield* Railway.Website.Vite("Web", {

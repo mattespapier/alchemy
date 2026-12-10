@@ -1,7 +1,7 @@
 import * as Namespace from "alchemy/Namespace";
+import * as Output from "alchemy/Output";
 import * as Effect from "effect/Effect";
 import { REDIS_URL_ENV, type Redis } from "../Redis.ts";
-import { ref } from "../ref.ts";
 import { makeFrameworkSite, type FrameworkSiteProps } from "./FrameworkSite.ts";
 
 /**
@@ -78,7 +78,12 @@ export const Vinext = (id: string, propsIn: VinextProps = {}) =>
           redis === undefined
             ? props.env
             : {
-                [REDIS_URL_ENV]: ref(redis, REDIS_URL_ENV),
+                // Railway resolves a reference by service name, which is the
+                // Redis's physical name, never its LogicalId.
+                [REDIS_URL_ENV]: Output.map(
+                  Output.asOutput(redis.name),
+                  (name) => `\${{${name}.${REDIS_URL_ENV}}}`,
+                ),
                 ...props.env,
               },
       },

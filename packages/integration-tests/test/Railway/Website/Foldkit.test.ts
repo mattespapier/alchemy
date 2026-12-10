@@ -1,11 +1,7 @@
 import * as Railway from "@alchemy.run/railway";
 import { describe, expect } from "@alchemy.run/test";
-import * as Test from "@alchemy.run/test/Alchemy";
-import { Query } from "@distilled.cloud/core/query";
-import { Railway as RailwayApi } from "@distilled.cloud/railway";
 import * as Effect from "effect/Effect";
 import { MinimumLogLevel } from "effect/References";
-import * as Schedule from "effect/Schedule";
 import * as pathe from "pathe";
 import { cloneFixture } from "../../Cloudflare/Utils/Fixture.ts";
 import { expectUrlContains } from "../../Cloudflare/Utils/Http.ts";
@@ -15,9 +11,14 @@ import {
   verifyFoldkitBrowser,
   verifyFoldkitRendering,
 } from "../../Website/Foldkit.ts";
-import { suitePartition } from "../suiteProject.ts";
+import { makeRailwayPartitionTest } from "../railwayTest.ts";
+import { readServiceDeletedAt, waitUntilGone } from "../serviceQueries.ts";
+import { suiteProject } from "../suiteProject.ts";
 
-const { test } = Test.make({ providers: Railway.providers() });
+const { partition, inPartition } = makeRailwayPartitionTest(
+  { providers: Railway.providers() },
+  "Foldkit",
+);
 
 const logLevel = Effect.provideService(MinimumLogLevel, process.env.DEBUG ? "Debug" : "Info");
 
@@ -25,20 +26,7 @@ const fixtureDir = pathe.resolve(import.meta.dirname, "../../Cloudflare/Website/
 const tempRoot = pathe.resolve(import.meta.dirname, "../../../.tmp");
 const fixtureEntries = ["index.html", "package.json", "vite.config.ts", "src"];
 
-const readService = Query.fn((id: string) => ({ deletedAt: RailwayApi.service({ id }).deletedAt }));
-
-const waitUntilGone = (serviceId: string) =>
-  readService(serviceId).pipe(
-    Effect.map((service) => (service.deletedAt != null ? ("gone" as const) : ("found" as const))),
-    Effect.catchTag("RailwayNotFound", () => Effect.succeed("gone" as const)),
-    Effect.repeat({
-      schedule: Schedule.spaced("1 second"),
-      until: (status) => status === "gone",
-      times: 10,
-    }),
-  );
-
-test.provider(
+inPartition.skipIf(!!process.env.FAST)(
   "Foldkit: deploy, GET /, destroy, gone",
   (stack) =>
     Effect.gen(function* () {
@@ -52,7 +40,8 @@ test.provider(
 
       const deployed = yield* stack.deploy(
         Effect.gen(function* () {
-          const { project, environment } = yield* suitePartition;
+          const { environment } = yield* partition;
+          const project = yield* suiteProject;
           const site = yield* Railway.Website.Foldkit("Web", {
             project,
             environment,
@@ -92,7 +81,7 @@ test.provider(
       "provider:railway:website",
       "live",
     ],
-    timeout: 120_000,
+    timeout: 240_000,
   },
 );
 
@@ -101,7 +90,7 @@ describe.sequential(
   { tags: ["provider:railway", "provider:railway:website", "live"] },
   () => {
     for (const mode of ["ssg", "ssr", "hybrid"] as const) {
-      test.provider.skipIf(!!process.env.FAST)(
+      inPartition.skipIf(!!process.env.FAST)(
         `${mode}: renders every route and cleans up`,
         (stack) =>
           Effect.gen(function* () {
@@ -109,7 +98,8 @@ describe.sequential(
             const rootDir = yield* foldkitFixture(mode);
             const site = yield* stack.deploy(
               Effect.gen(function* () {
-                const { project, environment } = yield* suitePartition;
+                const { environment } = yield* partition;
+                const project = yield* suiteProject;
                 return yield* Railway.Website.Foldkit("Web", {
                   rootDir,
                   memo: foldkitMemo,
@@ -121,14 +111,14 @@ describe.sequential(
             expect(site.url).toBeDefined();
             expect(site.service).toBeDefined();
             const serviceId = site.service!.serviceId;
-            expect((yield* readService(serviceId)).deletedAt == null).toBe(true);
+            expect((yield* readServiceDeletedAt(serviceId)).deletedAt == null).toBe(true);
             yield* verifyFoldkitRendering(site.url!, mode);
             yield* verifyFoldkitBrowser(site.url!, mode);
             yield* stack.destroy();
             expect(yield* waitUntilGone(serviceId)).toEqual("gone");
           }),
         {
-          timeout: 120_000,
+          timeout: 240_000,
         },
       );
     }

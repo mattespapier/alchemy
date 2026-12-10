@@ -76,7 +76,7 @@ export interface AstroProps extends FrameworkSiteProps {
  * const site = yield* Railway.Website.Astro("Docs", {
  *   rootDir: "./docs",
  *   astro: { output: "static" },
- *   errorPage: "404.html",
+ *   assets: { notFoundHandling: "404-page" },
  * });
  * ```
  *

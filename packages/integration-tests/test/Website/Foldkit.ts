@@ -93,9 +93,10 @@ class EdgePlaceholder extends Data.TaggedError("EdgePlaceholder")<{ url: string 
 
 /**
  * A fresh deployment can briefly answer from an edge node that has not
- * picked it up yet, with the CDN's own HTML error page (Cloudflare's
- * workers.dev placeholder). The app's own 404s are plain text, so retry only
- * the CDN's page (for bodiless HEAD responses: an HTML error).
+ * picked it up yet, with a transient transport error or the CDN's own HTML
+ * error page (Cloudflare's workers.dev placeholder). The app's own 404s are
+ * plain text, so retry only transport errors and the CDN's page (for bodiless
+ * HEAD responses: an HTML error).
  */
 const request = (url: string, init?: RequestInit) =>
   requestOnce(url, init).pipe(
@@ -108,7 +109,7 @@ const request = (url: string, init?: RequestInit) =>
         : Effect.succeed(result),
     ),
     Effect.retry({
-      while: (error) => error._tag === "EdgePlaceholder",
+      while: (error) => error._tag === "EdgePlaceholder" || error._tag === "RequestFailed",
       schedule: Schedule.spaced("1 second"),
       times: 15,
     }),

@@ -1,5 +1,28 @@
 import * as Railway from "@alchemy.run/railway";
-import { describe, expect, it } from "@alchemy.run/test";
+import { describe, expect } from "@alchemy.run/test";
+import * as Test from "@alchemy.run/test/Alchemy";
+import * as Alchemy from "alchemy";
+import * as Command from "alchemy/Command";
+import * as Output from "alchemy/Output";
+import * as Stack from "alchemy/Stack";
+import { Stage } from "alchemy/Stage";
+import { inMemoryState } from "alchemy/State";
+import * as Cause from "effect/Cause";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Layer from "effect/Layer";
+import * as Redacted from "effect/Redacted";
+
+const { test } = Test.make({
+  providers: Railway.providers(),
+  state: inMemoryState(),
+});
+
+const { test: devTest } = Test.make({
+  providers: Railway.providers(),
+  state: inMemoryState(),
+  dev: true,
+});
 
 describe(
   "Railway.Website prop surfaces",
@@ -54,10 +77,133 @@ describe(
         }),
       () => Railway.Website.ReactRouter("R", {}),
       () => Railway.Website.TanStackStart("T", {}),
+      () =>
+        Alchemy.Stack(
+          "StaticSiteStackPin",
+          { providers: Railway.providers(), state: Alchemy.inMemoryState() },
+          Effect.gen(function* () {
+            return yield* Railway.Website.StaticSite("Docs", {
+              command: "echo ok",
+              outdir: "dist",
+            });
+          }),
+        ),
     ];
+    void _pins;
 
-    it("rejects dissolved 1353 props at the type level", () => {
-      expect(_pins.length).toBeGreaterThan(0);
-    });
+    test(
+      "treats contradictory StaticSite spa and errorPage props as a defect",
+      Effect.gen(function* () {
+        const exit = yield* Effect.exit(
+          Railway.Website.StaticSite("Bad", {
+            command: "echo ok",
+            outdir: "dist",
+            spa: true,
+            errorPage: "404.html",
+          }).pipe(
+            Effect.provide(Layer.mergeAll(Railway.providers(), Command.providers())),
+            Effect.provideService(Stage, "unit"),
+            Effect.provideService(Stack.Stack, {
+              name: "prop-surface",
+              stage: "unit",
+              resources: {},
+              bindings: {},
+              actions: {},
+            }),
+          ),
+        );
+        expect(Exit.isFailure(exit)).toBe(true);
+        if (Exit.isFailure(exit)) {
+          const squashed = Cause.squash(exit.cause);
+          expect(squashed).toBeInstanceOf(Railway.Website.StaticSiteConfigError);
+        }
+      }),
+    );
+
+    devTest.provider(
+      "omits Redacted secrets from Website.Server build env while keeping plain and Output values",
+      (stack) =>
+        Effect.gen(function* () {
+          const urlOut = Output.literal("https://api.example.com");
+          const plan = yield* stack.plan(
+            Railway.Website.Vite("Web", {
+              env: {
+                VITE_API_URL: urlOut,
+                PUBLIC_MODE: "production",
+                SESSION_SECRET: Redacted.make("super-secret"),
+              },
+            }),
+          );
+          const buildNode = Object.values(plan.resources).find(
+            (node) => node?.resource.LogicalId === "Build",
+          );
+          expect(buildNode?.action).toBe("create");
+          if (buildNode?.action === "create") {
+            expect(buildNode.props.env).toEqual({
+              VITE_API_URL: "https://api.example.com",
+              PUBLIC_MODE: "production",
+            });
+          }
+
+          const secretOnlyPlan = yield* stack.plan(
+            Railway.Website.Vite("SecretOnly", {
+              env: {
+                SESSION_SECRET: Redacted.make("only-secret"),
+              },
+            }),
+          );
+          const secretBuildNode = Object.values(secretOnlyPlan.resources).find(
+            (node) => node?.resource.LogicalId === "Build",
+          );
+          expect(secretBuildNode?.action).toBe("create");
+          if (secretBuildNode?.action === "create") {
+            expect(secretBuildNode.props.env).toBeUndefined();
+          }
+        }),
+    );
+
+    devTest.provider("defaults Vite assets.notFoundHandling to spa when omitted", (stack) =>
+      Effect.gen(function* () {
+        const planOptions = (site: ReturnType<typeof Railway.Website.Vite>) =>
+          stack.plan(site).pipe(
+            Effect.map((plan) => {
+              const buildNode = Object.values(plan.resources).find(
+                (node) => node?.resource.LogicalId === "Build",
+              );
+              expect(buildNode?.action).toBe("create");
+              return buildNode?.action === "create"
+                ? (buildNode.props.options as Record<string, unknown> | undefined)
+                : undefined;
+            }),
+          );
+
+        const defaultOpts = yield* planOptions(Railway.Website.Vite("Default"));
+        expect(defaultOpts?.notFoundHandling).toBe("spa");
+
+        const htmlOnlyOpts = yield* planOptions(
+          Railway.Website.Vite("HtmlOnly", {
+            assets: { htmlHandling: "drop-trailing-slash" },
+          }),
+        );
+        expect(htmlOnlyOpts?.notFoundHandling).toBe("spa");
+        expect(htmlOnlyOpts?.htmlHandling).toBe("drop-trailing-slash");
+
+        for (const [input, expected] of [
+          ["404-page", "404-page"],
+          ["none", "none"],
+          ["single-page-application", "spa"],
+        ] as const) {
+          const opts = yield* planOptions(
+            Railway.Website.Vite(`Vite-${input}`, {
+              assets: { notFoundHandling: input },
+            }),
+          );
+          expect(opts?.notFoundHandling).toBe(expected);
+          expect(
+            (opts?.targetConfig as Record<string, unknown> | undefined)?.notFoundHandling,
+          ).toBe(expected);
+        }
+      }),
+    );
   },
 );

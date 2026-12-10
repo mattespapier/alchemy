@@ -59,8 +59,9 @@ export default Alchemy.Stack(
 ```
 
 One `StaticSite` expands into a [Project](/railway/compute/projects)
-(created if you omit `project`) and a Service from a container
-image. The Service listens on port 3000 with healthcheck `/health`.
+(created if you omit `project`), a Service from a container image, and
+a `Railway.Website.Cdn` resource enabling Railway's edge cache on that
+Service. The Service listens on port 3000 with healthcheck `/health`.
 `site.url` is the generated `https://{name}.up.railway.app` (or
 `https://{domain}` when you pass `domain`). `service` and `project`
 are undefined under `alchemy dev`.
@@ -114,9 +115,12 @@ export const Docs = Railway.Website.StaticSite("Docs", {
 
 ## Add environment variables
 
-Top-level `env` is copied onto `process.env` for the build and onto
-the Service at deploy. Wrap secrets with `Redacted`. It is not
-Worker bindings and not AWS `server.environment`:
+Plain entries in top-level `env` are copied onto `process.env` for
+local builds and `alchemy dev`, and all entries (including `Redacted`
+secrets) are sent to the deployed Railway Service. `Redacted` entries
+are omitted from local builds and `alchemy dev` so secrets are never
+baked into local build output. It is not Worker bindings and not AWS
+`server.environment`:
 
 ```diff lang="typescript"
 export const Website = Railway.Website.StaticSite("Website", {
