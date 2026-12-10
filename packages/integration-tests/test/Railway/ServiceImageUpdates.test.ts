@@ -1,5 +1,7 @@
 import {
   imageUpdatesPatch,
+  isAutoUpdatedImage,
+  normalizeObservedImageUpdates,
   serviceImageUpdates,
   validateImageUpdates,
 } from "@alchemy.run/railway/ServiceImageUpdates";
@@ -148,6 +150,112 @@ describe(
           { type: "patch", schedule: [{ day: 1, startHour: 1, endHour: 2 }] },
         ),
       ).toEqual(Option.some({ schedule: [] }));
+    });
+
+    it("normalizes observed policies for attributes and sorts schedules", () => {
+      expect(normalizeObservedImageUpdates(undefined)).toBeUndefined();
+      expect(normalizeObservedImageUpdates({})).toBeUndefined();
+      expect(
+        normalizeObservedImageUpdates({ type: null, tagMode: null, schedule: null }),
+      ).toBeUndefined();
+      expect(
+        normalizeObservedImageUpdates({
+          type: "minor",
+          tagMode: "semver",
+          schedule: [
+            { day: 6, startHour: 0, endHour: 24 },
+            { day: 0, startHour: 0, endHour: 24 },
+          ],
+        }),
+      ).toEqual({
+        type: "minor",
+        tagMode: "semver",
+        schedule: [
+          { day: 0, startHour: 0, endHour: 24 },
+          { day: 6, startHour: 0, endHour: 24 },
+        ],
+      });
+    });
+
+    it("recognizes forward semver image bumps covered by the update policy", () => {
+      expect(
+        isAutoUpdatedImage("hashicorp/http-echo:0.2.3", "hashicorp/http-echo:0.2.1", {
+          type: "patch",
+        }),
+      ).toBe(true);
+      expect(
+        isAutoUpdatedImage("docker.io/library/redis:7.4.2", "redis:7.4.1", {
+          type: "patch",
+          tagMode: "semver",
+        }),
+      ).toBe(true);
+      expect(
+        isAutoUpdatedImage("docker.io/library/redis:7.4.2", "docker.io/redis:7.4.1", {
+          type: "patch",
+          tagMode: "semver",
+        }),
+      ).toBe(true);
+      expect(
+        isAutoUpdatedImage("redis:7.4.2", "index.docker.io/library/redis:7.4.1", {
+          type: "patch",
+          tagMode: "semver",
+        }),
+      ).toBe(true);
+      expect(
+        isAutoUpdatedImage("ghcr.io/acme/api:v1.2.4", "ghcr.io/acme/api:v1.2.3", {
+          type: "patch",
+        }),
+      ).toBe(true);
+      expect(
+        isAutoUpdatedImage(
+          "ghcr.io/railwayapp-templates/postgres-ssl:18.1",
+          "ghcr.io/railwayapp-templates/postgres-ssl:18",
+          { type: "patch" },
+        ),
+      ).toBe(true);
+      expect(
+        isAutoUpdatedImage(
+          "ghcr.io/railwayapp-templates/postgres-ssl:18.1",
+          "ghcr.io/railwayapp-templates/postgres-ssl:18.0",
+          { type: "patch" },
+        ),
+      ).toBe(false);
+      expect(
+        isAutoUpdatedImage("hashicorp/http-echo:0.3.0", "hashicorp/http-echo:0.2.1", {
+          type: "patch",
+        }),
+      ).toBe(false);
+      expect(
+        isAutoUpdatedImage("hashicorp/http-echo:0.3.0", "hashicorp/http-echo:0.2.1", {
+          type: "minor",
+        }),
+      ).toBe(true);
+      expect(
+        isAutoUpdatedImage("hashicorp/http-echo:1.0.0", "hashicorp/http-echo:0.2.1", {
+          type: "minor",
+        }),
+      ).toBe(false);
+      expect(
+        isAutoUpdatedImage("hashicorp/http-echo:0.2.0", "hashicorp/http-echo:0.2.1", {
+          type: "patch",
+        }),
+      ).toBe(false);
+      expect(
+        isAutoUpdatedImage("hashicorp/http-echo:0.2.3", "hashicorp/http-echo:0.2.1", {
+          type: "patch",
+          tagMode: "sha",
+        }),
+      ).toBe(false);
+      expect(
+        isAutoUpdatedImage("hashicorp/http-echo:0.2.3", "hashicorp/http-echo:0.2.1", {
+          type: "disabled",
+        }),
+      ).toBe(false);
+      expect(
+        isAutoUpdatedImage("nginx:1.27.2", "hashicorp/http-echo:0.2.1", {
+          type: "patch",
+        }),
+      ).toBe(false);
     });
 
     it.effect("accepts every documented type, tag mode, and window bound", () =>

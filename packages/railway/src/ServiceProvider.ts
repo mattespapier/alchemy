@@ -77,7 +77,7 @@ import {
   type RailwayLocalContextSource,
 } from "./local-context.ts";
 import { matchesAlchemyPhysicalName } from "./Metadata.ts";
-import { assertHostDisk } from "./MountVolume.ts";
+import { assertHostDisk, assertSingleReplica } from "./MountVolume.ts";
 import { observePrivateHost } from "./PrivateNetwork.ts";
 import { listInOwnedProjects, lookupProjectById } from "./Project.ts";
 import { RPC_TOKEN_ENV } from "./rpc-token.ts";
@@ -93,6 +93,9 @@ import {
   type ServiceDomainRecord,
 } from "./ServiceDomain.ts";
 import {
+  isAutoUpdatedImage,
+  mayBeAutoUpdatedImage,
+  normalizeObservedImageUpdates,
   serviceImageUpdates,
   syncServiceImageUpdates,
   validateImageUpdates,
@@ -107,7 +110,9 @@ import {
   type ServiceLimits,
 } from "./ServiceLimits.ts";
 import {
+  assertReplicaCount,
   readServicePlacement,
+  readServiceReplicas,
   serviceRegionPlacement,
   summarizePlacement,
   syncServicePlacement,
@@ -343,7 +348,9 @@ const instanceSettingsDelta = (input: {
   instance: ServiceInstanceResponse | undefined;
   sourceImage: string | undefined;
   sourceRepo: string | undefined;
+  imageUpdates?: ObservedImageUpdates;
   props: {
+    replicas?: number;
     rootDirectory?: string;
     buildCommand?: string;
     preDeploy?: { command: string | null; timeoutSeconds?: number | null };
@@ -373,7 +380,8 @@ const instanceSettingsDelta = (input: {
     }
   } else if (
     input.sourceImage !== undefined &&
-    !sameImage(instance?.source?.image, input.sourceImage)
+    !sameImage(instance?.source?.image, input.sourceImage) &&
+    !isAutoUpdatedImage(instance?.source?.image, input.sourceImage, input.imageUpdates)
   ) {
     delta.source = { image: input.sourceImage };
     changed = true;
@@ -487,8 +495,8 @@ const instanceSettingsDelta = (input: {
   }
 
   // `serviceInstanceUpdate` defaults `numReplicas` to 1 when omitted.
-  // Pass the observed count so a dashboard scale is not reset.
-  const numReplicas = instance?.numReplicas;
+  // Pass the desired or observed count so a scale is not reset.
+  const numReplicas = input.props.replicas ?? instance?.numReplicas;
   if (changed && numReplicas != null) {
     delta.numReplicas = numReplicas;
   }
@@ -978,20 +986,8 @@ const ensureInstance = (input: {
     );
   });
 
-const sortImageUpdatesSchedule = (
-  observed: ObservedImageUpdates | undefined,
-): ObservedImageUpdates | undefined =>
-  observed?.schedule == null
-    ? observed
-    : {
-        ...observed,
-        schedule: [...observed.schedule].sort(
-          (a, b) => a.day - b.day || a.startHour - b.startHour || a.endHour - b.endHour,
-        ),
-      };
-
 const decodeServiceConfigAttrs = Effect.fn(function* (input: {
-  config: EnvironmentConfig | undefined;
+  config: unknown;
   serviceId: string;
   hasRepo: boolean;
 }) {
@@ -1013,7 +1009,7 @@ const decodeServiceConfigAttrs = Effect.fn(function* (input: {
   const rawImageUpdates = yield* serviceImageUpdates(input.config, input.serviceId).pipe(
     Effect.catchTag("SchemaError", () => Effect.succeed(undefined)),
   );
-  const imageUpdates = sortImageUpdatesSchedule(rawImageUpdates);
+  const imageUpdates = normalizeObservedImageUpdates(rawImageUpdates);
   const waitForChecks = input.hasRepo
     ? yield* serviceCheckSuites(input.config, input.serviceId).pipe(
         Effect.catchTag("SchemaError", () => Effect.succeed(undefined)),
@@ -1028,6 +1024,7 @@ const toAttrs = (input: {
   domain: ServiceDomainRecord | undefined;
   projectId: string;
   environmentId: string;
+  image?: string;
   port: number | undefined;
   codeHash: string;
   rpcToken: string;
@@ -1044,7 +1041,7 @@ const toAttrs = (input: {
   name: input.service.name,
   projectId: input.projectId,
   environmentId: input.environmentId,
-  image: input.instance?.source?.image ?? undefined,
+  image: input.image ?? input.instance?.source?.image ?? undefined,
   repo: input.instance?.source?.repo ?? undefined,
   healthcheckPath: input.instance?.healthcheckPath || undefined,
   healthcheckTimeout: input.instance?.healthcheckTimeout ?? undefined,
@@ -1159,6 +1156,11 @@ export const ServiceProvider = () =>
             serviceId: found.id,
             hasRepo: instance?.source?.repo != null,
           });
+          const preservedImage =
+            output?.image !== undefined &&
+            isAutoUpdatedImage(instance?.source?.image, output.image, configAttrs.imageUpdates)
+              ? output.image
+              : undefined;
           const privateHost =
             resolvedEnvId.length > 0
               ? yield* observePrivateHost(resolvedEnvId, found.id, found.name, placement?.config, {
@@ -1174,6 +1176,7 @@ export const ServiceProvider = () =>
               domain,
               projectId: resolvedProjectId,
               environmentId: resolvedEnvId,
+              image: preservedImage,
               port: output?.port ?? olds?.port,
               codeHash: output?.code.hash ?? "",
               rpcToken: plainEnvValue(output?.rpcToken) ?? "",
@@ -1328,6 +1331,11 @@ export const ServiceProvider = () =>
               instance.region,
               instance.numReplicas,
             );
+            const configAttrs = yield* decodeServiceConfigAttrs({
+              config,
+              serviceId: found.id,
+              hasRepo: instance.source?.repo != null,
+            });
             const listedDomains = yield* listServiceDomains(projectId, environmentId, found.id);
             const first = listedDomains[0];
             const domain: ServiceDomainRecord | undefined =
@@ -1350,11 +1358,6 @@ export const ServiceProvider = () =>
               config,
               { known: true, projectId },
             );
-            const configAttrs = yield* decodeServiceConfigAttrs({
-              config,
-              serviceId: found.id,
-              hasRepo: instance.source?.repo != null,
-            });
             return toAttrs({
               service: found,
               privateHost,
@@ -1510,6 +1513,9 @@ export const ServiceProvider = () =>
           // Image update policy belongs to `source.image`. `main`, `context`
           // and `repo` services have no image source to update, so fail
           // before any cloud call instead of writing a policy Railway ignores.
+          let desiredImageUpdates:
+            | Effect.Success<ReturnType<typeof validateImageUpdates>>
+            | undefined;
           if (props.imageUpdates !== undefined) {
             if (source.mode !== "image") {
               return yield* new ServiceSourceInvalid({
@@ -1517,7 +1523,7 @@ export const ServiceProvider = () =>
                   "Railway.Service `imageUpdates` applies only to a service that runs a public image (`image` without `main`, `context` or `repo`).",
               });
             }
-            yield* validateImageUpdates(props.imageUpdates);
+            desiredImageUpdates = yield* validateImageUpdates(props.imageUpdates);
           }
           // "Wait for CI" gates GitHub deploys. `image`, `main` and `context`
           // services have none, so fail before any cloud call instead of
@@ -1533,6 +1539,15 @@ export const ServiceProvider = () =>
             source.mode === "context" ? source : undefined;
           const bound = collectBindingState(bindings ?? []);
           yield* assertHostDisk({ name, mounts: bound.mounts });
+          yield* assertReplicaCount({ name, replicas: props.replicas });
+          if (bound.mounts.length > 0 && props.replicas !== undefined) {
+            yield* assertSingleReplica({
+              name,
+              serviceId: output?.serviceId,
+              replicas: props.replicas,
+              regions: props.region !== undefined ? [props.region] : [],
+            });
+          }
           const port = hostedMain !== undefined ? (props.port ?? DEFAULT_PORT) : props.port;
           const rpcToken =
             hostedMain !== undefined
@@ -1747,7 +1762,10 @@ export const ServiceProvider = () =>
             });
           }
 
-          if (bound.mounts.length > 0) {
+          if (
+            bound.mounts.length > 0 ||
+            (existed && props.replicas !== undefined && props.replicas > 1)
+          ) {
             const attached = yield* listServiceVolumes(environmentId, projectId, current.id);
             yield* assertHostDisk({
               name,
@@ -1758,6 +1776,21 @@ export const ServiceProvider = () =>
                   .map((row) => ({ volumeId: row.volumeId, path: row.mountPath })),
               ],
             });
+            // Railway cannot use replicas with volumes, and a volume attached outside this
+            // Service is not a bound mount, so ask Railway.
+            if (
+              props.replicas !== undefined &&
+              props.replicas > 1 &&
+              bound.mounts.length === 0 &&
+              attached.length > 0
+            ) {
+              yield* assertSingleReplica({
+                name,
+                serviceId: current.id,
+                replicas: props.replicas,
+                regions: props.region !== undefined ? [props.region] : [],
+              });
+            }
           }
           let needsDeploy = false;
           // An uploaded program (a local context or a hosted `main`) is what
@@ -1782,7 +1815,31 @@ export const ServiceProvider = () =>
               (source.mode === "repo" && props.dockerfilePath === undefined));
           const dockerfilePath =
             localPrepared?.dockerfilePath ?? (clearsDockerfilePath ? null : props.dockerfilePath);
+          const oldSource =
+            olds !== undefined
+              ? yield* resolveRailwayServiceSource(olds).pipe(Effect.option)
+              : Option.none();
+          const oldSourceImage =
+            Option.isSome(oldSource) && oldSource.value.mode === "image"
+              ? oldSource.value.image
+              : undefined;
           let knownConfig: { readonly config: EnvironmentConfig | undefined } | undefined;
+          let effectiveImageUpdates: ObservedImageUpdates | undefined;
+          if (
+            sourceImage !== undefined &&
+            oldSourceImage !== undefined &&
+            sameImage(oldSourceImage, sourceImage) &&
+            !sameImage(instance?.source?.image, sourceImage) &&
+            mayBeAutoUpdatedImage(instance?.source?.image, sourceImage)
+          ) {
+            const { config } = yield* readEnvironmentConfig({ id: environmentId, projectId });
+            knownConfig = { config };
+            const observedPolicy = yield* serviceImageUpdates(config, current.id);
+            effectiveImageUpdates =
+              desiredImageUpdates !== undefined
+                ? { ...observedPolicy, ...desiredImageUpdates }
+                : observedPolicy;
+          }
           // Effect-native images must answer HTTP before Railway
           // stamps SUCCESS — otherwise waitForDeploymentById returns
           // while `/up` is still building and public GET hangs.
@@ -1806,6 +1863,7 @@ export const ServiceProvider = () =>
             instance,
             sourceImage,
             sourceRepo: repoPending ? undefined : sourceRepo,
+            imageUpdates: effectiveImageUpdates,
             props: {
               ...props,
               dockerfilePath,
@@ -1874,18 +1932,25 @@ export const ServiceProvider = () =>
             knownConfig = limitsSync.knownConfig;
             if (limitsSync.changed) needsDeploy = true;
           }
-          const placeIpv6Egress = () =>
+          const placeIpv6Egress = (
+            currentKnownConfig?: {
+              readonly config: EnvironmentConfig | undefined;
+            },
+            skipDeploys?: boolean,
+          ) =>
             syncServiceIpv6Egress({
               environmentId,
               projectId,
               serviceId,
               enabled: props.ipv6Egress,
+              knownConfig: currentKnownConfig,
+              skipDeploys,
             });
-          let ipv6Egress = props.ipv6Egress !== undefined ? yield* placeIpv6Egress() : undefined;
           if (props.ipv6Egress !== undefined) {
-            knownConfig = undefined;
+            const preIpv6 = yield* placeIpv6Egress(knownConfig);
+            knownConfig = preIpv6.knownConfig;
+            if (preIpv6.changed) needsDeploy = true;
           }
-          let waitForChecks: boolean | undefined;
 
           if (uploadSource) {
             const triggersChanged = yield* clearDeploymentTriggers({
@@ -1928,6 +1993,21 @@ export const ServiceProvider = () =>
             }
           }
 
+          if (bound.mounts.length > 0) {
+            const placed = yield* readServiceReplicas({
+              environmentId,
+              projectId,
+              serviceId: current.id,
+              fallback: instance?.numReplicas,
+              config: knownConfig?.config ?? prePlaced?.config,
+            });
+            yield* assertSingleReplica({
+              name,
+              serviceId: current.id,
+              ...placed,
+            });
+          }
+
           const mountsChanged = yield* syncMounts({
             environmentId,
             projectId,
@@ -1952,7 +2032,7 @@ export const ServiceProvider = () =>
             }
             if (repoPending) {
               const priorDeploymentId = instance?.latestDeployment?.id;
-              const attachReplicas = instance?.numReplicas;
+              const attachReplicas = props.replicas ?? instance?.numReplicas;
               yield* withEnvironmentConfigLock(
                 environmentId,
                 serviceInstanceUpdate({
@@ -1973,13 +2053,14 @@ export const ServiceProvider = () =>
               deployHead = !attachStartedDeploy;
             }
             if (props.waitForChecks !== undefined) {
-              waitForChecks = yield* syncCheckSuites({
+              const checksSync = yield* syncCheckSuites({
                 environmentId,
                 projectId,
                 serviceId: current.id,
                 waitForChecks: props.waitForChecks,
+                knownConfig,
               });
-              knownConfig = undefined;
+              knownConfig = checksSync.knownConfig;
             }
           }
 
@@ -1994,14 +2075,15 @@ export const ServiceProvider = () =>
             knownConfig = undefined;
           }
 
-          if (props.imageUpdates !== undefined) {
-            yield* syncServiceImageUpdates({
+          if (desiredImageUpdates !== undefined) {
+            const imageUpdatesSync = yield* syncServiceImageUpdates({
               projectId,
               environmentId,
               serviceId: current.id,
-              desired: props.imageUpdates,
+              desired: desiredImageUpdates,
+              knownConfig,
             });
-            knownConfig = undefined;
+            knownConfig = imageUpdatesSync.knownConfig;
           }
 
           const latest = instance?.latestDeployment;
@@ -2130,18 +2212,11 @@ export const ServiceProvider = () =>
           }
 
           const placement = yield* placeRegion(knownConfig);
-          const observedConfig = yield* decodeServiceConfigAttrs({
-            config: placement.config,
-            serviceId,
-            hasRepo: sourceRepo !== undefined,
-          });
-          const limits = observedConfig.limits;
-          ipv6Egress =
-            props.ipv6Egress !== undefined && observedConfig.ipv6Egress !== props.ipv6Egress
-              ? yield* placeIpv6Egress()
-              : observedConfig.ipv6Egress;
-          const imageUpdates = observedConfig.imageUpdates;
-          waitForChecks ??= observedConfig.waitForChecks;
+          const postIpv6 =
+            props.ipv6Egress !== undefined
+              ? yield* placeIpv6Egress({ config: placement.config }, false)
+              : undefined;
+          const finalConfig = postIpv6?.knownConfig?.config ?? placement.config;
 
           const settled = yield* getInstance(environmentId, current.id);
           const latestId = settled?.latestDeployment?.id;
@@ -2171,6 +2246,11 @@ export const ServiceProvider = () =>
             restartPolicyType: props.restartPolicyType,
           });
 
+          const configAttrs = yield* decodeServiceConfigAttrs({
+            config: finalConfig,
+            serviceId: current.id,
+            hasRepo: instance?.source?.repo != null,
+          });
           const privateHost =
             bound.privateEndpoint !== undefined
               ? `${bound.privateEndpoint ?? current.name}.railway.internal`
@@ -2178,7 +2258,7 @@ export const ServiceProvider = () =>
                   environmentId,
                   current.id,
                   current.name,
-                  catchingUp ? undefined : placement.config,
+                  catchingUp ? undefined : finalConfig,
                   { known: !catchingUp, projectId },
                 );
 
@@ -2194,10 +2274,7 @@ export const ServiceProvider = () =>
             rpcToken,
             region: placement.region,
             replicas: placement.replicas,
-            limits,
-            ipv6Egress,
-            imageUpdates,
-            waitForChecks,
+            ...configAttrs,
             boundEnvKeys: Object.keys(bound.env),
           });
         }),

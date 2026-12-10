@@ -1,10 +1,15 @@
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
-import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
-import { environmentPatchCommit, readEnvironmentConfig } from "./GraphQL.ts";
-import { withEnvironmentConfigLock } from "./transient.ts";
+import {
+  decodeServiceConfigSlice,
+  readEnvironmentConfigSlice,
+  syncEnvironmentConfigSlice,
+  type KnownEnvironmentConfig,
+  type ServiceConfigTarget,
+} from "./internal/environmentPatch.ts";
 
+/** Railway did not reflect the requested `waitForChecks` setting before the settle window ended. */
 export class ServiceWaitForChecksNotApplied extends Data.TaggedError(
   "Railway.ServiceWaitForChecksNotApplied",
 )<{
@@ -16,16 +21,6 @@ export class ServiceWaitForChecksNotApplied extends Data.TaggedError(
     return `Railway service ${this.serviceId} did not report source.checkSuites ${this.desired} after it was written`;
   }
 }
-
-/**
- * Outer environment config envelope. Sibling services stay `Unknown` so an
- * unrelated service in the environment cannot fail a single-service read.
- */
-const EnvironmentServicesConfig = Schema.NullishOr(
-  Schema.Struct({
-    services: Schema.Record(Schema.String, Schema.Unknown).pipe(Schema.NullOr, Schema.optional),
-  }),
-);
 
 /** The slice of one service's config that holds `source.checkSuites`. */
 const ServiceCheckSuitesConfig = Schema.NullishOr(
@@ -44,35 +39,19 @@ const ServiceCheckSuitesConfig = Schema.NullishOr(
  * services are ignored.
  */
 export const serviceCheckSuites = (config: unknown, serviceId: string) =>
-  Schema.decodeUnknownEffect(EnvironmentServicesConfig)(config).pipe(
-    Effect.flatMap((decoded) =>
-      Schema.decodeUnknownEffect(ServiceCheckSuitesConfig)(decoded?.services?.[serviceId]),
-    ),
+  decodeServiceConfigSlice(config, serviceId, ServiceCheckSuitesConfig).pipe(
     Effect.map((service) => service?.source?.checkSuites === true),
-  );
-
-interface ServiceTarget {
-  readonly environmentId: string;
-  readonly projectId: string;
-  readonly serviceId: string;
-}
-
-const readCheckSuites = (target: ServiceTarget) =>
-  readEnvironmentConfig({
-    id: target.environmentId,
-    ...(target.projectId.length > 0 ? { projectId: target.projectId } : {}),
-  }).pipe(
-    Effect.flatMap((environment) => serviceCheckSuites(environment.config, target.serviceId)),
   );
 
 /**
  * "Wait for CI" reported by the environment config, without writing.
  * `undefined` when the service or its config cannot be read.
  */
-export const readServiceCheckSuites = (target: ServiceTarget) =>
+export const readServiceCheckSuites = (target: ServiceConfigTarget) =>
   target.environmentId.length === 0 || target.serviceId.length === 0
     ? Effect.succeed(undefined)
-    : readCheckSuites(target).pipe(
+    : readEnvironmentConfigSlice(target, serviceCheckSuites).pipe(
+        Effect.map((row) => row.observed),
         Effect.catchTag(["RailwayNotFound", "SchemaError"], () => Effect.succeed(undefined)),
       );
 
@@ -80,45 +59,35 @@ export const readServiceCheckSuites = (target: ServiceTarget) =>
  * Converge "Wait for CI" on a GitHub-sourced service. Railway's own IaC and
  * CLI write `source.checkSuites` in the environment config, so this reads
  * that config, patches only when it differs from `waitForChecks`, and waits
- * until the config reports the new value. Omitting `waitForChecks` leaves
- * the setting alone. Returns the observed setting.
+ * up to 45 seconds until the config reports the new value. Omitting
+ * `waitForChecks` leaves the setting alone.
  */
 export const syncCheckSuites = Effect.fn(function* (
-  input: ServiceTarget & { readonly waitForChecks: boolean | undefined },
+  input: ServiceConfigTarget & {
+    readonly waitForChecks: boolean | undefined;
+    readonly knownConfig?: KnownEnvironmentConfig;
+  },
 ) {
   const desired = input.waitForChecks;
-  if (desired === undefined) return yield* readServiceCheckSuites(input);
-  const applied = (observed: boolean) => observed === desired;
-
-  const committed = yield* withEnvironmentConfigLock(
-    input.environmentId,
-    readCheckSuites(input).pipe(
-      Effect.flatMap((observed) =>
-        applied(observed)
-          ? Effect.succeed(false)
-          : environmentPatchCommit({
-              environmentId: input.environmentId,
-              commitMessage: `Set Railway service wait for CI to ${desired}`,
-              patch: { services: { [input.serviceId]: { source: { checkSuites: desired } } } },
-              // This setting gates later deploys; flipping it must not start one.
-              skipDeploys: true,
-            }).pipe(Effect.as(true)),
-      ),
-    ),
-  );
-  if (!committed) return desired;
-
-  yield* readCheckSuites(input).pipe(
-    Effect.repeat({ until: applied, schedule: Schedule.spaced("1 second"), times: 10 }),
-    Effect.filterOrFail(
-      applied,
-      () =>
-        new ServiceWaitForChecksNotApplied({
-          serviceId: input.serviceId,
-          environmentId: input.environmentId,
-          desired,
-        }),
-    ),
-  );
-  return desired;
+  if (desired === undefined) return { changed: false, knownConfig: input.knownConfig };
+  return yield* syncEnvironmentConfigSlice({
+    target: input,
+    knownConfig: input.knownConfig,
+    decode: serviceCheckSuites,
+    buildPatch: (observed) =>
+      observed === desired
+        ? undefined
+        : {
+            commitMessage: `Set Railway service wait for CI to ${desired}`,
+            patch: { services: { [input.serviceId]: { source: { checkSuites: desired } } } },
+            // This setting gates later deploys; flipping it must not start one.
+            skipDeploys: true,
+          },
+    onTimeout: () =>
+      new ServiceWaitForChecksNotApplied({
+        serviceId: input.serviceId,
+        environmentId: input.environmentId,
+        desired,
+      }),
+  });
 });

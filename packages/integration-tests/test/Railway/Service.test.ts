@@ -553,6 +553,7 @@ test.provider.skipIf(!!process.env.FAST)(
       const program = (props: {
         env: Record<string, string | number | boolean>;
         region?: string;
+        replicas?: number;
         volume?: boolean;
         protect?: boolean;
         moved?: boolean;
@@ -570,6 +571,7 @@ test.provider.skipIf(!!process.env.FAST)(
             publicDomain: false,
             env: props.env,
             ...(props.region !== undefined ? { region: props.region } : {}),
+            ...(props.replicas !== undefined ? { replicas: props.replicas } : {}),
           }).pipe(RemovalPolicy.protect(props.protect ?? false));
           const data = props.volume
             ? yield* Railway.Volume("ReplicaData", {
@@ -605,6 +607,16 @@ test.provider.skipIf(!!process.env.FAST)(
         value: "3",
       });
 
+      const refused = yield* stack
+        .deploy(program({ region, env: initialEnv, volume: true, replicas: 2 }))
+        .pipe(Effect.flip);
+      expect(refused).toMatchObject({
+        _tag: "Railway.VolumeWithReplicas",
+        serviceId: where.serviceId,
+        replicas: 2,
+      });
+      expect(yield* placedReplicas(where)).toEqual({ [region]: 1 });
+
       yield* stack.deploy(program({ region, env: initialEnv }));
 
       const moved = "us-west2";
@@ -620,6 +632,12 @@ test.provider.skipIf(!!process.env.FAST)(
         DROP_ME: after.DROP_ME,
         HAND_MADE: after.HAND_MADE,
       }).toEqual({ KEEP_ME: "1", DROP_ME: undefined, HAND_MADE: "3" });
+
+      const invalidReplicas = yield* stack.deploy(program({ env, replicas: 0 })).pipe(Effect.flip);
+      expect(invalidReplicas).toMatchObject({
+        _tag: "Railway.ServiceReplicasInvalid",
+        replicas: 0,
+      });
 
       let cleaned = false;
       yield* Effect.gen(function* () {
@@ -661,6 +679,34 @@ test.provider.skipIf(!!process.env.FAST)(
       "live",
     ],
     timeout: 480_000,
+  },
+);
+
+inPartition(
+  "rejects waitForChecks on a non-repo service before cloud writes",
+  (stack) =>
+    Effect.gen(function* () {
+      yield* stack.destroy();
+
+      const refused = yield* stack
+        .deploy(
+          Effect.gen(function* () {
+            const { project, environment } = yield* sharedPartition;
+            return yield* Railway.Service("BadChecks", {
+              project,
+              environment,
+              image: "hashicorp/http-echo",
+              publicDomain: false,
+              waitForChecks: true,
+            });
+          }),
+        )
+        .pipe(Effect.flip);
+      expect(refused).toMatchObject({ _tag: "Railway.ServiceSourceInvalid" });
+    }).pipe(Effect.ensuring(stack.destroy().pipe(Effect.ignore)), logLevel),
+  {
+    tags: ["provider:railway", "provider:railway:service", "live"],
+    timeout: 120_000,
   },
 );
 
@@ -2885,6 +2931,95 @@ test.provider(
       "live",
     ],
     timeout: 180_000,
+  },
+);
+
+inPartition(
+  "preserves a semver image tag bumped by Railway under an active image update policy",
+  (stack) =>
+    Effect.gen(function* () {
+      yield* stack.destroy();
+
+      const bumpServiceImage = Query.fn((environmentId: string, serviceId: string, image: string) =>
+        RailwayApi.serviceInstanceUpdate({
+          environmentId,
+          serviceId,
+          input: { source: { image } },
+        }),
+      );
+
+      const deploy = (
+        step: string,
+        imageUpdates: Railway.ImageUpdates | undefined,
+        checkLookup?: boolean,
+      ) =>
+        stack.deploy(
+          Effect.gen(function* () {
+            const { project, environment } = yield* sharedPartition;
+            const api = yield* Railway.Service("SemverAutoUpdated", {
+              project,
+              environment,
+              image: "hashicorp/http-echo:0.2.1",
+              startCommand: "/http-echo -text=ok",
+              port: 5678,
+              publicDomain: false,
+              env: { STEP: step },
+              ...(imageUpdates !== undefined ? { imageUpdates } : {}),
+            });
+            const lookedUp = checkLookup
+              ? Railway.Service.lookup({
+                  serviceId: api.serviceId,
+                  environmentId: api.environmentId,
+                })
+              : undefined;
+            return { api, lookedUp };
+          }),
+        );
+
+      const policy: Railway.ImageUpdates = { type: "patch", tagMode: "semver" };
+      const created = yield* deploy("1", policy);
+      yield* bumpServiceImage(
+        created.api.environmentId,
+        created.api.serviceId,
+        "hashicorp/http-echo:0.2.3",
+      );
+      expect(
+        (yield* readServiceInstance(created.api.environmentId, created.api.serviceId)).source
+          ?.image,
+      ).toEqual("hashicorp/http-echo:0.2.3");
+
+      const detected = yield* Drift.detect(stack).pipe(Effect.provide(stack.state));
+      expect(detected.resources.SemverAutoUpdated?.action).toEqual("unchanged");
+
+      const redeployed = yield* deploy("2", policy, true);
+      expect(redeployed.api.image).toEqual("hashicorp/http-echo:0.2.3");
+      expect(redeployed.lookedUp?.image).toEqual("hashicorp/http-echo:0.2.3");
+      expect(redeployed.lookedUp?.imageUpdates).toEqual(policy);
+      expect(
+        (yield* readServiceInstance(created.api.environmentId, created.api.serviceId)).source
+          ?.image,
+      ).toEqual("hashicorp/http-echo:0.2.3");
+
+      // Switching away from `semver` converges back to the declared image tag.
+      const converged = yield* deploy("3", { type: "patch", tagMode: "sha" });
+      expect(converged.api.image).toEqual("hashicorp/http-echo:0.2.1");
+      expect(
+        (yield* readServiceInstance(created.api.environmentId, created.api.serviceId)).source
+          ?.image,
+      ).toEqual("hashicorp/http-echo:0.2.1");
+
+      yield* stack.destroy();
+      expect(yield* waitUntilGone(created.api.serviceId)).toEqual("gone");
+    }).pipe(Effect.ensuring(stack.destroy().pipe(Effect.ignore)), logLevel),
+  {
+    tags: [
+      "provider:railway",
+      "provider:railway:project",
+      "provider:railway:projectenvironment",
+      "provider:railway:service",
+      "live",
+    ],
+    timeout: 240_000,
   },
 );
 

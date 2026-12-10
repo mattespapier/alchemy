@@ -80,7 +80,7 @@ import {
   serviceUpdate,
 } from "./internal/serviceQueries.ts";
 import { matchesAlchemyPhysicalName } from "./Metadata.ts";
-import { assertHostDisk, type ServiceBinding } from "./MountVolume.ts";
+import { assertHostDisk, assertSingleReplica, type ServiceBinding } from "./MountVolume.ts";
 import { observePrivateHost } from "./PrivateNetwork.ts";
 import { listInOwnedProjects, type Project, type ProjectRef } from "./Project.ts";
 import type { Providers } from "./Providers.ts";
@@ -101,7 +101,12 @@ import {
   type ServiceLimits,
   type ServiceLimitsInput,
 } from "./ServiceLimits.ts";
-import { readServicePlacement, syncServicePlacement } from "./ServiceRegion.ts";
+import {
+  assertReplicaCount,
+  readServicePlacement,
+  readServiceReplicas,
+  syncServicePlacement,
+} from "./ServiceRegion.ts";
 import { withEnvironmentConfigLock } from "./transient.ts";
 import { queuedUploadOf, uploadDeployTarball, uploadMessage } from "./Up.ts";
 import { listServiceVolumes } from "./Volume.ts";
@@ -274,7 +279,8 @@ export interface FunctionProps<
   /**
    * Number of replicas Railway runs in {@link region} (or in the region
    * the function already runs in). Railway load-balances requests across
-   * them. Omit it and the current count is left alone.
+   * them. A function with a mounted volume cannot scale past one replica
+   * (`VolumeWithReplicas`). Omit it and the current count is left alone.
    */
   replicas?: number;
   /**
@@ -1149,8 +1155,8 @@ const instanceSettingsDelta = (input: {
     changed = true;
   }
   // `serviceInstanceUpdate` defaults `numReplicas` to 1 when omitted.
-  // Pass the observed count so a dashboard scale is not reset.
-  const numReplicas = instance?.numReplicas;
+  // Pass the desired or observed count so a scale is not reset.
+  const numReplicas = input.props.replicas ?? instance?.numReplicas;
   if (changed && numReplicas != null) {
     delta.numReplicas = numReplicas;
   }
@@ -1489,6 +1495,15 @@ export const FunctionProvider = () =>
           yield* validateServiceLimits(props.limits);
           const bound = collectBindingState(bindings ?? []);
           yield* assertHostDisk({ name, mounts: bound.mounts });
+          yield* assertReplicaCount({ name, replicas: props.replicas });
+          if (bound.mounts.length > 0 && props.replicas !== undefined) {
+            yield* assertSingleReplica({
+              name,
+              serviceId: output?.serviceId,
+              replicas: props.replicas,
+              regions: props.region !== undefined ? [props.region] : [],
+            });
+          }
           const program = hostedProgramProps(
             props,
             props.port ?? (props.main !== undefined ? DEFAULT_PORT : undefined),
@@ -1635,7 +1650,10 @@ export const FunctionProvider = () =>
               domain: output?.domain,
             });
           }
-          if (bound.mounts.length > 0) {
+          if (
+            bound.mounts.length > 0 ||
+            (existed && props.replicas !== undefined && props.replicas > 1)
+          ) {
             const attached = yield* listServiceVolumes(environmentId, projectId, current.id);
             yield* assertHostDisk({
               name,
@@ -1646,6 +1664,19 @@ export const FunctionProvider = () =>
                   .map((row) => ({ volumeId: row.volumeId, path: row.mountPath })),
               ],
             });
+            if (
+              props.replicas !== undefined &&
+              props.replicas > 1 &&
+              bound.mounts.length === 0 &&
+              attached.length > 0
+            ) {
+              yield* assertSingleReplica({
+                name,
+                serviceId: current.id,
+                replicas: props.replicas,
+                regions: props.region !== undefined ? [props.region] : [],
+              });
+            }
           }
           let needsDeploy = false;
 
@@ -1689,18 +1720,24 @@ export const FunctionProvider = () =>
             knownConfig = { config: prePlaced.config };
             if (prePlaced.patched && upload !== undefined) needsDeploy = true;
           }
-          const placeIpv6Egress = () =>
+          const placeIpv6Egress = (
+            currentKnownConfig?: {
+              readonly config: EnvironmentConfig | undefined;
+            },
+            skipDeploys?: boolean,
+          ) =>
             syncServiceIpv6Egress({
               environmentId,
               projectId,
               serviceId,
               enabled: props.ipv6Egress,
+              knownConfig: currentKnownConfig,
+              skipDeploys,
             });
-          let ipv6Egress: boolean | undefined;
           if (props.ipv6Egress !== undefined) {
-            ipv6Egress = yield* placeIpv6Egress();
-            knownConfig = undefined;
-            if (upload !== undefined && ipv6Egress !== output?.ipv6Egress) needsDeploy = true;
+            const preIpv6 = yield* placeIpv6Egress(knownConfig);
+            knownConfig = preIpv6.knownConfig;
+            if (preIpv6.changed) needsDeploy = true;
           }
 
           if (props.limits !== undefined) {
@@ -1738,6 +1775,21 @@ export const FunctionProvider = () =>
             if (domain.targetPort !== previousPort) {
               knownConfig = undefined;
             }
+          }
+
+          if (bound.mounts.length > 0) {
+            const placed = yield* readServiceReplicas({
+              environmentId,
+              projectId,
+              serviceId: current.id,
+              fallback: instance?.numReplicas,
+              config: knownConfig?.config ?? prePlaced?.config,
+            });
+            yield* assertSingleReplica({
+              name,
+              serviceId: current.id,
+              ...placed,
+            });
           }
 
           const mountsChanged = yield* syncMounts({
@@ -1876,27 +1928,26 @@ export const FunctionProvider = () =>
           }
 
           const pinned = yield* placeRegion(knownConfig);
-          const rawPostIpv6 =
-            pinned.config !== undefined
-              ? yield* serviceIpv6Egress(pinned.config, current.id).pipe(
+          const postIpv6 =
+            props.ipv6Egress !== undefined
+              ? yield* placeIpv6Egress({ config: pinned.config }, upload !== undefined)
+              : undefined;
+          const finalConfig = postIpv6?.knownConfig?.config ?? pinned.config;
+          const rawIpv6Egress =
+            finalConfig !== undefined
+              ? yield* serviceIpv6Egress(finalConfig, current.id).pipe(
                   Effect.catchTag("SchemaError", () => Effect.succeedNone),
                 )
               : Option.none<boolean>();
-          const prePostIpv6 = Option.getOrUndefined(rawPostIpv6);
-          if (props.ipv6Egress !== undefined && prePostIpv6 !== props.ipv6Egress) {
-            ipv6Egress = yield* placeIpv6Egress();
-          } else {
-            ipv6Egress = prePostIpv6;
-          }
+          const ipv6Egress = Option.getOrUndefined(rawIpv6Egress);
           const limits =
-            pinned.config !== undefined
-              ? yield* serviceLimits(pinned.config, current.id).pipe(
+            finalConfig !== undefined
+              ? yield* serviceLimits(finalConfig, current.id).pipe(
                   Effect.catchTag("SchemaError", () => Effect.succeed(undefined)),
                 )
               : undefined;
 
-          const postPatched =
-            pinned.patched || (props.ipv6Egress !== undefined && prePostIpv6 !== props.ipv6Egress);
+          const postPatched = pinned.patched || postIpv6?.changed === true;
           const settled = yield* getInstance(environmentId, current.id);
           const latestId = settled?.latestDeployment?.id;
           const superseded =
@@ -1953,7 +2004,7 @@ export const FunctionProvider = () =>
                   environmentId,
                   current.id,
                   current.name,
-                  postPatched || superseded ? undefined : pinned.config,
+                  postPatched || superseded ? undefined : finalConfig,
                   { known: !(postPatched || superseded), projectId },
                 );
 

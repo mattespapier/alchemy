@@ -4,10 +4,14 @@ import * as Effect from "effect/Effect";
 import * as Equivalence from "effect/Equivalence";
 import * as Option from "effect/Option";
 import * as Order from "effect/Order";
-import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
-import { environmentPatchCommit, readEnvironmentConfig } from "./GraphQL.ts";
-import { withEnvironmentConfigLock } from "./transient.ts";
+import {
+  decodeServiceConfigSlice,
+  readEnvironmentConfigSlice,
+  syncEnvironmentConfigSlice,
+  type KnownEnvironmentConfig,
+  type ServiceConfigTarget,
+} from "./internal/environmentPatch.ts";
 
 /**
  * What an image service takes when Railway finds a newer image.
@@ -67,18 +71,8 @@ const ObservedImageUpdates = Schema.Struct({
 });
 export type ObservedImageUpdates = typeof ObservedImageUpdates.Type;
 
-/**
- * Outer environment config envelope. Sibling services stay `Unknown` so an
- * unrelated service in the environment cannot fail a single-service read.
- */
-const EnvironmentServicesConfig = Schema.NullishOr(
-  Schema.Struct({
-    services: Schema.Record(Schema.String, Schema.Unknown).pipe(Schema.NullOr, Schema.optional),
-  }),
-);
-
 /** The slice of one service's config that holds `source.autoUpdates`. */
-const ServiceImageUpdatesConfig = Schema.NullishOr(
+export const ServiceImageUpdatesConfig = Schema.NullishOr(
   Schema.Struct({
     source: Schema.Struct({
       autoUpdates: ObservedImageUpdates.pipe(Schema.NullOr, Schema.optional),
@@ -86,10 +80,12 @@ const ServiceImageUpdatesConfig = Schema.NullishOr(
   }),
 );
 
+/** The `imageUpdates` policy configuration is invalid for Railway. */
 export class ServiceImageUpdatesInvalid extends Data.TaggedError(
   "Railway.ServiceImageUpdatesInvalid",
 )<{ message: string }> {}
 
+/** Railway did not apply the requested `imageUpdates` policy before the settle window ended. */
 export class ServiceImageUpdatesNotApplied extends Data.TaggedError(
   "Railway.ServiceImageUpdatesNotApplied",
 )<{
@@ -108,7 +104,7 @@ export const validateImageUpdates = (desired: unknown) =>
     Effect.mapError(
       (error) =>
         new ServiceImageUpdatesInvalid({
-          message: `Railway.Service \`imageUpdates\` is not a policy Railway accepts: ${error.message}`,
+          message: `Railway \`imageUpdates\` is not a policy Railway accepts: ${error.message}`,
         }),
     ),
   );
@@ -120,10 +116,7 @@ export const validateImageUpdates = (desired: unknown) =>
  * services are ignored.
  */
 export const serviceImageUpdates = (config: unknown, serviceId: string) =>
-  Schema.decodeUnknownEffect(EnvironmentServicesConfig)(config).pipe(
-    Effect.flatMap((decoded) =>
-      Schema.decodeUnknownEffect(ServiceImageUpdatesConfig)(decoded?.services?.[serviceId]),
-    ),
+  decodeServiceConfigSlice(config, serviceId, ServiceImageUpdatesConfig).pipe(
     Effect.map((service): ObservedImageUpdates => service?.source?.autoUpdates ?? {}),
   );
 
@@ -146,6 +139,122 @@ const sameSchedule: Equivalence.Equivalence<ReadonlyArray<Window>> = Equivalence
   ),
   (windows: ReadonlyArray<Window>) => Arr.sort(windows, windowOrder),
 );
+
+/**
+ * Canonical `Service["Attributes"].imageUpdates` value: `undefined` when
+ * Railway has stored no auto-update policy, otherwise non-null fields with
+ * `schedule` sorted in canonical weekday/hour order so reordered windows do
+ * not report false drift.
+ */
+export const normalizeObservedImageUpdates = (
+  observed: ObservedImageUpdates | undefined,
+): ObservedImageUpdates | undefined => {
+  if (observed === undefined) return undefined;
+  const type = observed.type ?? undefined;
+  const tagMode = observed.tagMode ?? undefined;
+  const schedule = observed.schedule != null ? Arr.sort(observed.schedule, windowOrder) : undefined;
+  if (type === undefined && tagMode === undefined && schedule === undefined) {
+    return undefined;
+  }
+  return {
+    ...(type !== undefined ? { type } : {}),
+    ...(tagMode !== undefined ? { tagMode } : {}),
+    ...(schedule !== undefined ? { schedule } : {}),
+  };
+};
+
+interface ParsedSemverImage {
+  readonly repo: string;
+  readonly major: number;
+  readonly minor: number | undefined;
+  readonly patch: number | undefined;
+}
+
+const SEMVER_TAG = /^v?(\d+)(?:\.(\d+)(?:\.(\d+))?)?$/;
+
+const DOCKER_HUB_PREFIX = /^(docker\.io|index\.docker\.io|registry-1\.docker\.io)\//;
+
+const canonicalImageRepo = (rawRepo: string): string => {
+  const stripped = rawRepo.replace(DOCKER_HUB_PREFIX, "");
+  if (stripped !== rawRepo) {
+    return stripped.includes("/") ? `docker.io/${stripped}` : `docker.io/library/${stripped}`;
+  }
+  const parts = rawRepo.split("/");
+  if (parts.length === 1) return `docker.io/library/${rawRepo}`;
+  const first = parts[0]!;
+  if (!first.includes(".") && !first.includes(":") && first !== "localhost") {
+    return `docker.io/${rawRepo}`;
+  }
+  return rawRepo;
+};
+
+const parseSemverImage = (image: string): ParsedSemverImage | undefined => {
+  if (image.includes("@")) return undefined;
+  const lastSlash = image.lastIndexOf("/");
+  const lastColon = image.lastIndexOf(":");
+  if (lastColon <= lastSlash) return undefined;
+  const rawRepo = image.slice(0, lastColon);
+  const tag = image.slice(lastColon + 1);
+  const match = SEMVER_TAG.exec(tag);
+  if (match === null) return undefined;
+  return {
+    repo: canonicalImageRepo(rawRepo),
+    major: Number(match[1]),
+    minor: match[2] !== undefined ? Number(match[2]) : undefined,
+    patch: match[3] !== undefined ? Number(match[3]) : undefined,
+  };
+};
+
+/**
+ * Whether `observed` and `desired` name semver tags of the same canonical
+ * repository, used as a fast check before fetching an omitted policy.
+ */
+export const mayBeAutoUpdatedImage = (
+  observed: string | null | undefined,
+  desired: string,
+): boolean => {
+  if (observed == null) return false;
+  const obs = parseSemverImage(observed);
+  const des = parseSemverImage(desired);
+  return obs !== undefined && des !== undefined && obs.repo === des.repo && obs.major === des.major;
+};
+
+/**
+ * Whether `observed` is a forward semver tag of the same image repository
+ * permitted by `policy` (`patch` or `minor` in `semver` tag mode). Prevents
+ * `read` and `reconcile` from reverting tags bumped by Railway's image
+ * auto-updater.
+ */
+export const isAutoUpdatedImage = (
+  observed: string | null | undefined,
+  desired: string,
+  policy: ObservedImageUpdates | undefined,
+): boolean => {
+  if (observed == null || observed.length === 0) return false;
+  if (policy?.type !== "patch" && policy?.type !== "minor") return false;
+  if (policy.tagMode != null && policy.tagMode !== "semver") return false;
+  const obs = parseSemverImage(observed);
+  const des = parseSemverImage(desired);
+  if (obs === undefined || des === undefined) return false;
+  if (obs.repo !== des.repo || obs.major !== des.major) return false;
+  if (
+    (des.minor !== undefined && obs.minor === undefined) ||
+    (des.patch !== undefined && obs.patch === undefined)
+  ) {
+    return false;
+  }
+  const obsMinor = obs.minor ?? 0;
+  const desMinor = des.minor ?? 0;
+  const obsPatch = obs.patch ?? 0;
+  const desPatch = des.patch ?? 0;
+  if (obsMinor < desMinor || (obsMinor === desMinor && obsPatch < desPatch)) {
+    return false;
+  }
+  if (policy.type === "patch" && des.minor !== undefined) {
+    return obsMinor === desMinor;
+  }
+  return true;
+};
 
 /**
  * The fields of `desired` that differ from `observed`, or `None` when
@@ -172,34 +281,17 @@ export const imageUpdatesPatch = (
   });
 };
 
-interface ServiceTarget {
-  readonly environmentId: string;
-  readonly projectId: string;
-  readonly serviceId: string;
-}
-
-const readImageUpdates = (target: ServiceTarget) =>
-  readEnvironmentConfig({
-    id: target.environmentId,
-    ...(target.projectId.length > 0 ? { projectId: target.projectId } : {}),
-  }).pipe(
-    Effect.flatMap((environment) => serviceImageUpdates(environment.config, target.serviceId)),
-  );
-
 /**
  * `source.autoUpdates` reported by the environment config, without writing,
- * with the schedule sorted so window order never reads as a change.
- * `undefined` when the service or its config cannot be read.
+ * normalized with nulls stripped and the schedule sorted so window order never
+ * reads as a change. `undefined` when Railway has no policy or the config
+ * cannot be read.
  */
-export const readServiceImageUpdates = (target: ServiceTarget) =>
+export const readServiceImageUpdates = (target: ServiceConfigTarget) =>
   target.environmentId.length === 0 || target.serviceId.length === 0
     ? Effect.succeed(undefined)
-    : readImageUpdates(target).pipe(
-        Effect.map((observed): ObservedImageUpdates =>
-          observed.schedule == null
-            ? observed
-            : { ...observed, schedule: Arr.sort(observed.schedule, windowOrder) },
-        ),
+    : readEnvironmentConfigSlice(target, serviceImageUpdates).pipe(
+        Effect.map((row) => normalizeObservedImageUpdates(row.observed)),
         Effect.catchTag(["RailwayNotFound", "SchemaError"], () => Effect.succeed(undefined)),
       );
 
@@ -207,47 +299,40 @@ export const readServiceImageUpdates = (target: ServiceTarget) =>
  * Converge `source.autoUpdates` to `desired` through
  * `environmentPatchCommit`, the write Railway's own IaC makes. Only fields
  * that differ are written, nothing is written when Railway already has the
- * policy, and the commit skips deploys: an update policy is not a reason to
- * redeploy. Waits until the environment config reports the policy, and
- * fails if it never does.
+ * policy, omitting `desired` leaves the policy alone, and the commit skips
+ * deploys: an update policy is not a reason to redeploy. Waits up to 45
+ * seconds until the environment config reports the policy, and fails if it
+ * never does.
  */
 export const syncServiceImageUpdates = Effect.fn(function* (
   // Validated with `validateImageUpdates` before any cloud call.
-  input: ServiceTarget & { readonly desired: ImageUpdates },
+  input: ServiceConfigTarget & {
+    readonly desired: ImageUpdates | undefined;
+    readonly knownConfig?: KnownEnvironmentConfig;
+  },
 ) {
   const desired = input.desired;
-  const applied = (observed: ObservedImageUpdates) =>
-    Option.isNone(imageUpdatesPatch(desired, observed));
-
-  const committed = yield* withEnvironmentConfigLock(
-    input.environmentId,
-    readImageUpdates(input).pipe(
-      Effect.flatMap((observed) =>
-        Option.match(imageUpdatesPatch(desired, observed), {
-          onNone: () => Effect.succeed(false),
-          onSome: (autoUpdates) =>
-            environmentPatchCommit({
-              environmentId: input.environmentId,
-              commitMessage: "Set Railway image update policy",
-              patch: { services: { [input.serviceId]: { source: { autoUpdates } } } },
-              skipDeploys: true,
-            }).pipe(Effect.as(true)),
+  if (desired === undefined) {
+    return { changed: false, knownConfig: input.knownConfig };
+  }
+  return yield* syncEnvironmentConfigSlice({
+    target: input,
+    knownConfig: input.knownConfig,
+    decode: serviceImageUpdates,
+    buildPatch: (observed) =>
+      Option.match(imageUpdatesPatch(desired, observed), {
+        onNone: () => undefined,
+        onSome: (autoUpdates) => ({
+          commitMessage: "Set Railway image update policy",
+          patch: { services: { [input.serviceId]: { source: { autoUpdates } } } },
+          skipDeploys: true,
         }),
-      ),
-    ),
-  );
-  if (!committed) return;
-
-  yield* readImageUpdates(input).pipe(
-    Effect.repeat({ until: applied, schedule: Schedule.spaced("1 second"), times: 10 }),
-    Effect.filterOrFail(
-      applied,
-      (observed) =>
-        new ServiceImageUpdatesNotApplied({
-          serviceId: input.serviceId,
-          environmentId: input.environmentId,
-          observed,
-        }),
-    ),
-  );
+      }),
+    onTimeout: (observed) =>
+      new ServiceImageUpdatesNotApplied({
+        serviceId: input.serviceId,
+        environmentId: input.environmentId,
+        observed,
+      }),
+  });
 });

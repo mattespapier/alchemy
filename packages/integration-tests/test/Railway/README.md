@@ -18,12 +18,13 @@ The `testing` profile (or the environment) holds a Railway token:
 
 ## Optional gates
 
-| Variable                   | Turns on                                                                                                                      |
-| -------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
-| `RAILWAY_TEST_DNS`         | `Website/CustomDomainDns` cases, which publish records through Cloudflare and Route 53. Add Cloudflare and AWS to the profile |
-| `RAILWAY_TEST_CLOUD_AGENT` | CloudAgent cases, for a workspace with Priority Boarding                                                                      |
-| `RAILWAY_TEST_DOMAIN`      | CustomDomain cases against a domain you control                                                                               |
-| `RAILWAY_TEST_GITHUB`      | Service cases deployed from a GitHub repository                                                                               |
+| Variable                   | Turns on                                                                                                                       |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| `RAILWAY_TEST_DNS`         | `Website/CustomDomainDns` cases, which publish records through Cloudflare and Route 53. Add Cloudflare and AWS to the profile  |
+| `RAILWAY_TEST_CLOUD_AGENT` | CloudAgent cases, for a workspace with Priority Boarding                                                                       |
+| `RAILWAY_TEST_DOMAIN`      | CustomDomain cases against a domain you control                                                                                |
+| `RAILWAY_TEST_GITHUB`      | Service cases deployed from a GitHub repository                                                                                |
+| `RAILWAY_TEST_GITHUB_REPO` | `owner/repo` built from `main` for the `waitForChecks` Service case in `Service.test.ts`                                       |
 
 ## The shared project
 

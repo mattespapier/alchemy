@@ -31,6 +31,7 @@ export type {
   ImageUpdateTagMode,
   ImageUpdateType,
   ImageUpdateWindow,
+  ObservedImageUpdates,
 } from "./ServiceImageUpdates.ts";
 
 /**
@@ -121,8 +122,8 @@ export interface ServiceProps extends PlatformProps {
   /**
    * Number of replicas Railway runs in {@link region} (or in the region
    * the service already runs in). Railway load-balances requests across
-   * them, and every replica shares the service's one volume. Omit it and
-   * the current count is left alone.
+   * them. A service with a mounted volume cannot scale past one replica
+   * (`VolumeWithReplicas`). Omit it and the current count is left alone.
    */
   replicas?: number;
   /**
@@ -226,7 +227,7 @@ export interface ServiceProps extends PlatformProps {
    * environment config). Omit to leave the current Railway setting
    * unchanged. Needs a GitHub workflow that runs on `push`.
    *
-   * A new service's first deployment starts when the service is created,
+   * A new service's first deployment starts when the repo is attached,
    * before this is written, so it does not wait for CI.
    *
    * Only applies to a {@link repo} service. Setting it on an `image`,
@@ -431,13 +432,14 @@ export type Service = Resource<
     ipv6Egress: boolean | undefined;
     /**
      * Observed image update policy (`source.autoUpdates`), schedule sorted
-     * by day and hour. `{}` when Railway has none; `undefined` when the
+     * by day and hour. `undefined` when Railway has none or when the
      * environment config could not be read.
      */
     imageUpdates: ObservedImageUpdates | undefined;
     /**
-     * Observed "Wait for CI" (`source.checkSuites`). `false` when it is
-     * off; `undefined` when the environment config could not be read.
+     * Observed "Wait for CI" (`source.checkSuites`) on a `repo` service.
+     * `undefined` on non-repo services or when the environment config could
+     * not be read.
      */
     waitForChecks: boolean | undefined;
     /** Port published on the generated service domain. */
@@ -695,7 +697,7 @@ const createServiceRuntimeContext = (id: string): ServiceRuntimeContext => {
  * ### Healthcheck
  * `healthcheckPath` (or `healthcheck`, matching Railway IaC) is the
  * HTTP path Railway probes. Railway load-balances public traffic
- * across whatever replicas are running. Alchemy does not pin a count.
+ * across whatever replicas are running.
  *
  * **Example:** Healthcheck
  * ```typescript

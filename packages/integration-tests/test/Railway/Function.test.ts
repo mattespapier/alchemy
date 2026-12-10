@@ -910,18 +910,32 @@ test.provider(
     Effect.gen(function* () {
       yield* stack.destroy();
 
-      const deployReplicas = (props: { region?: string; replicas?: number; source?: string }) =>
+      const deployReplicas = (props: {
+        region?: string;
+        replicas?: number;
+        source?: string;
+        volume?: boolean;
+      }) =>
         stack.deploy(
           Effect.gen(function* () {
             const { project, environment } = yield* suitePartition;
+            const { volume, ...rest } = props;
             const ping = yield* Railway.Function("FnReplicas", {
               project,
               environment,
               http: false,
-              ...props,
+              ...rest,
               source: props.source ?? `console.log("tick");`,
             });
-            return { ping };
+            const data = volume
+              ? yield* Railway.Volume("FnReplicasData", {
+                  project,
+                  environment,
+                  mountPath: "/data",
+                  service: ping,
+                })
+              : undefined;
+            return { ping, data };
           }),
         );
       const placed = (fn: { environmentId: string; projectId: string; serviceId: string }) =>
@@ -957,6 +971,23 @@ test.provider(
       expect(kept.ping.code.hash).not.toEqual(scaled.ping.code.hash);
       expect(kept.ping.replicas).toEqual(3);
       expect(yield* placed(kept.ping)).toEqual([{ region, replicas: 3 }]);
+
+      const refusedVolume = yield* deployReplicas({
+        region,
+        replicas: 3,
+        source: `console.log("tock");`,
+        volume: true,
+      }).pipe(Effect.flip);
+      expect(refusedVolume).toMatchObject({
+        _tag: "Railway.VolumeWithReplicas",
+        replicas: 3,
+      });
+
+      const invalidReplicas = yield* deployReplicas({ region, replicas: 0 }).pipe(Effect.flip);
+      expect(invalidReplicas).toMatchObject({
+        _tag: "Railway.ServiceReplicasInvalid",
+        replicas: 0,
+      });
 
       yield* stack.destroy();
 

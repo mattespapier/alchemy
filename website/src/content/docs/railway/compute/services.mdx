@@ -180,7 +180,7 @@ const api = yield* Railway.Service("Api", {
 
 `healthcheck` / `healthcheckPath` is the HTTP path Railway probes.
 `healthcheckTimeout` is seconds. Railway load-balances public traffic
-across whatever replicas are running. Alchemy does not pin a count.
+across whatever replicas are running.
 
 ```typescript
 const api = yield* Railway.Service("Api", {
@@ -189,6 +189,24 @@ const api = yield* Railway.Service("Api", {
   port: 5678,
   healthcheck: "/health",
   healthcheckTimeout: 30,
+});
+```
+
+## Replicas
+
+`replicas` sets the number of load-balanced instances in `region` (or
+the service's current region) and scales in place. Omit `replicas` to
+keep the current count, including a scale made in the dashboard. A
+Service with a mounted Volume and more than one replica fails with
+`VolumeWithReplicas`.
+
+```typescript
+const api = yield* Railway.Service("Api", {
+  project: site,
+  image: "hashicorp/http-echo",
+  port: 5678,
+  region: "us-west2",
+  replicas: 3,
 });
 ```
 
@@ -207,13 +225,37 @@ const api = yield* Railway.Service("Api", {
 });
 ```
 
+## Automatic image updates
+
+`imageUpdates` configures Railway's auto-update policy for Docker Hub
+and GHCR `image` services (`patch`, `minor`, or `disabled`, with
+`semver` or `sha` tag matching and optional weekly UTC windows). Omit
+`imageUpdates` to leave the current policy alone, and pass `schedule: []`
+to apply updates at any hour.
+
+```typescript
+const api = yield* Railway.Service("Api", {
+  project: site,
+  image: "ghcr.io/acme/api:1.4.0",
+  imageUpdates: {
+    type: "patch",
+    tagMode: "semver",
+    schedule: [{ day: 2, startHour: 2, endHour: 6 }],
+  },
+  port: 3000,
+});
+```
+
 ## GitHub source, build, start, cron
 
 `repo` is the third source, next to `image` and `main`. Requires a
 GitHub connection on the Railway account. `buildCommand` /
 `startCommand` are Railway's build/start (distinct from hosted
 `build.install`); pass `startCommand: null` to clear an existing start
-command back to the image's default. `cronSchedule` runs the service on a cron
+command back to the image's default. `waitForChecks: true` holds each
+deployment until GitHub Actions check suites finish on the commit and
+skips it if a check fails (omit it to keep Railway's current setting, or
+pass `false` to turn it off). `cronSchedule` runs the service on a cron
 expression.
 
 ```typescript
@@ -221,6 +263,7 @@ const api = yield* Railway.Service("Api", {
   project: site,
   repo: "acme/web",
   branch: "main",
+  waitForChecks: true,
   rootDirectory: "apps/api",
   buildCommand: "pnpm build",
   startCommand: "pnpm start",
@@ -236,6 +279,20 @@ const api = yield* Railway.Service("Api", {
   image: "ghcr.io/acme/api:1.4.0",
   port: 3000,
   startCommand: null,
+});
+```
+
+## Outbound IPv6
+
+`ipv6Egress` enables or disables outbound IPv6 connections from the
+service. Omit `ipv6Egress` to leave the current setting alone.
+
+```typescript
+const api = yield* Railway.Service("Api", {
+  project: site,
+  image: "hashicorp/http-echo",
+  port: 5678,
+  ipv6Egress: true,
 });
 ```
 
