@@ -65,7 +65,25 @@ export {
   type ServiceBinding,
 } from "./MountVolume.ts";
 export * from "./Postgres.ts";
-export * from "./PrivateNetwork.ts";
+export {
+  PrivateNetwork,
+  PrivateNetworkConfigPending,
+  PrivateNetworkEndpoint,
+  PrivateNetworkEndpointNameUnavailable,
+  PrivateNetworkEndpointNotCreated,
+  PrivateNetworkEndpointProvider,
+  PrivateNetworkEndpointRestoreUnavailable,
+  PrivateNetworkEndpointTargetMissing,
+  PrivateNetworkEnvironmentRequired,
+  PrivateNetworkNameUnsupported,
+  PrivateNetworkNotCreated,
+  PrivateNetworkProvider,
+  type PrivateNetworkEndpointNetwork,
+  type PrivateNetworkEndpointProps,
+  type PrivateNetworkEndpointService,
+  type PrivateNetworkEnvironment,
+  type PrivateNetworkProps,
+} from "./PrivateNetwork.ts";
 export {
   ConnectPostgres,
   PostgresUrlMissing,

@@ -894,5 +894,52 @@ describe(
         }
       }),
     );
+
+    test(
+      "PrivateNetwork.diff replaces delete-first when environment is pending",
+      Effect.gen(function* () {
+        const ref = { projectId: "proj-1", environmentId: "env-1", workspaceId: "ws-1" };
+        yield* seedStack(TEST_STACK, {
+          Net: createdRow(
+            "Net",
+            "Railway.PrivateNetwork",
+            { environment: ref },
+            {
+              publicId: "net-1",
+              name: "railway",
+              dnsName: "railway.internal",
+              networkId: "1",
+              environmentId: "env-1",
+              projectId: "proj-1",
+              tags: [],
+              createdAt: undefined,
+            },
+          ),
+        });
+
+        const pendingPlan = yield* runPlan(
+          TEST_STACK,
+          Effect.gen(function* () {
+            const freshEnv = yield* Railway.Environment("FreshEnv", { project: ref });
+            yield* Railway.PrivateNetwork("Net", { environment: freshEnv });
+          }),
+        );
+        expect(pendingPlan.resources.Net?.action).toBe("replace");
+        if (pendingPlan.resources.Net?.action === "replace") {
+          expect(pendingPlan.resources.Net.deleteFirst).toBe(true);
+        }
+
+        const otherEnvPlan = yield* runPlan(
+          TEST_STACK,
+          Railway.PrivateNetwork("Net", {
+            environment: { projectId: "proj-1", environmentId: "env-2" },
+          }),
+        );
+        expect(otherEnvPlan.resources.Net?.action).toBe("replace");
+        if (otherEnvPlan.resources.Net?.action === "replace") {
+          expect(otherEnvPlan.resources.Net.deleteFirst).not.toBe(true);
+        }
+      }),
+    );
   },
 );

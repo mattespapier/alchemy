@@ -5,20 +5,31 @@ import {
   type PrivateNetworkEndpoint as RailwayPrivateNetworkEndpoint,
   type PrivateNetworkEndpointSyncStatus,
 } from "@distilled.cloud/railway";
+import { Unowned } from "alchemy/AdoptPolicy";
 import { isResolved } from "alchemy/Diff";
+import type { InputProps, PropsInput } from "alchemy/Input";
+import * as Output from "alchemy/Output";
 import * as Provider from "alchemy/Provider";
 import { Resource } from "alchemy/Resource";
+import { isEffectOf, yieldDeclared } from "alchemy/Util/effect";
+import * as Config from "effect/Config";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import {
   environmentPatchCommit,
-  projectServices as fetchProjectServices,
   readEnvironmentConfig,
+  waitForPatches,
+  idPending,
+  environmentIdOf,
+  idOf,
+  projectIdOf,
 } from "./GraphQL.ts";
+import { refuseRacedCreate, resolveAdopt } from "./internal/racedCreate.ts";
+import { listLiveProjectServices } from "./internal/serviceQueries.ts";
 import { sanitizeRailwayName } from "./Metadata.ts";
-import { ownedProjects, projectEnvironmentIds } from "./Project.ts";
+import { listInOwnedProjects } from "./Project.ts";
 import type { Providers } from "./Providers.ts";
 import { withEnvironmentConfigLock } from "./transient.ts";
 
@@ -72,51 +83,82 @@ type Ref<T> = T | Effect.Effect<T, never, Providers>;
 
 const PLATFORM_NETWORK_NAME = "railway";
 
-const NetworkConfig = Schema.Struct({
-  privateNetworkDisabled: Schema.Boolean.pipe(Schema.NullOr, Schema.optional),
-  services: Schema.Record(
-    Schema.String,
-    Schema.NullOr(
-      Schema.Struct({
-        networking: Schema.Struct({
-          privateNetworkEndpoint: Schema.String.pipe(Schema.NullOr, Schema.optional),
-        }).pipe(Schema.NullOr, Schema.optional),
-      }),
-    ),
-  ).pipe(Schema.NullOr, Schema.optional),
+const NetworkConfig = Schema.NullishOr(
+  Schema.Struct({
+    privateNetworkDisabled: Schema.Boolean.pipe(Schema.NullOr, Schema.optional),
+    services: Schema.Record(Schema.String, Schema.Unknown).pipe(Schema.NullOr, Schema.optional),
+  }),
+);
+
+const ServiceNetworkSlice = Schema.Struct({
+  isDeleted: Schema.Boolean.pipe(Schema.NullOr, Schema.optional),
+  networking: Schema.Struct({
+    privateNetworkEndpoint: Schema.String.pipe(Schema.NullOr, Schema.optional),
+  }).pipe(Schema.NullOr, Schema.optional),
 });
 
 const readNetworkConfig = Effect.fn(function* (environmentId: string) {
   const environment = yield* readEnvironmentConfig({ id: environmentId });
-  return yield* Schema.decodeEffect(NetworkConfig)(environment.config);
+  return (yield* Schema.decodeEffect(NetworkConfig)(environment.config)) ?? null;
+});
+
+const readServiceNetworkConfig = Effect.fn(function* (environmentId: string, serviceId: string) {
+  const environment = yield* readEnvironmentConfig({ id: environmentId });
+  const network = (yield* Schema.decodeEffect(NetworkConfig)(environment.config)) ?? null;
+  const rawService = network?.services?.[serviceId];
+  const service =
+    rawService != null ? yield* Schema.decodeEffect(ServiceNetworkSlice)(rawService) : undefined;
+  return {
+    privateNetworkDisabled: network?.privateNetworkDisabled === true,
+    hasService: service !== undefined && service.isDeleted !== true,
+    privateNetworkEndpoint: service?.networking?.privateNetworkEndpoint ?? null,
+  };
 });
 
 export class PrivateNetworkConfigPending extends Data.TaggedError(
   "Railway.PrivateNetworkConfigPending",
 )<{ environmentId: string; message: string }> {}
 
+const waitForConfigCondition = <A, E, R>(
+  environmentId: string,
+  read: Effect.Effect<A, E, R>,
+  ready: (value: A) => boolean,
+  times = 20,
+) =>
+  read.pipe(
+    // Committed patches usually apply in ~4s but can take 30s+ while the
+    // environment is applying an earlier change.
+    Effect.repeat({
+      until: ready,
+      schedule: Schedule.spaced("3 seconds"),
+      times,
+    }),
+    Effect.filterOrFail(
+      ready,
+      () =>
+        new PrivateNetworkConfigPending({
+          environmentId,
+          message: "Waiting for Railway private-network configuration",
+        }),
+    ),
+    Effect.asVoid,
+  );
+
 const waitForNetworkConfig = (
   environmentId: string,
   ready: (config: typeof NetworkConfig.Type) => boolean,
+  times?: number,
+) => waitForConfigCondition(environmentId, readNetworkConfig(environmentId), ready, times);
+
+const waitForServiceEndpoint = (
+  environmentId: string,
+  serviceId: string,
+  expected: string | null,
 ) =>
-  readNetworkConfig(environmentId).pipe(
-    Effect.flatMap((config) =>
-      ready(config)
-        ? Effect.void
-        : Effect.fail(
-            new PrivateNetworkConfigPending({
-              environmentId,
-              message: "Waiting for Railway private-network configuration",
-            }),
-          ),
-    ),
-    Effect.retry({
-      while: (error) => error._tag === "Railway.PrivateNetworkConfigPending",
-      // Committed patches usually apply in ~4s but stall for 10s+ while the
-      // environment is applying an earlier change.
-      schedule: Schedule.spaced("3 seconds"),
-      times: 10,
-    }),
+  waitForConfigCondition(
+    environmentId,
+    readServiceNetworkConfig(environmentId, serviceId),
+    (observed) => observed.privateNetworkEndpoint === expected,
   );
 
 export class PrivateNetworkNameUnsupported extends Data.TaggedError(
@@ -224,6 +266,8 @@ const PrivateNetworkResource = Resource<PrivateNetwork>("Railway.PrivateNetwork"
  *
  * **Example:** Endpoint on the network
  * ```typescript
+ * const site = yield* Railway.Project("Site");
+ * const net = yield* Railway.PrivateNetwork("Mesh", { environment: site });
  * const endpoint = yield* Railway.PrivateNetworkEndpoint("ApiDns", {
  *   network: net,
  *   service: { serviceId: "deployed-service-id" },
@@ -257,33 +301,17 @@ export const PrivateNetwork: typeof PrivateNetworkResource = Object.assign(
 export class PrivateNetworkNotCreated extends Data.TaggedError("Railway.PrivateNetworkNotCreated")<{
   resourceName: string;
   environmentId: string;
-}> {}
+}> {
+  override get message(): string {
+    return `Railway did not return private network "${this.resourceName}" in environment ${this.environmentId}.`;
+  }
+}
 
 export class PrivateNetworkEnvironmentRequired extends Data.TaggedError(
   "Railway.PrivateNetworkEnvironmentRequired",
 )<{ message: string }> {}
 
 type CloudNetwork = PrivateNetworksResultItem;
-
-const environmentIdOf = (value: unknown): string | undefined => {
-  if (value === null || typeof value !== "object") return undefined;
-  const rec = value as { environmentId?: unknown };
-  return typeof rec.environmentId === "string" && rec.environmentId.length > 0
-    ? rec.environmentId
-    : undefined;
-};
-
-const projectIdOf = (value: unknown): string | undefined => {
-  if (value === null || typeof value !== "object") return undefined;
-  const rec = value as { projectId?: unknown };
-  return typeof rec.projectId === "string" && rec.projectId.length > 0 ? rec.projectId : undefined;
-};
-
-const publicIdOf = (value: unknown): string | undefined => {
-  if (value === null || typeof value !== "object") return undefined;
-  const rec = value as { publicId?: unknown };
-  return typeof rec.publicId === "string" && rec.publicId.length > 0 ? rec.publicId : undefined;
-};
 
 const isGoneNetwork = (network: CloudNetwork | undefined) =>
   network === undefined || network.deletedAt != null;
@@ -337,108 +365,120 @@ const observeNetwork = Effect.fn(function* (input: {
 });
 
 const ensureNetwork = Effect.fn(function* (environmentId: string) {
-  const previousPrivateNetworkDisabled = yield* withEnvironmentConfigLock(
+  const ensured = yield* withEnvironmentConfigLock(
     environmentId,
     Effect.gen(function* () {
       const config = yield* readNetworkConfig(environmentId);
       const network = yield* observeNetwork({ environmentId, name: PLATFORM_NETWORK_NAME });
-      if (config.privateNetworkDisabled === true || network === undefined) {
+      const previousPrivateNetworkDisabled = config?.privateNetworkDisabled === true;
+      if (previousPrivateNetworkDisabled || network === undefined) {
         yield* environmentPatchCommit({
           environmentId,
           commitMessage: "Enable private networking",
           patch: { privateNetworkDisabled: false },
         });
+        yield* waitForPatches(environmentId);
         yield* waitForNetworkConfig(
           environmentId,
-          (observed) => observed.privateNetworkDisabled === false,
+          (observed) => observed?.privateNetworkDisabled === false,
         );
+        return { network: undefined, previousPrivateNetworkDisabled };
       }
-      return config.privateNetworkDisabled === true;
+      return { network, previousPrivateNetworkDisabled };
     }),
   );
-  const network = yield* observeNetwork({ environmentId, name: PLATFORM_NETWORK_NAME }).pipe(
-    Effect.flatMap((network) =>
-      network === undefined
-        ? Effect.fail(
-            new PrivateNetworkNotCreated({ resourceName: PLATFORM_NETWORK_NAME, environmentId }),
-          )
-        : Effect.succeed(network),
-    ),
-    Effect.retry({
-      while: (error) => error._tag === "Railway.PrivateNetworkNotCreated",
-      schedule: Schedule.spaced("1 second"),
-      times: 8,
-    }),
-  );
-  return { network, previousPrivateNetworkDisabled };
+  const network =
+    ensured.network ??
+    (yield* observeNetwork({ environmentId, name: PLATFORM_NETWORK_NAME }).pipe(
+      Effect.flatMap((observed) =>
+        observed === undefined
+          ? Effect.fail(
+              new PrivateNetworkNotCreated({ resourceName: PLATFORM_NETWORK_NAME, environmentId }),
+            )
+          : Effect.succeed(observed),
+      ),
+      Effect.retry({
+        while: (error) => error._tag === "Railway.PrivateNetworkNotCreated",
+        schedule: Schedule.spaced("2 seconds"),
+        times: 6,
+      }),
+    ));
+  return { network, previousPrivateNetworkDisabled: ensured.previousPrivateNetworkDisabled };
 });
 
 export const PrivateNetworkProvider = () =>
   Provider.succeed(PrivateNetwork, {
-    stables: ["projectId", "environmentId"],
+    stables: ["projectId", "environmentId", "publicId"],
     // Platform-managed networking is released, never independently deleted.
     nuke: { skip: true, dependsOn: ["Railway.Project"] },
 
     diff: Effect.fn(function* ({ news, output }) {
-      if (news === undefined || !isResolved(news)) return undefined;
-      if (output === undefined) return undefined;
-      const environmentId = environmentIdOf(news.environment);
+      if (news === undefined || output === undefined) return undefined;
+      if (Output.isExpr(news) || !("environment" in news)) {
+        return { action: "replace" as const, deleteFirst: true };
+      }
+      const { environment, ...rest } = news;
+      const environmentId = environmentIdOf(environment);
       const environmentChanged =
         environmentId !== undefined && environmentId !== output.environmentId;
+      if (idPending(environment, "environmentId")) {
+        return { action: "replace" as const, deleteFirst: true };
+      }
       if (environmentChanged) {
         return { action: "replace" as const };
       }
+      if (!isResolved(rest)) return { action: "update" as const };
       return undefined;
     }),
 
-    read: Effect.fn(function* ({ olds, output }) {
+    read: Effect.fn(function* ({ olds, output, previous }) {
       const environmentId = output?.environmentId ?? environmentIdOf(olds?.environment);
       const name = output?.name ?? olds?.name ?? PLATFORM_NETWORK_NAME;
       if (environmentId === undefined) return undefined;
       const config = yield* readNetworkConfig(environmentId).pipe(
         Effect.catchTag("RailwayNotFound", () => Effect.undefined),
       );
-      if (config === undefined || config.privateNetworkDisabled === true) {
+      if (config === undefined || config?.privateNetworkDisabled === true) {
         return undefined;
       }
       const found = yield* observeNetwork({ environmentId, publicId: output?.publicId, name });
       if (found === undefined) return undefined;
-      const attrs = toNetworkAttrs(found, {
-        name,
-        projectId: output?.projectId ?? projectIdOf(olds?.environment),
-      });
-      return { ...attrs, previousPrivateNetworkDisabled: output?.previousPrivateNetworkDisabled };
+      return {
+        ...toNetworkAttrs(found, {
+          name,
+          projectId: output?.projectId ?? projectIdOf(olds?.environment),
+        }),
+        previousPrivateNetworkDisabled:
+          output?.previousPrivateNetworkDisabled ??
+          (previous?.environmentId === environmentId
+            ? previous.previousPrivateNetworkDisabled
+            : undefined),
+      };
     }),
 
-    list: Effect.fn(function* () {
-      const projects = yield* ownedProjects();
-      const rows = yield* Effect.forEach(projects, (project) =>
-        Effect.gen(function* () {
-          const envIds = yield* projectEnvironmentIds(project);
-          const nested = yield* Effect.forEach(envIds, (environmentId) =>
+    // Every environment has the platform network, and nuke must never be handed it.
+    list: () =>
+      listInOwnedProjects(
+        "privateNetwork",
+        ({ project, environmentIds, owns }) =>
+          Effect.forEach(environmentIds, (environmentId) =>
             listNetworks(environmentId).pipe(
               Effect.map((networks) =>
                 networks
-                  .filter((network) => network.name === PLATFORM_NETWORK_NAME)
+                  .filter(
+                    (network) =>
+                      network.name !== PLATFORM_NETWORK_NAME &&
+                      owns("privateNetwork", network, environmentId),
+                  )
                   .map((network) => toNetworkAttrs(network, { projectId: project.projectId })),
               ),
             ),
-          );
-          return nested.flat();
-        }),
-      );
-      const seen = new Set<string>();
-      const unique: PrivateNetwork["Attributes"][] = [];
-      for (const row of rows.flat()) {
-        if (seen.has(row.publicId)) continue;
-        seen.add(row.publicId);
-        unique.push(row);
-      }
-      return unique;
-    }),
+          ).pipe(Effect.map((nested) => nested.flat())),
+        (row) => row.publicId,
+      ),
 
     reconcile: Effect.fn(function* ({ news, output }) {
-      const props = news ?? ({} as PrivateNetworkProps);
+      const props = news;
       const environmentId = environmentIdOf(props.environment) ?? output?.environmentId;
       const projectId = projectIdOf(props.environment) ?? output?.projectId;
       if (environmentId === undefined || projectId === undefined) {
@@ -458,23 +498,27 @@ export const PrivateNetworkProvider = () =>
 
     delete: Effect.fn(function* ({ output }) {
       // Legacy named-network state has no environment setting to restore.
-      if (output.previousPrivateNetworkDisabled !== true) return;
+      if (output.previousPrivateNetworkDisabled !== true) {
+        return;
+      }
       yield* withEnvironmentConfigLock(
         output.environmentId,
         Effect.gen(function* () {
           const config = yield* readNetworkConfig(output.environmentId);
-          if (config.privateNetworkDisabled === true) return;
+          if (config?.privateNetworkDisabled === true) return;
           yield* environmentPatchCommit({
             environmentId: output.environmentId,
             commitMessage: "Restore private networking setting",
             patch: { privateNetworkDisabled: true },
           });
+          yield* waitForPatches(output.environmentId);
           // Since 2026-10 Railway commits `privateNetworkDisabled: true` but
           // never applies it (config stays `false`). That refusal is terminal,
           // so failing here would only block the environment's own delete.
           yield* waitForNetworkConfig(
             output.environmentId,
-            (observed) => observed.privateNetworkDisabled === true,
+            (observed) => observed?.privateNetworkDisabled === true,
+            3,
           ).pipe(
             Effect.catchTag("Railway.PrivateNetworkConfigPending", () =>
               Effect.logWarning(
@@ -516,8 +560,9 @@ export interface PrivateNetworkEndpointProps {
    */
   service: Ref<PrivateNetworkEndpointService>;
   /**
-   * Service DNS prefix. Defaults to the service name.
-   * Updates the service's environment configuration without replacing its endpoint.
+   * Service DNS prefix. Updates in place.
+   *
+   * @default the service name, sanitized to a Railway name
    */
   name?: string;
 }
@@ -557,19 +602,21 @@ export type PrivateNetworkEndpoint = Resource<
   Providers
 >;
 
-const resolvePrivateNetworkEndpointProps = (
-  props: PrivateNetworkEndpointProps | Effect.Effect<PrivateNetworkEndpointProps, never, Providers>,
-): Effect.Effect<PrivateNetworkEndpointProps, never, Providers> =>
+const resolvePrivateNetworkEndpointProps = <PropsReq = never>(
+  props:
+    | PropsInput<PrivateNetworkEndpointProps>
+    | Effect.Effect<InputProps<PrivateNetworkEndpointProps>, never, PropsReq>,
+): Effect.Effect<InputProps<PrivateNetworkEndpointProps>, never, Providers | PropsReq> =>
   Effect.gen(function* () {
     const resolved = Effect.isEffect(props) ? yield* props : props;
     if (globalThis.__ALCHEMY_RUNTIME__) return resolved;
-    const network = Effect.isEffect(resolved.network)
-      ? yield* resolved.network as Effect.Effect<PrivateNetworkEndpointNetwork, never, Providers>
-      : resolved.network;
-    const service = Effect.isEffect(resolved.service)
-      ? yield* resolved.service as Effect.Effect<PrivateNetworkEndpointService, never, Providers>
-      : resolved.service;
-    return { ...resolved, network, service };
+    const network = yield* yieldDeclared(resolved.network);
+    const service = yield* yieldDeclared(resolved.service);
+    const name =
+      !Config.isConfig(resolved.name) && isEffectOf<string | undefined>(resolved.name)
+        ? yield* resolved.name
+        : resolved.name;
+    return { ...resolved, network, service, name };
   });
 
 const PrivateNetworkEndpointResource = Resource<PrivateNetworkEndpoint>(
@@ -585,7 +632,8 @@ const PrivateNetworkEndpointResource = Resource<PrivateNetworkEndpoint>(
  * matches this resource's value. Unrelated or externally changed settings are
  * preserved. The platform endpoint itself follows the service's lifecycle.
  * Legacy state without a captured DNS override cannot be restored: deletion
- * fails explicitly while the endpoint exists, rather than silently forgetting it.
+ * fails explicitly while the endpoint still uses this resource's prefix, rather
+ * than silently forgetting it.
  *
  * ### Configure a service
  * Pass the network and service. Omit `name` to use the service name
@@ -593,6 +641,9 @@ const PrivateNetworkEndpointResource = Resource<PrivateNetworkEndpoint>(
  *
  * **Example:** Default prefix
  * ```typescript
+ * const site = yield* Railway.Project("Site");
+ * const net = yield* Railway.PrivateNetwork("Mesh", { environment: site });
+ * const api = yield* Railway.Service("Api", { project: site, image: "nginx:alpine" });
  * const endpoint = yield* Railway.PrivateNetworkEndpoint("ApiDns", {
  *   network: net,
  *   service: api,
@@ -605,6 +656,9 @@ const PrivateNetworkEndpointResource = Resource<PrivateNetworkEndpoint>(
  *
  * **Example:** Custom prefix
  * ```typescript
+ * const site = yield* Railway.Project("Site");
+ * const net = yield* Railway.PrivateNetwork("Mesh", { environment: site });
+ * const api = yield* Railway.Service("Api", { project: site, image: "nginx:alpine" });
  * const endpoint = yield* Railway.PrivateNetworkEndpoint("ApiDns", {
  *   network: net,
  *   service: api,
@@ -613,20 +667,26 @@ const PrivateNetworkEndpointResource = Resource<PrivateNetworkEndpoint>(
  * ```
  *
  * :::caution[Changing the target replaces the configuration resource]
- * Changing `network` or `service` restores the old target's prior DNS override
- * and applies the desired prefix to the new target. It does not delete either
- * platform-managed endpoint.
+ * Changing `network` or `service` restores the old target's prior DNS
+ * override, then applies the prefix to the new target. Neither
+ * platform-managed endpoint is deleted.
+ * :::
+ *
+ * :::caution[Existing DNS overrides require `--adopt`]
+ * If the Service already has a custom private DNS prefix outside Alchemy state,
+ * greenfield deploys fail with `OwnedBySomeoneElse` unless you pass `--adopt`
+ * or wrap the resource in `adopt(true)`.
  * :::
  *
  * @resource
  * @product Networking
  */
 export const PrivateNetworkEndpoint: typeof PrivateNetworkEndpointResource = Object.assign(
-  (
+  <PropsReq = never>(
     id: string,
     props:
-      | PrivateNetworkEndpointProps
-      | Effect.Effect<PrivateNetworkEndpointProps, never, Providers>,
+      | PropsInput<PrivateNetworkEndpointProps>
+      | Effect.Effect<InputProps<PrivateNetworkEndpointProps>, never, PropsReq>,
   ) => PrivateNetworkEndpointResource(id, resolvePrivateNetworkEndpointProps(props)),
   PrivateNetworkEndpointResource,
 );
@@ -658,12 +718,6 @@ export class PrivateNetworkEndpointTargetMissing extends Data.TaggedError(
 )<{ message: string }> {}
 
 type CloudEndpoint = PrivateNetworkEndpointValue;
-
-const serviceIdOf = (value: unknown): string | undefined => {
-  if (value === null || typeof value !== "object") return undefined;
-  const rec = value as { serviceId?: unknown };
-  return typeof rec.serviceId === "string" && rec.serviceId.length > 0 ? rec.serviceId : undefined;
-};
 
 const serviceNameOf = (value: unknown): string | undefined => {
   if (value === null || typeof value !== "object") return undefined;
@@ -731,7 +785,11 @@ const resolveServiceName = (serviceId: string, hint?: string) =>
 
 export class PrivateNetworkEndpointNameUnavailable extends Data.TaggedError(
   "Railway.PrivateNetworkEndpointNameUnavailable",
-)<{ endpointName: string; privateNetworkId: string; serviceId: string }> {}
+)<{ endpointName: string; privateNetworkId: string; serviceId: string }> {
+  override get message(): string {
+    return `Railway private endpoint name "${this.endpointName}" is already taken in private network ${this.privateNetworkId} (service ${this.serviceId}).`;
+  }
+}
 
 const waitUntilEndpointNamed = (input: {
   environmentId: string;
@@ -772,23 +830,32 @@ export const PrivateNetworkEndpointProvider = () =>
     },
 
     diff: Effect.fn(function* ({ news, output }) {
-      if (news === undefined || !isResolved(news)) return undefined;
-      if (output === undefined) return undefined;
-      const serviceId = serviceIdOf(news.service);
-      const serviceChanged = serviceId !== undefined && serviceId !== output.serviceId;
-      const networkId = publicIdOf(news.network);
-      const networkChanged = networkId !== undefined && networkId !== output.privateNetworkId;
-      if (serviceChanged || networkChanged) {
-        return { action: "replace" as const };
+      if (news === undefined || output === undefined) return undefined;
+      if (Output.isExpr(news) || !("service" in news) || !("network" in news)) {
+        return { action: "replace" as const, deleteFirst: true };
       }
+      const { service, network, ...rest } = news;
+      const serviceId = idOf(service, "serviceId");
+      const serviceChanged = serviceId !== undefined && serviceId !== output.serviceId;
+      const networkId = idOf(network, "publicId");
+      const networkChanged = networkId !== undefined && networkId !== output.privateNetworkId;
+      if (
+        idPending(service, "serviceId") ||
+        idPending(network, "publicId") ||
+        serviceChanged ||
+        networkChanged
+      ) {
+        // The old target keeps the prefix until its override is restored.
+        return { action: "replace" as const, deleteFirst: true };
+      }
+      if (!isResolved(rest)) return { action: "update" as const };
       return undefined;
     }),
 
-    read: Effect.fn(function* ({ olds, output }) {
-      const serviceId = output?.serviceId ?? serviceIdOf(olds?.service);
-      const privateNetworkId = output?.privateNetworkId ?? publicIdOf(olds?.network);
-      const environmentId =
-        output?.environmentId ?? environmentIdOf(olds?.network) ?? environmentIdOf(olds);
+    read: Effect.fn(function* ({ olds, output, previous }) {
+      const serviceId = output?.serviceId ?? idOf(olds?.service, "serviceId");
+      const privateNetworkId = output?.privateNetworkId ?? idOf(olds?.network, "publicId");
+      const environmentId = output?.environmentId ?? environmentIdOf(olds?.network);
       if (
         serviceId === undefined ||
         privateNetworkId === undefined ||
@@ -798,7 +865,7 @@ export const PrivateNetworkEndpointProvider = () =>
       }
       const found = yield* getEndpoint({ environmentId, privateNetworkId, serviceId });
       if (found === undefined) return undefined;
-      return {
+      const attrs: PrivateNetworkEndpoint["Attributes"] = {
         ...toEndpointAttrs(found, {
           serviceId,
           privateNetworkId,
@@ -807,39 +874,49 @@ export const PrivateNetworkEndpointProvider = () =>
         }),
         previousDnsPrefix: output?.previousDnsPrefix,
       };
+      if (output !== undefined) return attrs;
+      if (previous?.publicId === found.publicId) {
+        return typeof previous.previousDnsPrefix === "string" &&
+          previous.previousDnsPrefix.length > 0
+          ? Unowned(attrs)
+          : undefined;
+      }
+      const override = yield* readServiceNetworkConfig(environmentId, serviceId).pipe(
+        Effect.map((config) => config.privateNetworkEndpoint),
+        Effect.catchTag("RailwayNotFound", () => Effect.succeed(null)),
+      );
+      // An explicit non-default DNS override has no ownership marker, so taking it over requires `--adopt`.
+      return typeof override === "string" && override.length > 0 ? Unowned(attrs) : undefined;
     }),
 
-    list: Effect.fn(function* () {
-      const projects = yield* ownedProjects();
-      const rows = yield* Effect.forEach(projects, (project) =>
+    list: () =>
+      listInOwnedProjects("service", ({ project, environmentIds, owns }) =>
         Effect.gen(function* () {
-          const environmentIds = yield* projectEnvironmentIds(project);
           const networks = (yield* Effect.forEach(environmentIds, listNetworks)).flat();
           const owned = networks.filter((network) => network.name === PLATFORM_NETWORK_NAME);
-          const live = yield* fetchProjectServices(project.projectId, (service) => ({
-            id: service.id,
-            name: service.name,
-            deletedAt: service.deletedAt,
-          })).pipe(Effect.catchTag("RailwayNotFound", () => Effect.undefined));
-          const services = (live ?? []).filter((service) => service.deletedAt == null);
+          const services = (yield* listLiveProjectServices(project.projectId)).filter((service) =>
+            owns("service", service),
+          );
           const nested = yield* Effect.forEach(owned, (network) =>
-            Effect.forEach(services, (service) =>
-              getEndpoint({
-                environmentId: network.environmentId,
-                privateNetworkId: network.publicId,
-                serviceId: service.id,
-              }).pipe(
-                Effect.map((endpoint) =>
-                  endpoint === undefined
-                    ? undefined
-                    : toEndpointAttrs(endpoint, {
-                        serviceId: service.id,
-                        privateNetworkId: network.publicId,
-                        environmentId: network.environmentId,
-                        projectId: project.projectId,
-                      }),
+            Effect.forEach(
+              services.filter((service) => owns("service", service, network.environmentId)),
+              (service) =>
+                getEndpoint({
+                  environmentId: network.environmentId,
+                  privateNetworkId: network.publicId,
+                  serviceId: service.id,
+                }).pipe(
+                  Effect.map((endpoint) =>
+                    endpoint === undefined
+                      ? undefined
+                      : toEndpointAttrs(endpoint, {
+                          serviceId: service.id,
+                          privateNetworkId: network.publicId,
+                          environmentId: network.environmentId,
+                          projectId: project.projectId,
+                        }),
+                  ),
                 ),
-              ),
             ).pipe(
               Effect.map((items) =>
                 items.filter(
@@ -850,14 +927,12 @@ export const PrivateNetworkEndpointProvider = () =>
           );
           return nested.flat();
         }),
-      );
-      return rows.flat();
-    }),
+      ),
 
-    reconcile: Effect.fn(function* ({ news, output }) {
-      const props = news ?? ({} as PrivateNetworkEndpointProps);
-      const serviceId = serviceIdOf(props.service) ?? output?.serviceId;
-      const privateNetworkId = publicIdOf(props.network) ?? output?.privateNetworkId;
+    reconcile: Effect.fn(function* ({ id, fqn, news, olds, output }) {
+      const props = news;
+      const serviceId = idOf(props.service, "serviceId") ?? output?.serviceId;
+      const privateNetworkId = idOf(props.network, "publicId") ?? output?.privateNetworkId;
       const environmentId = environmentIdOf(props.network) ?? output?.environmentId;
       const projectId = projectIdOf(props.network) ?? output?.projectId;
       if (
@@ -883,23 +958,40 @@ export const PrivateNetworkEndpointProvider = () =>
         });
       }
 
+      const adopt = olds === undefined ? yield* resolveAdopt(fqn) : false;
       const previousDnsPrefix = yield* withEnvironmentConfigLock(
         environmentId,
         Effect.gen(function* () {
-          const config = yield* readNetworkConfig(environmentId);
-          if (config.privateNetworkDisabled === true) {
+          yield* waitForPatches(environmentId);
+          const config = yield* readServiceNetworkConfig(environmentId, serviceId);
+          if (config.privateNetworkDisabled) {
             return yield* new PrivateNetworkEndpointTargetMissing({
               message:
                 "Enable private networking with PrivateNetwork before configuring an endpoint",
             });
           }
-          const configuredPrefix = config.services?.[serviceId]?.networking?.privateNetworkEndpoint;
+          const configuredPrefix = config.privateNetworkEndpoint;
+          if (
+            olds === undefined &&
+            typeof configuredPrefix === "string" &&
+            configuredPrefix.length > 0 &&
+            !adopt
+          ) {
+            return yield* refuseRacedCreate(
+              { id: serviceId },
+              {
+                name: configuredPrefix,
+                resourceType: "Railway.PrivateNetworkEndpoint",
+                logicalId: id,
+              },
+            );
+          }
+          if (configuredPrefix === desiredOverride) {
+            return configuredPrefix;
+          }
           const current = yield* getEndpoint({ environmentId, privateNetworkId, serviceId });
           const hasDesiredName =
             current !== undefined && dnsPrefix(current.dnsName) === desiredPrefix;
-          if ((configuredPrefix ?? null) === desiredOverride) {
-            return configuredPrefix ?? null;
-          }
           if (!hasDesiredName && dnsPrefix(current?.newDnsName ?? "") !== desiredPrefix) {
             const available = yield* endpointNameAvailable({
               environmentId,
@@ -923,7 +1015,9 @@ export const PrivateNetworkEndpointProvider = () =>
               },
             },
           });
-          return configuredPrefix ?? null;
+          yield* waitForPatches(environmentId);
+          yield* waitForServiceEndpoint(environmentId, serviceId, desiredOverride);
+          return configuredPrefix;
         }),
       );
       const current = yield* waitUntilEndpointNamed({
@@ -941,7 +1035,14 @@ export const PrivateNetworkEndpointProvider = () =>
     }),
 
     delete: Effect.fn(function* ({ olds, output }) {
+      const managedPrefix = olds.name === undefined ? null : sanitizeRailwayName(olds.name);
       if (output.previousDnsPrefix === undefined) {
+        const configured = yield* waitForPatches(output.environmentId).pipe(
+          Effect.andThen(readServiceNetworkConfig(output.environmentId, output.serviceId)),
+          Effect.map((config) => config.privateNetworkEndpoint),
+          Effect.catchTag("RailwayNotFound", () => Effect.succeed(null)),
+        );
+        if (configured !== managedPrefix || configured === null) return;
         const endpoint = yield* getEndpoint({
           environmentId: output.environmentId,
           privateNetworkId: output.privateNetworkId,
@@ -954,20 +1055,16 @@ export const PrivateNetworkEndpointProvider = () =>
         });
       }
       const previousDnsPrefix = output.previousDnsPrefix;
-      const managedPrefix = olds.name === undefined ? null : sanitizeRailwayName(olds.name);
       yield* withEnvironmentConfigLock(
         output.environmentId,
         Effect.gen(function* () {
-          const config = yield* readNetworkConfig(output.environmentId);
-          const serviceConfig = config.services?.[output.serviceId];
+          yield* waitForPatches(output.environmentId);
+          const config = yield* readServiceNetworkConfig(output.environmentId, output.serviceId);
           // The service instance is gone from the environment: its endpoint
           // went with it and there is no DNS override left to restore.
-          if (serviceConfig == null) return;
-          const configuredPrefix = serviceConfig.networking?.privateNetworkEndpoint;
-          if (
-            (configuredPrefix ?? null) !== managedPrefix ||
-            (configuredPrefix ?? null) === previousDnsPrefix
-          ) {
+          if (!config.hasService) return;
+          const configuredPrefix = config.privateNetworkEndpoint;
+          if (configuredPrefix !== managedPrefix || configuredPrefix === previousDnsPrefix) {
             return;
           }
           yield* environmentPatchCommit({
@@ -979,12 +1076,8 @@ export const PrivateNetworkEndpointProvider = () =>
               },
             },
           });
-          yield* waitForNetworkConfig(
-            output.environmentId,
-            (observed) =>
-              (observed.services?.[output.serviceId]?.networking?.privateNetworkEndpoint ??
-                null) === previousDnsPrefix,
-          );
+          yield* waitForPatches(output.environmentId);
+          yield* waitForServiceEndpoint(output.environmentId, output.serviceId, previousDnsPrefix);
         }),
       ).pipe(Effect.catchTag("RailwayNotFound", () => Effect.void));
     }),

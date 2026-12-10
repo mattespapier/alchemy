@@ -9,8 +9,9 @@ HTTP [Services](/railway/compute/services) already get a generated
 [`CustomDomain`](/providers/railway/customdomain) for a hostname you
 control. Add a [`TcpProxy`](/providers/railway/tcpproxy) so a laptop
 or deploy-time migration can reach Postgres, MySQL, Mongo, or Redis.
-Named [`PrivateNetwork`](/providers/railway/privatenetwork)s add
-custom DNS on the default `*.railway.internal` mesh.
+[`PrivateNetwork`](/providers/railway/privatenetwork) manages the
+environment's default `*.railway.internal` mesh, and
+`PrivateNetworkEndpoint` adds custom DNS prefixes on it.
 
 <Tree
   nodes={[
@@ -148,9 +149,11 @@ In-service bindings (`ConnectPostgres`, `ConnectMySQL`,
 Every environment already has the default `*.railway.internal` mesh
 — `{serviceName}.railway.internal` is derived from the Service name,
 no extra resource. [`PrivateNetwork`](/providers/railway/privatenetwork)
-create-or-gets an additional named network. Attach a Service with
+manages that environment's private-network setting (one per environment;
+passing a custom `name` fails with `Railway.PrivateNetworkNameUnsupported`).
+Attach a Service with
 [`PrivateNetworkEndpoint`](/providers/railway/privatenetwork)
-for a custom DNS name.
+for a custom DNS prefix (`{name}.railway.internal`), which updates in place.
 
 ```typescript
 const net = yield* Railway.PrivateNetwork("Mesh", {
@@ -163,8 +166,9 @@ const endpoint = yield* Railway.PrivateNetworkEndpoint("ApiDns", {
 });
 ```
 
-Railway has no per-network delete. Destroy is a no-op; the network
-is removed when its Project/Environment is deleted.
+On destroy, `PrivateNetwork` restores the environment's previous
+`privateNetworkDisabled` state, and `PrivateNetworkEndpoint` restores
+the service's previous DNS prefix if it still matches what Alchemy wrote.
 
 ## Where next
 
