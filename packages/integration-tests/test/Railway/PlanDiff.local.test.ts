@@ -555,5 +555,52 @@ describe(
         expect(restoredPlan.resources.RestoredVol?.action).toBe("update");
       }),
     );
+
+    test(
+      "VolumeBackup.diff replaces when name is an unresolved Output",
+      Effect.gen(function* () {
+        const ref = { projectId: "proj-1", environmentId: "env-1", workspaceId: "ws-1" };
+        const volRef = {
+          volumeId: "vol-1",
+          volumeInstanceId: "voli-1",
+          projectId: "proj-1",
+          environmentId: "env-1",
+        };
+        yield* seedStack(TEST_STACK, {
+          Backup: createdRow(
+            "Backup",
+            "Railway.VolumeBackup",
+            { volume: volRef, name: "snap-1" },
+            {
+              volumeInstanceBackupId: "bk-1",
+              volumeId: "vol-1",
+              volumeInstanceId: "voli-1",
+              projectId: "proj-1",
+              environmentId: "env-1",
+              name: "snap-1",
+              schedules: [],
+              createdAt: "2026-01-01T00:00:00Z",
+            },
+          ),
+        });
+
+        const unresolvedPlan = yield* runPlan(
+          TEST_STACK,
+          Effect.gen(function* () {
+            const fresh = yield* Railway.Service("FreshSvc", {
+              project: ref,
+              image: "hashicorp/http-echo",
+              port: 5678,
+            });
+            const unresolvedText = Output.map(fresh.url, (url) => url ?? "snap-2");
+            yield* Railway.VolumeBackup("Backup", {
+              volume: volRef,
+              name: unresolvedText,
+            });
+          }),
+        );
+        expect(unresolvedPlan.resources.Backup?.action).toBe("replace");
+      }),
+    );
   },
 );

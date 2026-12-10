@@ -157,9 +157,40 @@ const snap = yield* Railway.VolumeBackup("Nightly", {
 });
 ```
 
-Restore is destructive to the volume instance. Call
-`restoreVolumeBackup` — it is not a reconciler step. Volume backups
-are Pro-plan gated (`RailwayForbidden` on Hobby).
+Changing `name` replaces the backup: the new snapshot is created
+before the old one is deleted, and the schedules stay on.
+
+To restore, call `restoreVolumeBackup`. It is not a reconciler step,
+and it works like `railway backup restore`. Railway copies the backup
+into a new volume and stages the swap to it. Alchemy then commits the
+environment's staged changes, which redeploys the Service onto the new
+volume, and returns once the new volume is mounted. The old volume is
+left unmounted, not deleted.
+
+Committing deploys everything staged in the environment, so the restore
+refuses with `Railway.VolumeBackupRestoreBlocked` when it sees anything
+else staged before it commits, such as an edit made in the dashboard. A
+change staged after that check is deployed with the swap. The error lists the
+staged settings. Deploy or discard them in the dashboard, then restore
+again. When the other change was staged while the backup was copying,
+the swap is staged too: deploy it from the dashboard instead of
+restoring again, which would copy the backup into another volume.
+
+```typescript
+const { volumeId, deploymentStatus } = yield* Railway.restoreVolumeBackup({
+  volumeInstanceId: snap.volumeInstanceId,
+  volumeInstanceBackupId: snap.volumeInstanceBackupId,
+});
+```
+
+Each wait is bounded at about a minute, so `deploymentStatus` can still
+be in progress when the redeploy takes longer. On the next deploy, a
+`Railway.Volume` attached with `service` follows the restored volume and
+replaces its `VolumeBackup`s with snapshots of it; the old volume is
+renamed `<name>-old-<restore time>` and kept unmounted until you delete
+it in Railway. A Volume attached with `MountVolume` (or attached by hand)
+does not follow automatically and fails the next deploy with
+`Railway.MultipleVolumes`.
 
 ## Adopt an existing Volume
 
