@@ -250,7 +250,11 @@ describe(
           Tpl: createdRow(
             "Tpl",
             "Railway.Template",
-            { project: { projectId: "proj-1" }, environment: { environmentId: "env-1" }, templateId: "postgres" },
+            {
+              project: { projectId: "proj-1" },
+              environment: { environmentId: "env-1" },
+              templateId: "postgres",
+            },
             {
               templateId: "tpl-uuid-1",
               code: "postgres",
@@ -782,6 +786,111 @@ describe(
         expect(parentReplacePlan.resources.Extra?.action).toBe("replace");
         if (parentReplacePlan.resources.Extra?.action === "replace") {
           expect(parentReplacePlan.resources.Extra.deleteFirst).toBe(true);
+        }
+      }),
+    );
+
+    test(
+      "TcpProxy.diff replaces when applicationPort is an unresolved Output",
+      Effect.gen(function* () {
+        const ref = { projectId: "proj-1", environmentId: "env-1", workspaceId: "ws-1" };
+        const svcRef = { serviceId: "svc-1", projectId: "proj-1", environmentId: "env-1" };
+        yield* seedStack(TEST_STACK, {
+          Proxy: createdRow(
+            "Proxy",
+            "Railway.TcpProxy",
+            { environment: ref, service: svcRef, applicationPort: 5432 },
+            {
+              id: "px-1",
+              environmentId: "env-1",
+              serviceId: "svc-1",
+              applicationPort: 5432,
+              proxyPort: 25432,
+              domain: "monorail.proxy.rlwy.net",
+              syncStatus: "ACTIVE",
+            },
+          ),
+        });
+
+        const unresolvedPortPlan = yield* runPlan(
+          TEST_STACK,
+          Effect.gen(function* () {
+            const fresh = yield* Railway.Service("FreshSvc", {
+              project: ref,
+              image: "hashicorp/http-echo",
+              port: 5678,
+            });
+            const unresolvedPort = Output.map(fresh.url, (url) => (url ? 6432 : 5432));
+            yield* Railway.TcpProxy("Proxy", {
+              environment: ref,
+              service: svcRef,
+              applicationPort: unresolvedPort,
+            });
+          }),
+        );
+        expect(unresolvedPortPlan.resources.Proxy?.action).toBe("replace");
+        if (unresolvedPortPlan.resources.Proxy?.action === "replace") {
+          expect(unresolvedPortPlan.resources.Proxy.deleteFirst).toBe(true);
+        }
+      }),
+    );
+
+    test(
+      "TcpProxy.diff replaces delete-first when service or environment is pending",
+      Effect.gen(function* () {
+        const ref = { projectId: "proj-1", environmentId: "env-1", workspaceId: "ws-1" };
+        const svcRef = { serviceId: "svc-1", projectId: "proj-1", environmentId: "env-1" };
+        yield* seedStack(TEST_STACK, {
+          Proxy: createdRow(
+            "Proxy",
+            "Railway.TcpProxy",
+            { environment: ref, service: svcRef, applicationPort: 5432 },
+            {
+              id: "px-1",
+              environmentId: "env-1",
+              serviceId: "svc-1",
+              applicationPort: 5432,
+              proxyPort: 25432,
+              domain: "monorail.proxy.rlwy.net",
+              syncStatus: "ACTIVE",
+            },
+          ),
+        });
+
+        const pendingServicePlan = yield* runPlan(
+          TEST_STACK,
+          Effect.gen(function* () {
+            const fresh = yield* Railway.Service("FreshSvc", {
+              project: ref,
+              image: "hashicorp/http-echo",
+              port: 5432,
+            });
+            yield* Railway.TcpProxy("Proxy", {
+              environment: ref,
+              service: fresh,
+              applicationPort: 5432,
+            });
+          }),
+        );
+        expect(pendingServicePlan.resources.Proxy?.action).toBe("replace");
+        if (pendingServicePlan.resources.Proxy?.action === "replace") {
+          expect(pendingServicePlan.resources.Proxy.deleteFirst).toBe(true);
+        }
+
+        const pendingEnvPlan = yield* runPlan(
+          TEST_STACK,
+          Effect.gen(function* () {
+            const freshEnv = yield* Railway.Environment("FreshEnv", { project: ref });
+            yield* Railway.TcpProxy("Proxy", {
+              environment: freshEnv,
+              service: svcRef,
+              applicationPort: 5432,
+            });
+          }),
+        );
+        expect(pendingEnvPlan.resources.Proxy?.action).toBe("replace");
+        if (pendingEnvPlan.resources.Proxy?.action === "replace") {
+          expect(pendingEnvPlan.resources.Proxy.deleteFirst).toBe(true);
         }
       }),
     );

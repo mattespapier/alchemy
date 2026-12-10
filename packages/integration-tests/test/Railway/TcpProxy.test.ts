@@ -1,15 +1,20 @@
 import * as Railway from "@alchemy.run/railway";
 import { expect } from "@alchemy.run/test";
-import * as Test from "@alchemy.run/test/Alchemy";
 import { Query } from "@distilled.cloud/core/query";
 import { Railway as RailwayApi } from "@distilled.cloud/railway";
+import { OwnedBySomeoneElse } from "alchemy/AdoptPolicy";
 import * as Effect from "effect/Effect";
 import { MinimumLogLevel } from "effect/References";
 import * as Schedule from "effect/Schedule";
-import { railwayApi } from "./limit.ts";
-import { suitePartition } from "./suiteProject.ts";
+import { makeRailwayPartitionTest } from "./railwayTest.ts";
+import { deleteServiceAndWait } from "./serviceQueries.ts";
+import { suiteProject } from "./suiteProject.ts";
 
-const { test } = Test.make({ limit: railwayApi, providers: Railway.providers() });
+const {
+  test,
+  partition: sharedPartition,
+  inPartition,
+} = makeRailwayPartitionTest({ providers: Railway.providers() }, "TcpProxy");
 
 const logLevel = Effect.provideService(MinimumLogLevel, process.env.DEBUG ? "Debug" : "Info");
 
@@ -38,6 +43,10 @@ const createService = Query.fn(
   }),
 );
 
+const createEmptyService = Query.fn((input: { projectId: string; environmentId: string }) => ({
+  id: RailwayApi.serviceCreate({ input }).id,
+}));
+
 const listLive = (environmentId: string, serviceId: string) =>
   readTcpProxies(environmentId, serviceId).pipe(
     Effect.map((items) =>
@@ -60,22 +69,26 @@ const waitUntilProxyGone = (environmentId: string, serviceId: string, id: string
     }),
   );
 
+// No stack destroy removes this out-of-band service, so the test's scope deletes it.
 const createTargetService = (projectId: string, environmentId: string) =>
-  createService({ projectId, environmentId, image: "redis:7-alpine" });
+  Effect.acquireRelease(
+    createService({ projectId, environmentId, image: "redis:7-alpine" }),
+    (service) => deleteServiceAndWait(service.id, environmentId).pipe(Effect.orDie),
+  );
 
-test.provider(
-  "create, update, and delete a tcp proxy",
+inPartition(
+  "create, redeploy, and delete a tcp proxy",
   (stack) =>
     Effect.gen(function* () {
       yield* stack.destroy();
 
-      const { project, environment } = yield* stack.deploy(suitePartition);
+      const { project, environment } = yield* sharedPartition;
 
       const service = yield* createTargetService(project.projectId, environment.environmentId);
 
       const created = yield* stack.deploy(
         Effect.gen(function* () {
-          const { project: site, environment } = yield* suitePartition;
+          const { project: site, environment } = yield* sharedPartition;
           const proxy = yield* Railway.TcpProxy("DbProxy", {
             service: { serviceId: service.id },
             environment,
@@ -94,6 +107,7 @@ test.provider(
       expect(created.proxy.applicationPort).toEqual(6379);
       expect(created.proxy.serviceId).toEqual(service.id);
       expect(created.proxy.environmentId).toEqual(environment.environmentId);
+      expect(created.proxy.syncStatus).toEqual("ACTIVE");
 
       const listed = yield* listLive(environment.environmentId, service.id);
       const fetched = listed.find((proxy) => proxy.id === created.proxy.id);
@@ -101,10 +115,11 @@ test.provider(
       expect(fetched?.domain).toEqual(created.proxy.domain);
       expect(fetched?.proxyPort).toEqual(created.proxy.proxyPort);
       expect(fetched?.applicationPort).toEqual(6379);
+      expect(fetched?.syncStatus).toEqual("ACTIVE");
 
-      const updated = yield* stack.deploy(
+      const redeployed = yield* stack.deploy(
         Effect.gen(function* () {
-          const { project: site, environment } = yield* suitePartition;
+          const { project: site, environment } = yield* sharedPartition;
           const proxy = yield* Railway.TcpProxy("DbProxy", {
             service: { serviceId: service.id },
             environment,
@@ -114,11 +129,11 @@ test.provider(
         }),
       );
 
-      expect(updated.proxy.id).toEqual(created.proxy.id);
-      expect(updated.proxy.domain).toEqual(created.proxy.domain);
-      expect(updated.proxy.proxyPort).toEqual(created.proxy.proxyPort);
-      expect(updated.proxy.applicationPort).toEqual(6379);
-      expect(updated.project.projectId).toEqual(project.projectId);
+      expect(redeployed.proxy.id).toEqual(created.proxy.id);
+      expect(redeployed.proxy.domain).toEqual(created.proxy.domain);
+      expect(redeployed.proxy.proxyPort).toEqual(created.proxy.proxyPort);
+      expect(redeployed.proxy.applicationPort).toEqual(6379);
+      expect(redeployed.project.projectId).toEqual(project.projectId);
 
       yield* stack.destroy();
 
@@ -128,7 +143,7 @@ test.provider(
         created.proxy.id,
       );
       expect(proxyGone).toEqual("gone");
-    }).pipe(logLevel),
+    }).pipe(Effect.scoped, logLevel),
   {
     tags: [
       "provider:railway",
@@ -141,19 +156,81 @@ test.provider(
   },
 );
 
-test.provider(
-  "replace when applicationPort changes",
+const deleteTcpProxy = Query.fn((id: string) => RailwayApi.tcpProxyDelete({ id }));
+
+const deleteTcpProxyChecked = (id: string) =>
+  deleteTcpProxy(id).pipe(
+    Effect.retry({
+      while: (e) => e._tag === "RailwayOperationInProgress",
+      schedule: Schedule.spaced("3 seconds"),
+      times: 10,
+    }),
+    Effect.catchTag("RailwayNotFound", () => Effect.void),
+  );
+
+inPartition(
+  "a redeploy straight after an out-of-band delete makes a new proxy on the same port",
   (stack) =>
     Effect.gen(function* () {
       yield* stack.destroy();
 
-      const { project, environment } = yield* stack.deploy(suitePartition);
+      const { project, environment } = yield* sharedPartition;
+      const service = yield* createTargetService(project.projectId, environment.environmentId);
+
+      const program = Effect.gen(function* () {
+        const { environment } = yield* sharedPartition;
+        const proxy = yield* Railway.TcpProxy("DbProxy", {
+          service: { serviceId: service.id },
+          environment,
+          applicationPort: 6379,
+        });
+        return { environment, proxy };
+      });
+
+      const created = yield* stack.deploy(program);
+      yield* deleteTcpProxyChecked(created.proxy.id);
+
+      const redeployed = yield* stack.deploy(program, { force: true });
+      expect(redeployed.proxy.id).not.toEqual(created.proxy.id);
+      expect(redeployed.proxy.applicationPort).toEqual(6379);
+      expect(redeployed.proxy.syncStatus).toEqual("ACTIVE");
+
+      const listed = yield* listLive(environment.environmentId, service.id);
+      expect(listed.find((proxy) => proxy.id === redeployed.proxy.id)?.syncStatus).toEqual(
+        "ACTIVE",
+      );
+
+      yield* deleteTcpProxyChecked(redeployed.proxy.id);
+      expect(
+        yield* waitUntilProxyGone(environment.environmentId, service.id, redeployed.proxy.id),
+      ).toEqual("gone");
+
+      yield* stack.destroy();
+    }).pipe(Effect.scoped, logLevel),
+  {
+    tags: [
+      "provider:railway",
+      "provider:railway:projectenvironment",
+      "provider:railway:tcpproxy",
+      "live",
+    ],
+    timeout: 120_000,
+  },
+);
+
+inPartition(
+  "replace when applicationPort or the target service changes",
+  (stack) =>
+    Effect.gen(function* () {
+      yield* stack.destroy();
+
+      const { project, environment } = yield* sharedPartition;
 
       const service = yield* createTargetService(project.projectId, environment.environmentId);
 
       const created = yield* stack.deploy(
         Effect.gen(function* () {
-          const { project: site, environment } = yield* suitePartition;
+          const { project: site, environment } = yield* sharedPartition;
           const proxy = yield* Railway.TcpProxy("DbProxy", {
             postgres: { serviceId: service.id },
             environment,
@@ -165,7 +242,7 @@ test.provider(
 
       const replaced = yield* stack.deploy(
         Effect.gen(function* () {
-          const { project: site, environment } = yield* suitePartition;
+          const { project: site, environment } = yield* sharedPartition;
           const proxy = yield* Railway.TcpProxy("DbProxy", {
             postgres: { serviceId: service.id },
             environment,
@@ -184,16 +261,211 @@ test.provider(
       const next = listed.find((proxy) => proxy.id === replaced.proxy.id);
       expect(next).toBeDefined();
       expect(next?.applicationPort).toEqual(5432);
-      expect(listed.some((proxy) => proxy.id === created.proxy.id)).toEqual(false);
+      // The replaced 6379 proxy was deleted, leaving only the new 5432 proxy.
+      expect(listed.map((proxy) => proxy.id)).toEqual([replaced.proxy.id]);
+
+      const other = yield* Effect.acquireRelease(
+        createEmptyService({
+          projectId: project.projectId,
+          environmentId: environment.environmentId,
+        }),
+        (service) => deleteServiceAndWait(service.id, environment.environmentId).pipe(Effect.orDie),
+      );
+      const moved = yield* stack.deploy(
+        Effect.gen(function* () {
+          const { environment } = yield* sharedPartition;
+          const proxy = yield* Railway.TcpProxy("DbProxy", {
+            postgres: { serviceId: other.id },
+            environment,
+            applicationPort: 5432,
+          });
+          return { proxy };
+        }),
+      );
+      expect(moved.proxy.id).not.toEqual(replaced.proxy.id);
+      expect(moved.proxy.serviceId).toEqual(other.id);
+      expect(
+        yield* waitUntilProxyGone(environment.environmentId, service.id, replaced.proxy.id),
+      ).toEqual("gone");
 
       yield* stack.destroy();
 
-      const proxyGone = yield* waitUntilProxyGone(
-        environment.environmentId,
-        service.id,
-        replaced.proxy.id,
+      expect(
+        yield* waitUntilProxyGone(environment.environmentId, other.id, moved.proxy.id),
+      ).toEqual("gone");
+    }).pipe(Effect.scoped, logLevel),
+  {
+    tags: [
+      "provider:railway",
+      "provider:railway:project",
+      "provider:railway:projectenvironment",
+      "provider:railway:tcpproxy",
+      "live",
+    ],
+    timeout: 120_000,
+  },
+);
+
+test.provider(
+  "a tcp proxy declared with Effect-valued service and environment deploys",
+  (stack) =>
+    Effect.gen(function* () {
+      yield* stack.destroy();
+
+      const project = yield* stack.deploy(suiteProject);
+      const service = yield* Effect.acquireRelease(
+        createEmptyService({ projectId: project.projectId, environmentId: project.environmentId }),
+        (service) => deleteServiceAndWait(service.id, project.environmentId).pipe(Effect.orDie),
       );
-      expect(proxyGone).toEqual("gone");
+
+      const proxy = yield* stack.deploy(
+        Railway.TcpProxy("ModuleProxy", {
+          service: Effect.succeed({ serviceId: service.id }),
+          environment: suiteProject,
+          applicationPort: 6379,
+        }),
+      );
+      expect(proxy.serviceId).toEqual(service.id);
+      expect(proxy.environmentId).toEqual(project.environmentId);
+      const listed = yield* listLive(project.environmentId, service.id);
+      expect(listed.map((item) => item.id)).toEqual([proxy.id]);
+
+      yield* stack.destroy();
+      expect(yield* waitUntilProxyGone(project.environmentId, service.id, proxy.id)).toEqual(
+        "gone",
+      );
+    }).pipe(Effect.scoped, logLevel),
+  {
+    tags: [
+      "provider:railway",
+      "provider:railway:project",
+      "provider:railway:service",
+      "provider:railway:tcpproxy",
+      "live",
+    ],
+    timeout: 90_000,
+    exclusive: "railway:suite-primary",
+  },
+);
+
+test.provider(
+  "a tcp proxy on port 0 or with two targets is refused before anything is written",
+  (stack) =>
+    Effect.gen(function* () {
+      yield* stack.destroy();
+
+      const project = yield* stack.deploy(suiteProject);
+      const service = yield* Effect.acquireRelease(
+        createEmptyService({ projectId: project.projectId, environmentId: project.environmentId }),
+        (service) => deleteServiceAndWait(service.id, project.environmentId).pipe(Effect.orDie),
+      );
+
+      const refused = yield* stack
+        .deploy(
+          Railway.TcpProxy("Refused", {
+            service: { serviceId: service.id },
+            environment: project,
+            applicationPort: 0,
+          }),
+        )
+        .pipe(Effect.flip);
+      expect(refused).toMatchObject({ _tag: "Railway.TcpProxyInvalidPort", applicationPort: 0 });
+      expect(refused.message).toContain("needs an application port from 1 to 65535, got 0");
+      expect(yield* listLive(project.environmentId, service.id)).toEqual([]);
+
+      const conflicting = yield* stack
+        .deploy(
+          Railway.TcpProxy("Refused", {
+            service: { serviceId: service.id },
+            postgres: { serviceId: service.id },
+            environment: project,
+            applicationPort: 6379,
+          }),
+        )
+        .pipe(Effect.flip);
+      expect(conflicting).toMatchObject({
+        _tag: "Railway.TcpProxyTargetConflict",
+        targets: ["service", "postgres"],
+      });
+      expect(yield* listLive(project.environmentId, service.id)).toEqual([]);
+
+      yield* stack.destroy();
+    }).pipe(Effect.scoped, logLevel),
+  {
+    tags: [
+      "provider:railway",
+      "provider:railway:project",
+      "provider:railway:service",
+      "provider:railway:tcpproxy",
+      "live",
+    ],
+    timeout: 60_000,
+    exclusive: "railway:suite-primary",
+  },
+);
+
+const createProxyOutOfBand = Query.fn(
+  (environmentId: string, serviceId: string, applicationPort: number) => ({
+    id: RailwayApi.tcpProxyCreate({ input: { environmentId, serviceId, applicationPort } }).id,
+  }),
+);
+
+inPartition(
+  "a service with a proxy takes a second one on another port and refuses the same port",
+  (stack) =>
+    Effect.gen(function* () {
+      yield* stack.destroy();
+
+      const { project, environment } = yield* sharedPartition;
+      // Railway reported an environment deleted with a proxy in it as gone, then brought it back, so the proxy goes first.
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const service = yield* createTargetService(project.projectId, environment.environmentId);
+          const existing = yield* Effect.acquireRelease(
+            createProxyOutOfBand(environment.environmentId, service.id, 6379),
+            (proxy) => deleteTcpProxyChecked(proxy.id).pipe(Effect.orDie),
+          );
+
+          const second = yield* stack.deploy(
+            Effect.gen(function* () {
+              const { environment } = yield* sharedPartition;
+              return yield* Railway.TcpProxy("SecondProxy", {
+                service: { serviceId: service.id },
+                environment,
+                applicationPort: 8080,
+              });
+            }),
+          );
+          expect(second.applicationPort).toEqual(8080);
+          expect(second.id).not.toEqual(existing.id);
+
+          // On the same port, read finds the proxy without a recorded id and reports it as not ours.
+          const samePort = yield* stack
+            .deploy(
+              Effect.gen(function* () {
+                const { environment } = yield* sharedPartition;
+                return yield* Railway.TcpProxy("SamePortProxy", {
+                  service: { serviceId: service.id },
+                  environment,
+                  applicationPort: 6379,
+                });
+              }),
+            )
+            .pipe(Effect.flip);
+          expect(samePort).toBeInstanceOf(OwnedBySomeoneElse);
+
+          const both = yield* listLive(environment.environmentId, service.id);
+          expect(both.map((proxy) => proxy.id).sort()).toEqual([existing.id, second.id].sort());
+          expect(new Set(both.map((proxy) => proxy.proxyPort)).size).toEqual(2);
+
+          yield* stack.destroy();
+          yield* waitUntilProxyGone(environment.environmentId, service.id, second.id);
+          const listed = yield* listLive(environment.environmentId, service.id);
+          expect(listed.map((proxy) => proxy.id)).toEqual([existing.id]);
+        }),
+      );
+
+      yield* stack.destroy();
     }).pipe(logLevel),
   {
     tags: [

@@ -136,8 +136,8 @@ const proxy = yield* Railway.TcpProxy("CacheProxy", {
 });
 ```
 
-Pass a `Railway.Service` (or `{ serviceId }`) for any other
-container.
+Pass `service` for a `Railway.Service`, `Railway.MySQL`, `Railway.Mongo`,
+or a `{ serviceId }` stub.
 
 In-service bindings (`ConnectPostgres`, `ConnectMySQL`,
 `ConnectMongo`, `ReadWriteRedis`) always use the private
