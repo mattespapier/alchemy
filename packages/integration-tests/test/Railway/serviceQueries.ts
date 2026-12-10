@@ -3,6 +3,10 @@ import { Railway as RailwayApi } from "@distilled.cloud/railway";
 import * as Effect from "effect/Effect";
 import { reveal } from "../Utils/Reveal.ts";
 
+export const readServiceDeletedAt = Query.fn((id: string) => ({
+  deletedAt: RailwayApi.service({ id }).deletedAt,
+}));
+
 export const readService = Query.fn((id: string) => {
   const service = RailwayApi.service({ id });
   return {

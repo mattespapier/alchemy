@@ -5,7 +5,7 @@ import * as Stream from "effect/Stream";
 
 /** What a shared Partition holds, as one read of its config, live services, and sandboxes returns it. */
 export interface PartitionContents {
-  /** The environment's `config`: its service instances, volumes, buckets and shared variables. */
+  /** The environment's `config`: its service instances, volumes, buckets, groups, and shared variables. */
   readonly config: unknown;
   readonly sandboxes: ReadonlyArray<{ readonly id: string; readonly status: string }>;
   /**
@@ -25,7 +25,7 @@ const isDeletedEntry = (value: unknown) =>
 
 /**
  * What a case left in the file's shared Partition: each service instance,
- * volume, bucket and shared variable its config still lists, and each
+ * volume, bucket, group, and shared variable its config still lists, and each
  * sandbox not yet destroyed, as `kind id`. Entries Railway marks
  * `isDeleted` are gone, ghost service entries absent from `liveServiceIds`
  * are ignored, and `RAILWAY_*` variables are Railway's own. An empty list
@@ -41,6 +41,7 @@ export const partitionLeftovers = (
     ["services", "service"],
     ["volumes", "volume"],
     ["buckets", "bucket"],
+    ["groups", "group"],
   ] as const;
   for (const [key, kind] of kinds) {
     for (const [id, entry] of entries(config?.[key])) {

@@ -206,6 +206,10 @@ const backend = yield* Railway.Group("Backend", {
 });
 ```
 
+Removing the Group deletes it in its environment and in every forked
+environment that copied it. The members stay; only their group is
+cleared.
+
 ## What a deploy does
 
 For an image Service, Alchemy sets `source.image` and deploys with

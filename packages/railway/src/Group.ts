@@ -2,6 +2,7 @@ import { Query, type UnwrapPlan } from "@distilled.cloud/core/query";
 import {
   Railway,
   type Bucket as RailwayBucket,
+  type ChangeOperationResult,
   type Group as RailwayGroup,
   type Service as RailwayService,
   type VolumeInstance as RailwayVolumeInstance,
@@ -12,20 +13,38 @@ import * as Provider from "alchemy/Provider";
 import { Resource } from "alchemy/Resource";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Schedule from "effect/Schedule";
-import * as Stream from "effect/Stream";
 import {
-  environmentPatchCommit,
+  BATCH_PAGE,
+  environmentsPlan,
+  failNothingFound,
+  forEachEnvironment,
+  inOrder,
+  liveEnvironmentVolumes,
+  readsAgainSeparately,
+  waitForPatches,
   waitUntilDeleted,
+  wholeConnection,
   projectServices as fetchProjectServices,
   projectBuckets as fetchProjectBuckets,
   projectGroups as fetchProjectGroups,
-  environmentVolumes,
+  readConfigEtag,
+  placementChanged,
+  environmentIdOf,
+  environmentPatchCommit,
+  projectIdOf,
 } from "./GraphQL.ts";
+import { resolveRacedCreate } from "./internal/racedCreate.ts";
 import { createRailwayName, matchesAlchemyPhysicalName } from "./Metadata.ts";
-import { ownedProjects, type Project } from "./Project.ts";
+import {
+  listInOwnedProjects,
+  projectEnvironmentIds,
+  type Project,
+  type ProjectRef,
+} from "./Project.ts";
 import type { Providers } from "./Providers.ts";
-import { withEnvironmentConfigLock } from "./transient.ts";
+import { isOutcomeUnknown, withEnvironmentConfigLock } from "./transient.ts";
 
 const groupSelection = (group: Query<RailwayGroup>) => ({
   id: group.id,
@@ -48,7 +67,7 @@ const volumeSelection = (volume: Query<RailwayVolumeInstance>) => ({
   volumeId: volume.volumeId,
   deletedAt: volume.deletedAt,
   state: volume.state,
-  volume: { id: volume.volume.id },
+  volume: { id: volume.volume.id, name: volume.volume.name },
 });
 type ProjectResponseBucketsEdgesItemNode = UnwrapPlan<ReturnType<typeof bucketSelection>>;
 type ProjectResponseGroupsEdgesItemNode = UnwrapPlan<ReturnType<typeof groupSelection>>;
@@ -80,16 +99,55 @@ const readEnvironment = Query.fn((id: string, projectId: string) => {
   };
 });
 
-const canvasViewMergePreview = Query.fn(
-  (sourceEnvironmentId: string, targetEnvironmentId: string) => ({
-    mutations: Railway.canvasViewMergePreview({ sourceEnvironmentId, targetEnvironmentId })
-      .mutations,
+const readEnvironmentsBatch = Query.fn((ids: ReadonlyArray<string>, projectId: string) =>
+  environmentsPlan(ids, (id) => {
+    const environment = Railway.environment({ id, projectId });
+    return {
+      deletedAt: environment.deletedAt,
+      config: environment.config,
+      canvasGroupRefs: environment.canvasGroupRefs,
+    };
   }),
 );
 
-const canvasViewMerge = Query.fn((sourceEnvironmentId: string, targetEnvironmentId: string) =>
-  Railway.canvasViewMerge({ sourceEnvironmentId, targetEnvironmentId }),
+const environmentPreviewChangeSet = Query.fn((environmentId: string, input: unknown) => {
+  const preview = Railway.environmentPreviewChangeSet({ environmentId, input });
+  return { changeSet: preview.changeSet, diagnostics: preview.diagnostics };
+});
+
+const changeFields = <E>(change: Query<ChangeOperationResult, E>) => ({
+  kind: change.kind,
+  path: change.path,
+  summary: change.summary,
+  status: change.status,
+});
+
+const environmentApplyChangeSet = Query.fn(
+  (input: {
+    environmentId: string;
+    input: unknown;
+    commitMessage: string;
+    baseConfigEtag: string;
+  }) => {
+    const applied = Railway.environmentApplyChangeSet({ ...input, waitForCompletion: false });
+    return {
+      id: applied.id,
+      status: applied.status,
+      diagnostics: applied.diagnostics,
+      changes: applied.changes.pipe(Query.map(changeFields)),
+    };
+  },
 );
+
+const environmentChangeSetApply = Query.fn((environmentId: string, id: string) => {
+  const applied = Railway.environmentChangeSetApply({ environmentId, id });
+  return {
+    id: applied.id,
+    status: applied.status,
+    diagnostics: applied.diagnostics,
+    changes: applied.changes.pipe(Query.map(changeFields)),
+  };
+});
 
 /**
  * A resource-valued prop: the resource itself, or an Effect that produces
@@ -113,18 +171,21 @@ export type GroupMember = {
   readonly serviceId?: string;
   readonly volumeId?: string;
   readonly bucketId?: string;
+  readonly mountPath?: string;
 };
 
 export interface GroupProps {
   /**
    * Parent Railway Project. Changing it replaces the Group.
+   * Also accepts a {@link ProjectRef} (`{ projectId, environmentId }`) for a
+   * project made outside this stack.
    */
-  project: Ref<Project>;
+  project: Ref<Project | ProjectRef>;
   /**
    * Environment whose canvas this group lives on. Accepts a
    * `Railway.Project` (primary environment), a `Railway.Environment`, or
-   * `{ environmentId }`. Defaults to the project's primary environment.
-   * Changing it replaces the Group.
+   * `{ environmentId }`. Defaults to the project's primary environment, or the
+   * supplied `ProjectRef.environmentId`. Changing it replaces the Group.
    */
   environment?: Ref<GroupEnvironment>;
   /**
@@ -134,22 +195,18 @@ export interface GroupProps {
   name?: string;
   /**
    * Members to place in the group — services, databases, volumes, and
-   * buckets. Service membership is persisted as `groupId`; volume ids
-   * are observed from `canvasGroupRefs`; bucket ids from `Bucket.groupId`.
+   * buckets.
    */
   resources: ReadonlyArray<Ref<GroupMember>>;
-  /**
-   * Optional canvas color. Updates in place.
-   */
+  /** Canvas color. When unset, the current color is kept. */
   color?: string;
-  /**
-   * Optional canvas icon. Updates in place.
-   */
+  /** Canvas icon. When unset, the current icon is kept. */
   icon?: string;
   /**
-   * Whether the group is collapsed on the canvas.
+   * Whether the group is collapsed on the canvas. When unset, the current state
+   * is kept.
    *
-   * @default false
+   * @default false on create
    */
   collapsed?: boolean;
 }
@@ -190,7 +247,7 @@ const resolveGroupProps = (
     const resolved = Effect.isEffect(props) ? yield* props : props;
     if (globalThis.__ALCHEMY_RUNTIME__) return resolved;
     const project = Effect.isEffect(resolved.project)
-      ? yield* resolved.project as Effect.Effect<Project, never, Providers>
+      ? yield* resolved.project as Effect.Effect<Project | ProjectRef, never, Providers>
       : resolved.project;
     const environment =
       resolved.environment === undefined
@@ -212,13 +269,9 @@ const GroupResource = Resource<Group>("Railway.Group");
  * A Railway.Group organizes services, databases, volumes, and buckets on
  * the project canvas. IaC parity with `group("Backend", [api, worker, db])`.
  *
- * Groups have no dedicated create/delete mutation. Alchemy writes
- * `EnvironmentConfig.groups` (and `services[id].groupId`) via
- * `environmentPatchCommit`, matching Railway's own IaC compiler. Volume
- * membership is observed from `environment.canvasGroupRefs`. When Railway
- * does not persist a first-class Group id, the resource still records
- * member service/volume/bucket ids. `canvasViewMerge` /
- * `canvasViewMergePreview` copy canvas layout between environments.
+ * A create Railway does not confirm fails with `GroupNotCreated`. A
+ * membership change whose members Railway drops, such as a resource missing
+ * from the environment, fails with `GroupMembersNotApplied`.
  *
  * @see https://docs.railway.com/infrastructure-as-code/reference
  *
@@ -267,8 +320,8 @@ const GroupResource = Resource<Group>("Railway.Group");
  * :::
  *
  * ### Databases, volumes, and buckets
- * Postgres/Redis/MySQL/Mongo group as services (`serviceId`). Volumes and
- * buckets are accepted as members (`volumeId` / `bucketId`).
+ * Databases group as services. A Volume groups by itself, not with the
+ * Service it is mounted on.
  *
  * **Example:** Group a database and API
  * ```typescript
@@ -278,6 +331,23 @@ const GroupResource = Resource<Group>("Railway.Group");
  *   resources: [api, db],
  * });
  * ```
+ *
+ * **Example:** Group a Volume
+ * ```typescript
+ * const data = yield* Railway.Volume("Data", {
+ *   project: site,
+ *   service: api,
+ *   mountPath: "/data",
+ * });
+ * const storage = yield* Railway.Group("Storage", {
+ *   project: site,
+ *   resources: [data],
+ * });
+ * ```
+ *
+ * ### Removing a Group <!-- api-prose -->
+ * Removing a Group deletes it in its environment and in every fork that
+ * copied it. Its members stay.
  *
  * ### Module-scope declarations
  * Declare the Project once. Pass it into every child. Resource-valued
@@ -316,10 +386,52 @@ export class GroupEnvironmentRequired extends Data.TaggedError("Railway.GroupEnv
   message: string;
 }> {}
 
-class GroupPending extends Data.TaggedError("Railway.GroupPending")<{
+export class GroupNotCreated extends Data.TaggedError("Railway.GroupNotCreated")<{
+  groupName: string;
+  environmentId: string;
+  diagnostics: unknown;
+}> {
+  override get message(): string {
+    const detail =
+      Array.isArray(this.diagnostics) && this.diagnostics.length > 0
+        ? `: ${JSON.stringify(this.diagnostics)}`
+        : "";
+    return `Railway did not create a group named "${this.groupName}" in environment ${this.environmentId}${detail}.`;
+  }
+}
+
+export class GroupMembersNotApplied extends Data.TaggedError("Railway.GroupMembersNotApplied")<{
   groupId: string;
-  state: string;
-}> {}
+  environmentId: string;
+  missing: readonly string[];
+  extra: readonly string[];
+  diagnostics?: unknown;
+  /**
+   * The service and bucket ids each Railway read lists in the group, to show
+   * which read lags.
+   */
+  sources?: {
+    readonly config: readonly string[];
+    readonly project: readonly string[];
+    readonly canvas: readonly string[];
+  };
+}> {
+  override get message(): string {
+    const parts = [
+      ...(this.missing.length > 0 ? [`missing ${this.missing.join(", ")}`] : []),
+      ...(this.extra.length > 0 ? [`unexpected ${this.extra.join(", ")}`] : []),
+      ...(Array.isArray(this.diagnostics) && this.diagnostics.length > 0
+        ? [`Railway said ${JSON.stringify(this.diagnostics)}`]
+        : []),
+      ...(this.sources !== undefined
+        ? [
+            `listed by config [${this.sources.config.join(", ")}], project [${this.sources.project.join(", ")}], canvas [${this.sources.canvas.join(", ")}]`,
+          ]
+        : []),
+    ];
+    return `Railway accepted the membership change for group ${this.groupId} in environment ${this.environmentId}, but its members do not match (${parts.join("; ")}). Check that every resource exists in that environment.`;
+  }
+}
 
 type GroupConfig = {
   name?: string | null;
@@ -327,7 +439,6 @@ type GroupConfig = {
   icon?: string | null;
   isCollapsed?: boolean | null;
   isDeleted?: boolean | null;
-  isCreated?: boolean | null;
   groupId?: string | null;
 };
 
@@ -347,23 +458,18 @@ type CloudGroup = {
   color: string | undefined;
   icon: string | undefined;
   collapsed: boolean;
+  config?:
+    | {
+        readonly name: string | undefined;
+        readonly color: string | undefined;
+        readonly icon: string | undefined;
+        readonly collapsed: boolean;
+      }
+    | undefined;
   serviceIds: string[];
   volumeIds: string[];
   bucketIds: string[];
-};
-
-const projectIdOf = (value: unknown): string | undefined => {
-  if (value === null || typeof value !== "object") return undefined;
-  const rec = value as { projectId?: unknown };
-  return typeof rec.projectId === "string" && rec.projectId.length > 0 ? rec.projectId : undefined;
-};
-
-const environmentIdOf = (value: unknown): string | undefined => {
-  if (value === null || typeof value !== "object") return undefined;
-  const rec = value as { environmentId?: unknown };
-  return typeof rec.environmentId === "string" && rec.environmentId.length > 0
-    ? rec.environmentId
-    : undefined;
+  readonly observation?: Observation | undefined;
 };
 
 const uniqueSorted = (ids: readonly string[]): string[] =>
@@ -380,14 +486,17 @@ const classifyMember = (
   | { kind: "bucket"; id: string }
   | undefined => {
   if (member == null) return undefined;
+  const hasVolume = typeof member.volumeId === "string" && member.volumeId.length > 0;
+  const hasService = typeof member.serviceId === "string" && member.serviceId.length > 0;
+  // A database reports its volume but no mount path, and groups as its Service.
+  if (hasVolume && (typeof member.mountPath === "string" || !hasService)) {
+    return { kind: "volume", id: member.volumeId! };
+  }
   if (typeof member.serviceId === "string" && member.serviceId.length > 0) {
     return { kind: "service", id: member.serviceId };
   }
   if (typeof member.bucketId === "string" && member.bucketId.length > 0) {
     return { kind: "bucket", id: member.bucketId };
-  }
-  if (typeof member.volumeId === "string" && member.volumeId.length > 0) {
-    return { kind: "volume", id: member.volumeId };
   }
   return undefined;
 };
@@ -541,7 +650,7 @@ const resolveName = (id: string, name: string | undefined, existing?: string) =>
     return yield* createRailwayName(id);
   });
 
-const getProject = (projectId: string) =>
+const getProjectSeparately = (projectId: string) =>
   Effect.gen(function* () {
     const project = yield* readProjectDeletedAt(projectId);
     const services = yield* fetchProjectServices(projectId, serviceSelection);
@@ -555,41 +664,128 @@ const getProject = (projectId: string) =>
     ),
   );
 
-const getEnvironment = (environmentId: string, projectId: string) =>
+const getEnvironmentSeparately = (environmentId: string, projectId: string) =>
   Effect.gen(function* () {
     const environment = yield* readEnvironment(environmentId, projectId);
-    const volumes = yield* environmentVolumes(environmentId, projectId, volumeSelection);
+    const volumes =
+      environment.deletedAt !== null
+        ? []
+        : yield* liveEnvironmentVolumes(environmentId, projectId, volumeSelection);
     return { ...environment, volumeInstances: volumes } satisfies EnvironmentResponse;
   }).pipe(Effect.catchTag("RailwayNotFound", () => Effect.undefined));
 
-const _getEnvironmentConfig = (environmentId: string, projectId: string) =>
-  getEnvironment(environmentId, projectId).pipe(
-    Effect.map((env) =>
-      env === undefined ? ({} as EnvironmentConfigShape) : parseEnvironmentConfig(env.config),
+const environmentPlan = (environmentId: string, projectId: string) => {
+  const environment = Railway.environment({ id: environmentId, projectId });
+  return {
+    deletedAt: environment.deletedAt,
+    config: environment.config,
+    canvasGroupRefs: environment.canvasGroupRefs,
+    volumeInstances: environment
+      .volumeInstances({ first: BATCH_PAGE })
+      .pipe(Query.map(volumeSelection)),
+  };
+};
+
+const projectPlan = (projectId: string) => {
+  const project = Railway.project({ id: projectId });
+  return {
+    deletedAt: project.deletedAt,
+    services: project.services({ first: BATCH_PAGE }).pipe(Query.map(serviceSelection)),
+    buckets: project.buckets({ first: BATCH_PAGE }).pipe(Query.map(bucketSelection)),
+    groups: project.groups({ first: BATCH_PAGE }).pipe(Query.map(groupSelection)),
+  };
+};
+
+const readEnvironmentBatch = Query.fn(environmentPlan);
+const readFullEnvironmentsBatch = Query.fn((ids: ReadonlyArray<string>, projectId: string) =>
+  environmentsPlan(ids, (id) => environmentPlan(id, projectId)),
+);
+const readProjectBatch = Query.fn(projectPlan);
+const readObservationBatch = Query.fn((environmentId: string, projectId: string) => ({
+  environment: environmentPlan(environmentId, projectId),
+  project: projectPlan(projectId),
+}));
+
+const completeEnvironment = (
+  environmentId: string,
+  projectId: string,
+  read: UnwrapPlan<ReturnType<typeof environmentPlan>>,
+) =>
+  Effect.gen(function* () {
+    const volumeInstances =
+      read.deletedAt !== null
+        ? []
+        : yield* wholeConnection(
+            read.volumeInstances,
+            liveEnvironmentVolumes(environmentId, projectId, volumeSelection),
+          );
+    return {
+      deletedAt: read.deletedAt,
+      config: read.config,
+      canvasGroupRefs: read.canvasGroupRefs,
+      volumeInstances,
+    } satisfies EnvironmentResponse;
+  });
+
+const completeProject = (projectId: string, read: UnwrapPlan<ReturnType<typeof projectPlan>>) =>
+  Effect.gen(function* () {
+    if (read.deletedAt != null) return undefined;
+    const services = yield* wholeConnection(
+      read.services,
+      fetchProjectServices(projectId, serviceSelection),
+    );
+    const buckets = yield* wholeConnection(
+      read.buckets,
+      fetchProjectBuckets(projectId, bucketSelection),
+    );
+    const groups = yield* wholeConnection(
+      read.groups,
+      fetchProjectGroups(projectId, groupSelection),
+    );
+    return { deletedAt: read.deletedAt, services, buckets, groups } satisfies ProjectResponse;
+  });
+
+// A batch fails as a whole, so read again separately to attribute the error.
+const getProject = (projectId: string) =>
+  readProjectBatch(projectId).pipe(
+    Effect.flatMap((read) => completeProject(projectId, read)),
+    Effect.catchIf(readsAgainSeparately, () => getProjectSeparately(projectId)),
+  );
+
+const getEnvironment = (environmentId: string, projectId: string) =>
+  readEnvironmentBatch(environmentId, projectId).pipe(
+    Effect.flatMap((read) => completeEnvironment(environmentId, projectId, read)),
+    Effect.catchIf(readsAgainSeparately, () => getEnvironmentSeparately(environmentId, projectId)),
+  );
+
+type Observation = {
+  readonly env: EnvironmentResponse | undefined;
+  readonly project: ProjectResponse | undefined;
+};
+
+const getObservation = (environmentId: string, projectId: string) =>
+  readObservationBatch(environmentId, projectId).pipe(
+    Effect.flatMap((read) =>
+      Effect.gen(function* () {
+        const env = yield* completeEnvironment(environmentId, projectId, read.environment);
+        if (env.deletedAt != null) return { env, project: undefined } satisfies Observation;
+        const project = yield* completeProject(projectId, read.project);
+        return { env, project } satisfies Observation;
+      }),
+    ),
+    Effect.catchIf(readsAgainSeparately, () =>
+      Effect.gen(function* () {
+        const env = yield* getEnvironment(environmentId, projectId);
+        if (env === undefined || env.deletedAt != null) {
+          return { env, project: undefined } satisfies Observation;
+        }
+        const project = yield* getProject(projectId);
+        return { env, project } satisfies Observation;
+      }),
     ),
   );
 
-const _listEnvironmentIds = (project: { projectId: string; environmentId: string }) =>
-  Query.items(
-    Railway.environments({ projectId: project.projectId, first: 50 }).pipe(
-      Query.map((env) => ({ id: env.id, deletedAt: env.deletedAt })),
-    ),
-  ).pipe(
-    Stream.filter((env) => env.deletedAt == null),
-    Stream.map((env) => env.id),
-    Stream.runCollect,
-    Effect.map((ids) => {
-      const set = new Set(Array.from(ids));
-      if (project.environmentId.length > 0) {
-        set.add(project.environmentId);
-      }
-      return Array.from(set);
-    }),
-    Effect.catchTag("RailwayNotFound", () =>
-      Effect.succeed(project.environmentId.length > 0 ? [project.environmentId] : []),
-    ),
-  );
-
+// Grouping only arranges the canvas, so it must not redeploy the members.
 const commitPatch = (input: {
   environmentId: string;
   commitMessage: string;
@@ -601,24 +797,8 @@ const commitPatch = (input: {
       environmentId: input.environmentId,
       commitMessage: input.commitMessage,
       patch: input.patch,
+      skipDeploys: true,
     }),
-  ).pipe(
-    Effect.catchTag(["RailwayValidationError", "RailwayInternalError"], () => Effect.succeed("")),
-  );
-
-const previewCanvas = (environmentId: string) =>
-  canvasViewMergePreview(environmentId, environmentId).pipe(
-    Effect.catchTag(
-      ["RailwayNotFound", "RailwayValidationError", "RailwayInternalError"],
-      () => Effect.undefined,
-    ),
-  );
-
-const mergeCanvas = (sourceEnvironmentId: string, targetEnvironmentId: string) =>
-  canvasViewMerge(sourceEnvironmentId, targetEnvironmentId).pipe(
-    Effect.catchTag(["RailwayNotFound", "RailwayValidationError", "RailwayInternalError"], () =>
-      Effect.succeed(false),
-    ),
   );
 
 const projectGroups = (project: ProjectResponse | undefined) => project?.groups ?? [];
@@ -632,8 +812,7 @@ const matchProjectGroup = (
   match: { groupId?: string; name?: string },
 ) => {
   if (match.groupId !== undefined && match.groupId.length > 0) {
-    const byId = groups.find((group) => group.id === match.groupId);
-    if (byId !== undefined) return byId;
+    return groups.find((group) => group.id === match.groupId);
   }
   if (match.name !== undefined && match.name.length > 0) {
     return groups.find((group) => group.name === match.name);
@@ -649,7 +828,7 @@ const matchConfigGroup = (
   if (groups === undefined || groups === null) return undefined;
   if (match.groupId !== undefined && match.groupId.length > 0) {
     const row = groupRow(config, match.groupId);
-    if (row !== undefined) return { groupId: match.groupId, row };
+    return row !== undefined ? { groupId: match.groupId, row } : undefined;
   }
   if (match.name !== undefined && match.name.length > 0) {
     for (const [groupId, row] of Object.entries(groups)) {
@@ -660,23 +839,14 @@ const matchConfigGroup = (
   return undefined;
 };
 
-const observe = Effect.fn(function* (input: {
-  projectId: string;
-  environmentId: string;
-  groupId?: string;
-  name?: string;
+const groupMembers = (input: {
+  env: EnvironmentResponse;
+  config: EnvironmentConfigShape;
+  project: ProjectResponse | undefined;
+  groupId: string;
   volumeIds?: readonly string[];
-}) {
-  const env = yield* getEnvironment(input.environmentId, input.projectId);
-  if (env === undefined || env.deletedAt != null) return undefined;
-  const config = parseEnvironmentConfig(env.config);
-  const project = yield* getProject(input.projectId);
-  const fromConfig = matchConfigGroup(config, input);
-  const fromProject = matchProjectGroup(projectGroups(project), input);
-  const groupId = fromConfig?.groupId ?? fromProject?.id ?? input.groupId;
-  if (groupId === undefined || groupId.length === 0) return undefined;
-
-  const row = fromConfig?.row;
+}) => {
+  const { env, config, project, groupId } = input;
   const canvasRefs = parseCanvasGroupRefs(env.canvasGroupRefs);
   const fromCanvas = idsForGroup(canvasRefs, groupId);
   const knownServices = projectServices(project);
@@ -684,23 +854,46 @@ const observe = Effect.fn(function* (input: {
   const knownVolumeIds = new Set([...volumeIdsOf(env), ...(input.volumeIds ?? [])]);
   const knownServiceIds = new Set(knownServices.map((service) => service.id));
   const knownBucketIds = new Set(knownBuckets.map((bucket) => bucket.id));
-
-  const serviceIds = uniqueSorted([
-    ...servicesForGroup(config, groupId),
-    ...liveServicesForGroup(knownServices, groupId),
-    ...fromCanvas.filter((id) => knownServiceIds.has(id)),
-  ]);
-  const bucketIds = uniqueSorted([
-    ...bucketsForGroup(config, groupId),
-    ...liveBucketsForGroup(knownBuckets, groupId),
-    ...fromCanvas.filter((id) => knownBucketIds.has(id)),
-  ]);
-  const volumeIds = uniqueSorted([
-    ...(input.volumeIds ?? []).filter((id) => canvasRefs[id] === groupId),
-    ...fromCanvas.filter(
-      (id) => knownVolumeIds.has(id) || (!knownServiceIds.has(id) && !knownBucketIds.has(id)),
+  return {
+    serviceIds: uniqueSorted([
+      ...servicesForGroup(config, groupId),
+      ...liveServicesForGroup(knownServices, groupId),
+    ]),
+    bucketIds: uniqueSorted([
+      ...bucketsForGroup(config, groupId),
+      ...liveBucketsForGroup(knownBuckets, groupId),
+    ]),
+    volumeIds: uniqueSorted(
+      fromCanvas.filter(
+        (id) => knownVolumeIds.has(id) || (!knownServiceIds.has(id) && !knownBucketIds.has(id)),
+      ),
     ),
-  ]);
+  };
+};
+
+const observe = Effect.fn(function* (input: {
+  projectId: string;
+  environmentId: string;
+  groupId?: string;
+  name?: string;
+  volumeIds?: readonly string[];
+}) {
+  const { env, project } = yield* getObservation(input.environmentId, input.projectId);
+  if (env === undefined || env.deletedAt != null) return undefined;
+  const config = parseEnvironmentConfig(env.config);
+  const fromConfig = matchConfigGroup(config, input);
+  const fromProject = matchProjectGroup(projectGroups(project), input);
+  const groupId = fromConfig?.groupId ?? fromProject?.id ?? input.groupId;
+  if (groupId === undefined || groupId.length === 0) return undefined;
+
+  const row = fromConfig?.row;
+  const { serviceIds, bucketIds, volumeIds } = groupMembers({
+    env,
+    config,
+    project,
+    groupId,
+    volumeIds: input.volumeIds,
+  });
 
   const name = optionalString(row?.name ?? fromProject?.name) ?? input.name ?? "";
   if (fromConfig === undefined && fromProject === undefined) {
@@ -715,54 +908,85 @@ const observe = Effect.fn(function* (input: {
     color: optionalString(row?.color ?? fromProject?.color),
     icon: optionalString(row?.icon ?? fromProject?.icon),
     collapsed: (row?.isCollapsed ?? fromProject?.isCollapsed) === true,
+    config:
+      row === undefined
+        ? undefined
+        : {
+            name: optionalString(row.name),
+            color: optionalString(row.color),
+            icon: optionalString(row.icon),
+            collapsed: row.isCollapsed === true,
+          },
     serviceIds,
     volumeIds,
     bucketIds,
-  } satisfies CloudGroup;
+    observation: { env, project } satisfies Observation,
+  } satisfies CloudGroup & { readonly observation: Observation };
 });
+
+const memberSourcesFromObservation = ({ env, project }: Observation, groupId: string) => {
+  if (env === undefined) return undefined;
+  const config = parseEnvironmentConfig(env.config);
+  return {
+    config: uniqueSorted([
+      ...servicesForGroup(config, groupId),
+      ...bucketsForGroup(config, groupId),
+    ]),
+    project: uniqueSorted([
+      ...liveServicesForGroup(projectServices(project), groupId),
+      ...liveBucketsForGroup(projectBuckets(project), groupId),
+    ]),
+    canvas: idsForGroup(parseCanvasGroupRefs(env.canvasGroupRefs), groupId),
+  };
+};
+
+const memberSources = (
+  environmentId: string,
+  projectId: string,
+  groupId: string,
+  known?: Observation,
+) =>
+  known !== undefined
+    ? Effect.succeed(memberSourcesFromObservation(known, groupId))
+    : getObservation(environmentId, projectId).pipe(
+        Effect.map((observation) => memberSourcesFromObservation(observation, groupId)),
+        Effect.catchTag("RailwayNotFound", () => Effect.undefined),
+      );
 
 const waitUntilPresent = (input: {
   projectId: string;
   environmentId: string;
-  groupId: string;
   name: string;
+  color?: string;
   volumeIds?: readonly string[];
 }) =>
   observe({
     projectId: input.projectId,
     environmentId: input.environmentId,
-    groupId: input.groupId,
     name: input.name,
     volumeIds: input.volumeIds,
   }).pipe(
-    Effect.flatMap((group) => {
-      if (group === undefined) {
-        return Effect.fail(new GroupPending({ groupId: input.groupId, state: "creating" }));
-      }
-      return Effect.succeed(group);
+    Effect.repeat({
+      until: (group) =>
+        group !== undefined &&
+        group.config !== undefined &&
+        group.config.name === input.name &&
+        group.config.color === optionalString(input.color) &&
+        group.config.collapsed === false,
+      times: 8,
+      schedule: Schedule.spaced("2 seconds"),
     }),
-    Effect.retry({
-      while: (e) => e._tag === "Railway.GroupPending",
-      times: 4,
-      schedule: Schedule.spaced("1 second"),
-    }),
-    Effect.catchTag("Railway.GroupPending", () =>
-      observe({
-        projectId: input.projectId,
-        environmentId: input.environmentId,
-        groupId: input.groupId,
-        name: input.name,
-        volumeIds: input.volumeIds,
-      }),
-    ),
   );
 
-const waitUntilGone = (input: {
-  projectId: string;
-  environmentId: string;
-  groupId: string;
-  name: string;
-}) =>
+const waitUntilGone = (
+  input: {
+    projectId: string;
+    environmentId: string;
+    groupId: string;
+    name: string;
+  },
+  times: 4 | 8 = 8,
+) =>
   waitUntilDeleted(
     "Group",
     input.groupId,
@@ -772,8 +996,164 @@ const waitUntilGone = (input: {
       groupId: input.groupId,
       name: input.name,
     }).pipe(Effect.map((group) => group === undefined)),
-    4,
+    times,
   );
+
+const applyChangeSet = <E extends { readonly _tag: string } = never, R = never>(input: {
+  environmentId: string;
+  changes: ReadonlyArray<Record<string, unknown>>;
+  commitMessage: string;
+  idempotent?: boolean;
+  alreadyApplied?: Effect.Effect<boolean, E, R>;
+}) =>
+  // Hold the config lock across preview, apply and wait: Railway refuses a write
+  // that races an applying ChangeSet.
+  withEnvironmentConfigLock(
+    input.environmentId,
+    Effect.gen(function* () {
+      const retryUnknown = input.idempotent === true || input.alreadyApplied !== undefined;
+      let attempt = 0;
+      const committed = yield* Effect.gen(function* () {
+        if (attempt++ > 0 && input.alreadyApplied !== undefined && (yield* input.alreadyApplied)) {
+          return { kind: "done" as const, diagnostics: [] as unknown[] };
+        }
+        const changeSet = { version: 1, changes: input.changes, diagnostics: [] };
+        const { configEtag } = yield* readConfigEtag(input.environmentId);
+        const preview = yield* environmentPreviewChangeSet(input.environmentId, changeSet);
+        if (Array.isArray(preview.diagnostics) && preview.diagnostics.length > 0) {
+          return { kind: "done" as const, diagnostics: Array.from<unknown>(preview.diagnostics) };
+        }
+        const applied = yield* environmentApplyChangeSet({
+          environmentId: input.environmentId,
+          input:
+            preview.changeSet !== null &&
+            typeof preview.changeSet === "object" &&
+            !Array.isArray(preview.changeSet)
+              ? preview.changeSet
+              : changeSet,
+          commitMessage: input.commitMessage,
+          baseConfigEtag: configEtag,
+        });
+        return { kind: "applied" as const, applied };
+      }).pipe(
+        Effect.retry({
+          while: (error) =>
+            error._tag === "RailwayStaleEnvironmentBase" ||
+            (retryUnknown && isOutcomeUnknown(error)),
+          schedule: Schedule.exponential("200 millis"),
+          times: 4,
+        }),
+      );
+
+      if (committed.kind === "done") return committed.diagnostics;
+      const { applied } = committed;
+      // Railway reports a failed apply through `status`, not an error. Poll outside
+      // the retry loop so a dropped read-only poll never re-commits the write.
+      const settled =
+        applied.status !== "applying"
+          ? applied
+          : yield* environmentChangeSetApply(input.environmentId, applied.id).pipe(
+              Effect.repeat({
+                schedule: Schedule.spaced("5 seconds"),
+                until: (result) => result.status !== "applying",
+                times: 10,
+              }),
+            );
+      const failed = settled.changes.filter((change) => change.status === "failed");
+      const diagnostics = Array.isArray(settled.diagnostics) ? settled.diagnostics : [];
+      if (
+        !(settled.status === "applied" || settled.status === "staged") ||
+        failed.length > 0 ||
+        diagnostics.length > 0
+      ) {
+        return [
+          ...diagnostics,
+          {
+            status: settled.status,
+            failedChanges: failed.map((change) => change.summary ?? change.path ?? change.kind),
+          },
+        ];
+      }
+      return [];
+    }),
+  );
+
+/**
+ * A name-keyed `groups` entry in `environmentPatchCommit` is accepted but
+ * creates no Group, so create it through the ChangeSet API as the CLI does.
+ */
+const createGroup = <E extends { readonly _tag: string } = never, R = never>(input: {
+  environmentId: string;
+  name: string;
+  color?: string;
+  alreadyApplied?: Effect.Effect<boolean, E, R>;
+}) =>
+  Effect.gen(function* () {
+    const address = `group.${input.name}`;
+    const diagnostics = yield* applyChangeSet({
+      environmentId: input.environmentId,
+      alreadyApplied: input.alreadyApplied,
+      changes: [
+        {
+          kind: "resource.create",
+          address,
+          resource: {
+            address,
+            type: "group",
+            name: input.name,
+            ...(input.color !== undefined ? { color: input.color } : {}),
+            isCollapsed: false,
+          },
+          path: `resources.${address}`,
+          summary: `Create group ${input.name}`,
+          severity: "safe",
+          deployEffect: "none",
+        },
+      ],
+      commitMessage: `Alchemy: create group ${input.name}`,
+    }).pipe(
+      Effect.catchIf(isOutcomeUnknown, (error) =>
+        failNothingFound(error, "Railway.Group", input.name),
+      ),
+    );
+    if (diagnostics.length > 0) {
+      return yield* new GroupNotCreated({
+        groupName: input.name,
+        environmentId: input.environmentId,
+        diagnostics,
+      });
+    }
+  });
+
+/**
+ * The environment patch refuses a Volume `groupId` ("Unrecognized key"), so set
+ * Volume groups through a ChangeSet `resource.update` on `volume.<name>`.
+ */
+const assignVolumes = (input: {
+  environmentId: string;
+  groupId: string;
+  volumes: ReadonlyArray<{ volumeId: string; name: string; groupId: string | null }>;
+}) =>
+  Effect.gen(function* () {
+    if (input.volumes.length === 0) return [];
+    return yield* applyChangeSet({
+      environmentId: input.environmentId,
+      idempotent: true,
+      changes: input.volumes.map((volume) => {
+        const address = `volume.${volume.name}`;
+        return {
+          kind: "resource.update",
+          address,
+          resource: { address, type: "volume", name: volume.name, groupId: volume.groupId },
+          path: `resources.${address}`,
+          summary: `${volume.groupId === null ? "Ungroup" : "Group"} volume ${volume.name}`,
+          severity: "safe",
+          deployEffect: "none",
+        };
+      }),
+      commitMessage: `Alchemy: update group ${input.groupId} volumes`,
+    });
+  });
 
 const groupPatch = (input: {
   groupId: string;
@@ -781,7 +1161,6 @@ const groupPatch = (input: {
   color?: string;
   icon?: string;
   collapsed: boolean;
-  create: boolean;
   remove?: boolean;
 }): Record<string, GroupConfig> => ({
   [input.groupId]: input.remove
@@ -791,7 +1170,6 @@ const groupPatch = (input: {
         ...(input.color !== undefined ? { color: input.color } : {}),
         ...(input.icon !== undefined ? { icon: input.icon } : {}),
         isCollapsed: input.collapsed,
-        ...(input.create ? { isCreated: true } : {}),
       },
 });
 
@@ -821,7 +1199,6 @@ const membershipPatch = (input: {
   color?: string;
   icon?: string;
   collapsed: boolean;
-  create: boolean;
   remove?: boolean;
   services?: ReadonlyArray<{ serviceId: string; groupId: string | null }>;
   buckets?: ReadonlyArray<{ bucketId: string; groupId: string | null }>;
@@ -856,25 +1233,130 @@ const fallbackGroup = (input: {
   bucketIds: uniqueSorted(input.bucketIds),
 });
 
+const deleteGroup = Effect.fn(function* (input: {
+  readonly groupId: string;
+  readonly environmentId: string;
+  readonly projectId: string;
+  readonly name: string;
+  readonly volumeIds?: ReadonlyArray<string>;
+}) {
+  const { groupId, environmentId, projectId, name, volumeIds } = input;
+  if (groupId.length === 0 || environmentId.length === 0) return;
+  const sweep = Effect.fn(function* (waitTimes: 4 | 8) {
+    const current = yield* observe({
+      projectId,
+      environmentId,
+      groupId,
+      name,
+      volumeIds,
+    });
+    if (current === undefined) return;
+    // Railway copies a Group's row into environments that are not forks of its own, and
+    // lists the Group while any environment still holds it, so delete it from every
+    // environment.
+    const environmentIds =
+      projectId.length > 0 ? yield* projectEnvironmentIds({ projectId, environmentId }) : [];
+    const scanFork = (
+      otherId: string,
+      env:
+        | {
+            readonly deletedAt: string | null;
+            readonly config: unknown;
+            readonly canvasGroupRefs: unknown;
+          }
+        | undefined,
+    ) => {
+      if (env === undefined || env.deletedAt != null) return undefined;
+      const config = parseEnvironmentConfig(env.config);
+      const referenced = idsForGroup(parseCanvasGroupRefs(env.canvasGroupRefs), groupId);
+      const serviceIds = servicesForGroup(config, groupId);
+      const bucketIds = bucketsForGroup(config, groupId);
+      if (
+        groupRow(config, groupId) === undefined &&
+        referenced.length === 0 &&
+        serviceIds.length === 0 &&
+        bucketIds.length === 0
+      ) {
+        return undefined;
+      }
+      return { environmentId: otherId, serviceIds, bucketIds };
+    };
+    const scanned = yield* forEachEnvironment(
+      environmentIds.filter((otherId) => otherId !== environmentId),
+      (ids) => readEnvironmentsBatch(ids, projectId).pipe(Effect.map((read) => inOrder(ids, read))),
+      (otherId, env) => Effect.succeed(scanFork(otherId, env)),
+      (otherId) =>
+        readEnvironment(otherId, projectId).pipe(
+          Effect.catchTag("RailwayNotFound", () => Effect.undefined),
+          Effect.map((env) => scanFork(otherId, env)),
+        ),
+    );
+    const forks = scanned.filter((fork) => fork !== undefined);
+    yield* waitForPatches(environmentId);
+    yield* commitPatch({
+      environmentId,
+      commitMessage: `Alchemy: delete group ${name}`,
+      patch: membershipPatch({
+        groupId,
+        name,
+        collapsed: false,
+        remove: true,
+        services: current.serviceIds.map((serviceId) => ({ serviceId, groupId: null })),
+        buckets: current.bucketIds.map((bucketId) => ({ bucketId, groupId: null })),
+      }),
+    }).pipe(Effect.catchTag("RailwayNotFound", () => Effect.succeed("")));
+    const stillListed =
+      forks.length > 0 &&
+      (projectId.length === 0 ||
+        (yield* fetchProjectGroups(projectId, groupSelection).pipe(
+          Effect.map((groups) => groups.some((group) => group.id === groupId)),
+          Effect.catchTag("RailwayNotFound", () => Effect.succeed(false)),
+        )));
+    if (stillListed) {
+      for (const fork of forks) {
+        yield* commitPatch({
+          environmentId: fork.environmentId,
+          commitMessage: `Alchemy: delete group ${name}`,
+          patch: membershipPatch({
+            groupId,
+            name,
+            collapsed: false,
+            remove: true,
+            services: fork.serviceIds.map((serviceId) => ({ serviceId, groupId: null })),
+            buckets: fork.bucketIds.map((bucketId) => ({ bucketId, groupId: null })),
+          }),
+        }).pipe(Effect.catchTag("RailwayNotFound", () => Effect.succeed("")));
+      }
+    }
+    if (projectId.length > 0) {
+      yield* waitUntilGone({ projectId, environmentId, groupId, name }, waitTimes);
+    }
+  });
+  yield* sweep(4).pipe(Effect.catchTag("Railway.ResourceDeletionPending", () => sweep(8)));
+});
+
 export const GroupProvider = () =>
   Provider.succeed(Group, {
     stables: ["groupId", "projectId", "environmentId"],
     nuke: { dependsOn: ["Railway.Project"] },
 
     diff: Effect.fn(function* ({ news, output }) {
-      if (news === undefined || !isResolved(news)) return undefined;
-      if (output === undefined) return undefined;
-      const nextProject = projectIdOf(news.project);
-      const projectChanged = nextProject !== undefined && nextProject !== output.projectId;
-      const nextEnv = environmentIdOf(news.environment);
-      const environmentChanged = nextEnv !== undefined && nextEnv !== output.environmentId;
-      if (projectChanged || environmentChanged) {
-        return { action: "replace" as const };
+      if (news === undefined || output === undefined) return undefined;
+      if (placementChanged(news, output)) {
+        // Railway lists Groups across environments, so a replacement keeping the name
+        // would take over the old Group.
+        const name = "name" in news ? news.name : undefined;
+        return {
+          action: "replace" as const,
+          deleteFirst:
+            name !== undefined &&
+            (!isResolved(name) || (name.trim().length > 0 && name.trim() === output.name)),
+        };
       }
       return undefined;
     }),
 
-    read: Effect.fn(function* ({ id, olds, output }) {
+    read: Effect.fn(function* ({ id, olds, output, previous }) {
       const projectId =
         output?.projectId ?? (olds !== undefined ? projectIdOf(olds.project) : undefined);
       const environmentId =
@@ -897,50 +1379,99 @@ export const GroupProvider = () =>
       if (found === undefined) return undefined;
       const attrs = toAttrs(found, { projectId, environmentId });
       if (output !== undefined) return attrs;
-      return matchesAlchemyPhysicalName(found.name) ? attrs : Unowned(attrs);
+      if (previous?.groupId === found.groupId) return attrs;
+      return olds?.name === undefined && matchesAlchemyPhysicalName(found.name)
+        ? attrs
+        : Unowned(attrs);
     }),
 
-    list: Effect.fn(function* () {
-      const projects = yield* ownedProjects();
-      const rows = yield* Effect.forEach(projects, (project) =>
-        fetchProjectGroups(project.projectId, groupSelection).pipe(
-          Effect.map((live) =>
-            live.flatMap((group) => {
-              const name = group.name ?? "";
-              if (!matchesAlchemyPhysicalName(name)) return [];
-              return [
+    list: () =>
+      listInOwnedProjects(
+        "group",
+        ({ project, environmentIds, owns }) =>
+          Effect.gen(function* () {
+            const live = yield* getProject(project.projectId);
+            const groups = projectGroups(live).filter(
+              (group) => group.name != null && owns("group", { id: group.id, name: group.name }),
+            );
+            if (groups.length === 0) return [];
+            const scanned = yield* forEachEnvironment(
+              environmentIds,
+              (ids) =>
+                readFullEnvironmentsBatch(ids, project.projectId).pipe(
+                  Effect.map((read) => inOrder(ids, read)),
+                ),
+              (environmentId, read) =>
+                completeEnvironment(environmentId, project.projectId, read).pipe(
+                  Effect.map((env) => ({ environmentId, env })),
+                ),
+              (environmentId) =>
+                getEnvironment(environmentId, project.projectId).pipe(
+                  Effect.map((env) => ({ environmentId, env })),
+                ),
+            );
+            const environments = scanned.flatMap(({ environmentId, env }) =>
+              env === undefined || env.deletedAt != null
+                ? []
+                : [{ environmentId, env, config: parseEnvironmentConfig(env.config) }],
+            );
+            // Railway copies a Group into every environment's config, so prefer the
+            // environments that hold its members.
+            return groups.flatMap((group) => {
+              const holders = environments.filter(
+                (scope) => groupRow(scope.config, group.id) !== undefined,
+              );
+              const withMembers = holders.filter(
+                (scope) =>
+                  servicesForGroup(scope.config, group.id).length > 0 ||
+                  bucketsForGroup(scope.config, group.id).length > 0 ||
+                  idsForGroup(parseCanvasGroupRefs(scope.env.canvasGroupRefs), group.id).length > 0,
+              );
+              const scopes =
+                withMembers.length > 0
+                  ? withMembers
+                  : holders.length > 0
+                    ? holders
+                    : environments.filter((scope) => scope.environmentId === project.environmentId);
+              const base = {
+                groupId: group.id,
+                name: group.name ?? "",
+                color: group.color ?? undefined,
+                icon: group.icon ?? undefined,
+                collapsed: group.isCollapsed === true,
+              };
+              if (scopes.length === 0) {
+                return [
+                  toAttrs(
+                    { ...base, serviceIds: [], volumeIds: [], bucketIds: [] },
+                    {
+                      projectId: project.projectId,
+                      environmentId: project.environmentId || environments[0]?.environmentId || "",
+                    },
+                  ),
+                ];
+              }
+              return scopes.map((scope) =>
                 toAttrs(
                   {
-                    groupId: group.id,
-                    name,
-                    color: group.color ?? undefined,
-                    icon: group.icon ?? undefined,
-                    collapsed: group.isCollapsed === true,
-                    serviceIds: [] as string[],
-                    volumeIds: [] as string[],
-                    bucketIds: [] as string[],
+                    ...base,
+                    ...groupMembers({
+                      env: scope.env,
+                      config: scope.config,
+                      project: live,
+                      groupId: group.id,
+                    }),
                   },
-                  { projectId: project.projectId, environmentId: project.environmentId },
+                  { projectId: project.projectId, environmentId: scope.environmentId },
                 ),
-              ];
-            }),
-          ),
-          Effect.catchTag("RailwayNotFound", () => Effect.succeed([] as Group["Attributes"][])),
-        ),
-      );
-      const seen = new Set<string>();
-      const unique: Group["Attributes"][] = [];
-      for (const row of rows.flat()) {
-        const key = `${row.groupId}:${row.environmentId}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        unique.push(row);
-      }
-      return unique;
-    }),
+              );
+            });
+          }),
+        (row) => `${row.groupId}:${row.environmentId}`,
+      ),
 
-    reconcile: Effect.fn(function* ({ id, news, output }) {
-      const props = news ?? ({} as GroupProps);
+    reconcile: Effect.fn(function* ({ id, fqn, news, output }) {
+      const props = news;
       const projectId = projectIdOf(props.project) ?? output?.projectId;
       if (projectId === undefined) {
         return yield* new GroupProjectRequired({
@@ -959,7 +1490,6 @@ export const GroupProvider = () =>
       }
       const name = yield* resolveName(id, props.name, output?.name);
       const desired = membersOf(props.resources as readonly GroupMember[]);
-      const collapsed = props.collapsed ?? output?.collapsed ?? false;
 
       let current = yield* observe({
         projectId,
@@ -969,160 +1499,283 @@ export const GroupProvider = () =>
         volumeIds: desired.volumeIds,
       });
 
-      // Railway IaC keys new groups by name (`isCreated: true`) and stamps
-      // `service.groupId = name`. After apply, Railway remaps the key to a
-      // UUID — observe-by-name picks that up.
-      const groupId = current?.groupId ?? output?.groupId ?? name;
-
-      if (current === undefined) {
-        yield* commitPatch({
-          environmentId,
-          commitMessage: `Alchemy: create group ${name}`,
-          patch: membershipPatch({
-            groupId,
+      if (output?.groupId === undefined && current !== undefined) {
+        yield* resolveRacedCreate(
+          { id: current.groupId },
+          {
             name,
-            color: props.color,
-            icon: props.icon,
-            collapsed,
-            create: true,
-            services: desired.serviceIds.map((serviceId) => ({ serviceId, groupId })),
-          }),
-        });
-        if (desired.bucketIds.length > 0) {
-          yield* commitPatch({
-            environmentId,
-            commitMessage: `Alchemy: assign buckets to group ${name}`,
-            patch: {
-              buckets: bucketPatch(desired.bucketIds.map((bucketId) => ({ bucketId, groupId }))),
-            },
-          });
-        }
-        current =
-          (yield* waitUntilPresent({
-            projectId,
-            environmentId,
-            groupId,
-            name,
-            volumeIds: desired.volumeIds,
-          })) ?? undefined;
+            fqn,
+            generated: props.name === undefined,
+            resourceType: "Railway.Group",
+            logicalId: id,
+          },
+        );
       }
 
-      if (current !== undefined) {
-        const nameChanged = current.name !== name;
-        const colorChanged = props.color !== undefined && props.color !== current.color;
-        const iconChanged = props.icon !== undefined && props.icon !== current.icon;
-        const collapsedChanged = props.collapsed !== undefined && collapsed !== current.collapsed;
-        const servicesChanged = !sameIds(current.serviceIds, desired.serviceIds);
-        const bucketsChanged = !sameIds(current.bucketIds, desired.bucketIds);
-        if (
-          nameChanged ||
-          colorChanged ||
-          iconChanged ||
-          collapsedChanged ||
-          servicesChanged ||
-          bucketsChanged
-        ) {
+      const propColor = optionalString(props.color);
+      let createdNow = false;
+      if (current === undefined) {
+        yield* createGroup({
+          environmentId,
+          name,
+          color: propColor,
+          ...(props.name === undefined
+            ? {
+                alreadyApplied: waitForPatches(environmentId).pipe(
+                  Effect.andThen(observe({ projectId, environmentId, name })),
+                  Effect.map((group) => group !== undefined),
+                ),
+              }
+            : {}),
+        });
+        const created = yield* waitUntilPresent({
+          projectId,
+          environmentId,
+          name,
+          color: propColor,
+          volumeIds: desired.volumeIds,
+        });
+        if (created === undefined) {
+          return yield* new GroupNotCreated({ groupName: name, environmentId, diagnostics: [] });
+        }
+        current = created;
+        createdNow = true;
+      }
+
+      const propIcon = optionalString(props.icon);
+      const desiredColor = propColor ?? current.color;
+      const desiredIcon = propIcon ?? current.icon;
+      const collapsed = props.collapsed ?? current.collapsed;
+      const nameChanged = current.name !== name || current.config?.name !== name;
+      const colorChanged =
+        propColor !== undefined &&
+        (propColor !== current.color || propColor !== current.config?.color);
+      const iconChanged =
+        propIcon !== undefined && (propIcon !== current.icon || propIcon !== current.config?.icon);
+      const collapsedChanged =
+        props.collapsed !== undefined &&
+        (collapsed !== current.collapsed || collapsed !== current.config?.collapsed);
+      const servicesChanged = !sameIds(current.serviceIds, desired.serviceIds);
+      const bucketsChanged = !sameIds(current.bucketIds, desired.bucketIds);
+      const volumesChanged = !sameIds(current.volumeIds, desired.volumeIds);
+      const patchChanged =
+        nameChanged ||
+        colorChanged ||
+        iconChanged ||
+        collapsedChanged ||
+        servicesChanged ||
+        bucketsChanged;
+      if (patchChanged || volumesChanged) {
+        const before = current;
+        const groupId = before.groupId;
+        const applyChanges = Effect.gen(function* () {
           const services = [
             ...desired.serviceIds
-              .filter((serviceId) => !current!.serviceIds.includes(serviceId))
-              .map((serviceId) => ({ serviceId, groupId: current!.groupId })),
-            ...current.serviceIds
+              .filter((serviceId) => !before.serviceIds.includes(serviceId))
+              .map((serviceId) => ({ serviceId, groupId })),
+            ...before.serviceIds
               .filter((serviceId) => !desired.serviceIds.includes(serviceId))
               .map((serviceId) => ({ serviceId, groupId: null })),
           ];
           const buckets = [
             ...desired.bucketIds
-              .filter((bucketId) => !current!.bucketIds.includes(bucketId))
-              .map((bucketId) => ({ bucketId, groupId: current!.groupId })),
-            ...current.bucketIds
+              .filter((bucketId) => !before.bucketIds.includes(bucketId))
+              .map((bucketId) => ({ bucketId, groupId })),
+            ...before.bucketIds
               .filter((bucketId) => !desired.bucketIds.includes(bucketId))
               .map((bucketId) => ({ bucketId, groupId: null })),
           ];
-          yield* commitPatch({
+          const sendPatch = commitPatch({
             environmentId,
             commitMessage: `Alchemy: update group ${name}`,
             patch: membershipPatch({
-              groupId: current.groupId,
+              groupId,
               name,
-              color: props.color ?? current.color,
-              icon: props.icon ?? current.icon,
+              color: desiredColor,
+              icon: desiredIcon,
               collapsed,
-              create: false,
               services,
               buckets,
             }),
           });
-          current =
-            (yield* observe({
-              projectId,
+          if (patchChanged) {
+            yield* sendPatch;
+          }
+          if (volumesChanged) {
+            const env =
+              before.observation?.env ?? (yield* getEnvironment(environmentId, projectId));
+            const volumeNames = new Map(
+              (env?.volumeInstances ?? [])
+                .filter((node) => node.deletedAt == null && node.state !== "DELETED")
+                .map((node) => [node.volumeId, node.volume.name] as const),
+            );
+            const join = desired.volumeIds.filter(
+              (volumeId) => !before.volumeIds.includes(volumeId),
+            );
+            const leave = before.volumeIds.filter(
+              (volumeId) => !desired.volumeIds.includes(volumeId),
+            );
+            const missingVolumes = join.filter((volumeId) => !volumeNames.has(volumeId));
+            if (missingVolumes.length > 0) {
+              return yield* new GroupMembersNotApplied({
+                groupId,
+                environmentId,
+                missing: missingVolumes,
+                extra: [],
+              });
+            }
+            const volumes = [
+              ...join.map((volumeId) => ({ volumeId, groupId: groupId as string | null })),
+              ...leave.map((volumeId) => ({ volumeId, groupId: null })),
+            ].flatMap((volume) => {
+              const volumeName = volumeNames.get(volume.volumeId);
+              return volumeName === undefined ? [] : [{ ...volume, name: volumeName }];
+            });
+            const diagnostics = yield* assignVolumes({ environmentId, groupId, volumes });
+            if (diagnostics.length > 0) {
+              return yield* new GroupMembersNotApplied({
+                groupId,
+                environmentId,
+                missing: join,
+                extra: leave,
+                diagnostics,
+              });
+            }
+          }
+          // Railway accepts a patch naming a resource it lacks and drops that member, and
+          // its config read can lag the write.
+          const membersApplied = (group: CloudGroup) =>
+            sameIds(group.serviceIds, desired.serviceIds) &&
+            sameIds(group.bucketIds, desired.bucketIds) &&
+            sameIds(group.volumeIds, desired.volumeIds);
+          const configApplied = (group: CloudGroup) =>
+            !patchChanged ||
+            (group.config !== undefined &&
+              group.config.name === name &&
+              group.config.color === desiredColor &&
+              group.config.icon === desiredIcon &&
+              group.config.collapsed === collapsed);
+          const settle = observe({
+            projectId,
+            environmentId,
+            groupId,
+            name,
+            volumeIds: desired.volumeIds,
+          }).pipe(
+            Effect.repeat({
+              until: (group) =>
+                group !== undefined && membersApplied(group) && configApplied(group),
+              times: 10,
+              schedule: Schedule.spaced("3 seconds"),
+            }),
+          );
+          let settled = yield* settle;
+          const patchCanStillApply = (group: CloudGroup) =>
+            Effect.gen(function* () {
+              const project = group.observation?.project ?? (yield* getProject(projectId));
+              const known = new Set([
+                ...projectServices(project)
+                  .filter((service) => service.deletedAt == null)
+                  .map((service) => service.id),
+                ...projectBuckets(project).map((bucket) => bucket.id),
+              ]);
+              const notJoined = (wanted: readonly string[], seen: readonly string[]) =>
+                wanted.some((id) => !seen.includes(id) && known.has(id));
+              const notLeft = (wanted: readonly string[], seen: readonly string[]) =>
+                seen.some((id) => !wanted.includes(id));
+              return (
+                notJoined(desired.serviceIds, group.serviceIds) ||
+                notJoined(desired.bucketIds, group.bucketIds) ||
+                notLeft(desired.serviceIds, group.serviceIds) ||
+                notLeft(desired.bucketIds, group.bucketIds)
+              );
+            });
+          // Railway sometimes accepts a membership patch and leaves a member where it was,
+          // so resend the membership patch.
+          if (
+            patchChanged &&
+            (settled === undefined || !membersApplied(settled) || !configApplied(settled)) &&
+            (settled === undefined ||
+              !configApplied(settled) ||
+              (yield* patchCanStillApply(settled)))
+          ) {
+            yield* Effect.logWarning(
+              `Railway: group ${groupId} in environment ${environmentId} does not show its new members yet; sending the membership patch again`,
+            );
+            yield* sendPatch;
+            settled = yield* settle;
+          }
+          const seen = [
+            ...(settled?.serviceIds ?? []),
+            ...(settled?.bucketIds ?? []),
+            ...(settled?.volumeIds ?? []),
+          ];
+          const wanted = [...desired.serviceIds, ...desired.bucketIds, ...desired.volumeIds];
+          if (settled === undefined || !membersApplied(settled)) {
+            const sources = yield* memberSources(
               environmentId,
-              groupId: current.groupId,
-              name,
-              volumeIds: desired.volumeIds,
-            })) ?? current;
-        }
+              projectId,
+              groupId,
+              settled?.observation,
+            );
+            return yield* new GroupMembersNotApplied({
+              groupId,
+              environmentId,
+              missing: wanted.filter((id) => !seen.includes(id)),
+              extra: seen.filter((id) => !wanted.includes(id)),
+              sources,
+            });
+          }
+          return settled;
+        });
+        current = createdNow
+          ? yield* applyChanges.pipe(
+              Effect.onExit((exit) =>
+                Exit.isSuccess(exit)
+                  ? Effect.void
+                  : Effect.uninterruptible(
+                      deleteGroup({
+                        groupId,
+                        environmentId,
+                        projectId,
+                        name,
+                        volumeIds: desired.volumeIds,
+                      }).pipe(
+                        Effect.catchCause((cause) =>
+                          Effect.logWarning(
+                            `Failed to roll back orphan Railway group ${groupId} in environment ${environmentId}`,
+                            cause,
+                          ),
+                        ),
+                      ),
+                    ),
+              ),
+            )
+          : yield* applyChanges;
       }
 
-      const preview = yield* previewCanvas(environmentId);
-      if (preview !== undefined && preview.mutations.length > 0) {
-        yield* mergeCanvas(environmentId, environmentId);
-      }
-
-      const observed = yield* observe({
-        projectId,
-        environmentId,
-        groupId: current?.groupId ?? groupId,
-        name,
-        volumeIds: desired.volumeIds,
-      });
-
-      const resolved = observed ?? current;
       return toAttrs(
         fallbackGroup({
-          groupId: resolved?.groupId ?? groupId,
-          name: resolved?.name || name,
-          color: props.color ?? resolved?.color,
-          icon: props.icon ?? resolved?.icon,
-          collapsed: resolved?.collapsed ?? collapsed,
-          serviceIds:
-            resolved !== undefined && resolved.serviceIds.length > 0
-              ? resolved.serviceIds
-              : desired.serviceIds,
-          volumeIds: uniqueSorted([...(resolved?.volumeIds ?? []), ...desired.volumeIds]),
-          bucketIds: uniqueSorted([...(resolved?.bucketIds ?? []), ...desired.bucketIds]),
+          groupId: current.groupId,
+          name: current.name || name,
+          color: current.color,
+          icon: current.icon,
+          collapsed: current.collapsed,
+          serviceIds: current.serviceIds,
+          volumeIds: current.volumeIds,
+          bucketIds: current.bucketIds,
         }),
         { projectId, environmentId },
       );
     }),
 
     delete: Effect.fn(function* ({ output }) {
-      const groupId = output.groupId;
-      const environmentId = output.environmentId;
-      const projectId = output.projectId;
-      if (groupId.length === 0 || environmentId.length === 0) return;
-      const current = yield* observe({
-        projectId,
-        environmentId,
-        groupId,
+      yield* deleteGroup({
+        groupId: output.groupId,
+        environmentId: output.environmentId,
+        projectId: output.projectId,
         name: output.name,
         volumeIds: output.volumeIds,
       });
-      if (current === undefined) return;
-      yield* commitPatch({
-        environmentId,
-        commitMessage: `Alchemy: delete group ${output.name}`,
-        patch: membershipPatch({
-          groupId,
-          name: output.name,
-          collapsed: false,
-          create: false,
-          remove: true,
-          services: current.serviceIds.map((serviceId) => ({ serviceId, groupId: null })),
-          buckets: current.bucketIds.map((bucketId) => ({ bucketId, groupId: null })),
-        }),
-      }).pipe(Effect.catchTag("RailwayNotFound", () => Effect.succeed("")));
-      if (projectId.length > 0) {
-        yield* waitUntilGone({ projectId, environmentId, groupId, name: output.name });
-      }
     }),
   });

@@ -4,10 +4,12 @@ import { createRailwayName, optionalRailwayName } from "@alchemy.run/railway/Met
 import { describe, expect } from "@alchemy.run/test";
 import * as Test from "@alchemy.run/test/Alchemy";
 import * as Output from "alchemy/Output";
+import * as Plan from "alchemy/Plan";
 import { ResourceContext } from "alchemy/ResourceContext";
 import * as Stack from "alchemy/Stack";
 import { Stage } from "alchemy/Stage";
-import { InMemoryService, State } from "alchemy/State";
+import { InMemoryService, State, type ResourceState } from "alchemy/State";
+import { ServerProvider as WebsiteServerProvider } from "alchemy/Website/Server";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
@@ -24,6 +26,74 @@ const { test } = Test.make({
   providers: Railway.providers(),
   state: freshState,
 });
+
+const seedStack = (stackName: string, resources: Record<string, ResourceState>) =>
+  Effect.gen(function* () {
+    const stateService = yield* State;
+    const state = yield* stateService;
+    for (const [fqn, value] of Object.entries(resources)) {
+      yield* state.set({ stack: stackName, stage: TEST_STAGE, fqn, value });
+    }
+  }).pipe(Effect.orDie);
+
+const planProviders = () => Layer.mergeAll(Railway.providers(), WebsiteServerProvider());
+
+type RailwayPlanProviders = Layer.Success<ReturnType<typeof planProviders>>;
+
+const runPlan = <A, Err = never, Req extends RailwayPlanProviders | Stack.StackServices = never>(
+  stackName: string,
+  effect: Effect.Effect<A, Err, Req>,
+) =>
+  Effect.gen(function* () {
+    const existingState = yield* State;
+    const providers = planProviders();
+    const stackSpec = yield* effect.pipe(
+      Stack.make({
+        name: stackName,
+        providers,
+        state: Layer.succeed(State, existingState),
+      }),
+      Effect.provideService(Stage, TEST_STAGE),
+    );
+    return yield* Plan.make(stackSpec).pipe(
+      Effect.provide(providers),
+      Effect.provideService(Stack.Stack, stackSpec),
+      Effect.provideService(Stage, TEST_STAGE),
+    );
+  });
+
+const createdRow = (
+  fqn: string,
+  resourceType: string,
+  props: Record<string, unknown>,
+  attr: Record<string, unknown>,
+): ResourceState => ({
+  instanceId: INSTANCE_ID,
+  providerVersion: 0,
+  logicalId: fqn,
+  fqn,
+  namespace: undefined,
+  resourceType,
+  status: "created",
+  props,
+  attr,
+  bindings: [],
+  downstream: [],
+});
+
+const projectSeed = (description = "initial") =>
+  createdRow(
+    "Project",
+    "Railway.Project",
+    { description },
+    {
+      projectId: "proj-1",
+      name: "proj-1-name",
+      workspaceId: "ws-1",
+      environmentId: "env-1",
+      url: "https://railway.com/project/proj-1",
+    },
+  );
 
 describe(
   "Railway plan diff and offline guards",
@@ -105,6 +175,69 @@ describe(
         const inside = yield* provideResource(optionalRailwayName("Db-ha"));
         const expected = yield* provideResource(createRailwayName("Db-ha"));
         expect(inside).toBe(expected);
+      }),
+    );
+
+    test(
+      "Group.diff replaces when omitted environment inherits a pending Project replacement and updates on unresolved name",
+      Effect.gen(function* () {
+        const ref = { projectId: "proj-1", environmentId: "env-1", workspaceId: "ws-1" };
+        yield* seedStack(TEST_STACK, {
+          Project: projectSeed("initial"),
+          Grp: createdRow(
+            "Grp",
+            "Railway.Group",
+            { project: ref, environment: ref, name: "grp-1", resources: [] },
+            {
+              groupId: "grp-id-1",
+              name: "grp-1",
+              projectId: "proj-1",
+              environmentId: "env-1",
+              color: undefined,
+              icon: undefined,
+              collapsed: false,
+              serviceIds: [],
+              volumeIds: [],
+              bucketIds: [],
+            },
+          ),
+        });
+
+        const replacedProjectPlan = yield* runPlan(
+          TEST_STACK,
+          Effect.gen(function* () {
+            const project = yield* Railway.Project("Project", {
+              description: "initial",
+              workspaceId: "ws-2",
+            });
+            yield* Railway.Group("Grp", {
+              project,
+              name: "grp-1",
+              resources: [],
+            });
+          }),
+        );
+        expect(replacedProjectPlan.resources.Project?.action).toBe("replace");
+        expect(replacedProjectPlan.resources.Grp?.action).toBe("replace");
+
+        const unresolvedNamePlan = yield* runPlan(
+          TEST_STACK,
+          Effect.gen(function* () {
+            const fresh = yield* Railway.Service("FreshSvc", {
+              project: ref,
+              image: "hashicorp/http-echo",
+              port: 5678,
+            });
+            const unresolvedText = Output.map(fresh.url, (url) => url ?? "next-id");
+            yield* Railway.Group("Grp", {
+              project: ref,
+              environment: ref,
+              name: unresolvedText,
+              resources: [],
+            });
+          }),
+        );
+        expect(unresolvedNamePlan.resources.Grp?.action).toBe("update");
       }),
     );
   },
