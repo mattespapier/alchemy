@@ -4,6 +4,8 @@ import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
 import { HttpServerRequest } from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
+import * as Option from "effect/Option";
+import * as Redacted from "effect/Redacted";
 import * as Result from "effect/Result";
 import {
   PRIVATE_HOST_SUFFIX,
@@ -40,6 +42,12 @@ const tokensEqual = (left: string, right: string): boolean => {
 
 const unauthorized = HttpServerResponse.text("Unauthorized", { status: 401 });
 
+const expectedToken = Config.Redacted(RPC_TOKEN_ENV).pipe(
+  Effect.map(Redacted.value),
+  Effect.option,
+  Effect.map(Option.getOrElse(() => "")),
+);
+
 /**
  * Serve schemaless RPC only on the private mesh, and only with the
  * host's {@link RPC_TOKEN_ENV}. Public `*.up.railway.app` requests to
@@ -48,9 +56,8 @@ const unauthorized = HttpServerResponse.text("Unauthorized", { status: 401 });
  * Implemented here (not `alchemy/Rpc.serveRpc`) so canvas Functions stay
  * under the 96KB start-command cap. Value methods only — no streams.
  *
- * Importing this module registers the Function-runtime hook. Tagged
- * Functions that host RPC methods must import it (or `bindFunction`,
- * which re-exports this module).
+ * A tagged Service serves this for its RPC shape. A Function that hosts RPC
+ * methods registers it with {@link enableRailwayRpc}.
  */
 export const serveRailwayRpc = <Req = never>(
   shape: Record<string, unknown>,
@@ -76,7 +83,7 @@ export const serveRailwayRpc = <Req = never>(
             }
           });
     const forwarded = header(headers, "x-forwarded-host");
-    const expected = yield* Config.String(RPC_TOKEN_ENV).pipe(Effect.orElseSucceed(() => ""));
+    const expected = yield* expectedToken;
     const provided = header(headers, RPC_TOKEN_HEADER);
     if (
       !isPrivateMesh(host) ||
@@ -91,7 +98,11 @@ export const serveRailwayRpc = <Req = never>(
     let name = request.url.slice(prefixAt + RPC_PATH_PREFIX.length);
     const queryAt = name.indexOf("?");
     if (queryAt !== -1) name = name.slice(0, queryAt);
-    name = decodeURIComponent(name);
+    const decoded = yield* Effect.result(Effect.try(() => decodeURIComponent(name)));
+    if (Result.isFailure(decoded)) {
+      return HttpServerResponse.text("Invalid RPC method name", { status: 400 });
+    }
+    name = decoded.success;
 
     // Never `Object.prototype` members (`constructor`, `__proto__`, ...).
     const method = name in Object.prototype ? undefined : shape[name];
@@ -125,7 +136,11 @@ export const serveRailwayRpc = <Req = never>(
     });
   });
 
-/** Register private-mesh RPC on this Function/Service isolate. */
-export const enableRailwayRpc = (): void => {
-  (globalThis as any).__R = serveRailwayRpc;
-};
+/**
+ * Registers private-mesh RPC on this Function isolate, so a Function that serves
+ * no RPC does not bundle the dispatcher.
+ */
+export const enableRailwayRpc = () =>
+  Effect.sync(() => {
+    (globalThis as { __R?: typeof serveRailwayRpc }).__R = serveRailwayRpc;
+  });

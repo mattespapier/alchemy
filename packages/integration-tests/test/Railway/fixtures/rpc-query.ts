@@ -16,7 +16,7 @@ export default class Query extends Function<Query>()(
   "Query",
   { project: Site, environment: Partition, main: import.meta.url },
   Effect.gen(function* () {
-    enableRailwayRpc();
+    yield* enableRailwayRpc();
     const api = yield* bindService(Api);
     return {
       greet: (name: string) => Effect.succeed(`hello ${name}`),

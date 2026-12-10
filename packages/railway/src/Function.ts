@@ -464,7 +464,7 @@ const resolveFunctionProps = (
  * ```
  *
  * ### Schemaless RPC
- * Return methods next to `fetch`. Call `enableRailwayRpc()` in init
+ * Return methods next to `fetch` and run `yield* enableRailwayRpc()` in init
  * (canvas Functions are capped at 96KB; the dispatcher is opt-in).
  * Another Function or Service binds this class and calls them over
  * `{name}.railway.internal` with a shared token. Public
@@ -476,7 +476,7 @@ const resolveFunctionProps = (
  *   "Query",
  *   { project: Site, main: import.meta.url },
  *   Effect.gen(function* () {
- *     Railway.enableRailwayRpc();
+ *     yield* Railway.enableRailwayRpc();
  *     return {
  *       greet: (name: string) => Effect.succeed(`hello ${name}`),
  *     };

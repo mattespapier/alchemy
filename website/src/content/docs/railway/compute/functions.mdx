@@ -47,7 +47,7 @@ image.
 
 ## Schemaless RPC
 
-Return methods next to `fetch`. Call `enableRailwayRpc()` in the constructor
+Return methods next to `fetch`. Run `yield* Railway.enableRailwayRpc()` in the constructor
 (the canvas start command is capped at 96KB, so the dispatcher is
 opt-in). Another Function or Service binds the class and calls
 them over `{name}.railway.internal` with a shared token. Public
@@ -59,7 +59,7 @@ export default class Query extends Railway.Function<Query>()(
   "Query",
   { project: Site, main: import.meta.url },
   Effect.gen(function* () {
-    Railway.enableRailwayRpc();
+    yield* Railway.enableRailwayRpc();
     return {
       greet: (name: string) => Effect.succeed(`hello ${name}`),
     };

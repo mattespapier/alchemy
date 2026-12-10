@@ -1,4 +1,5 @@
 import { makeRandom } from "alchemy/Random";
+import { sanitizeKey } from "alchemy/RuntimeContext";
 
 /** Env var on the RPC host. Callers send it as {@link RPC_TOKEN_HEADER}. */
 export const RPC_TOKEN_ENV = "ALCHEMY_RPC_TOKEN";
@@ -16,10 +17,8 @@ export const RPC_PATH_PREFIX = "/__rpc__/";
 /** Same envelope tag as `alchemy/Rpc.ErrorTag`. */
 export const RPC_ERROR_TAG = "~alchemy/rpc/error";
 
-export const RPC_TOKEN_ATTR = "rpcToken";
-
 const envKey = (logicalId: string, suffix: string) =>
-  `RAILWAY_RPC_${logicalId.replaceAll(/[^a-zA-Z0-9]/g, "_").toUpperCase()}_${suffix}`;
+  `RAILWAY_RPC_${sanitizeKey(logicalId).toUpperCase()}_${suffix}`;
 
 export const rpcEnvKeys = (logicalId: string) => ({
   host: envKey(logicalId, "HOST"),

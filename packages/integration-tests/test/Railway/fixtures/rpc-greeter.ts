@@ -18,7 +18,7 @@ export default class Greeter extends Function<Greeter>()(
     main: import.meta.url,
   },
   Effect.gen(function* () {
-    enableRailwayRpc();
+    yield* enableRailwayRpc();
     return {
       greet: (name: string) => Effect.succeed(`hello ${name}`),
       fetch: Effect.succeed(HttpServerResponse.text("greeter")),
