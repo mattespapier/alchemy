@@ -226,6 +226,8 @@ interface RailwayClientStateShape {
   readonly withVolumeAttachLock: KeyedLock;
   readonly withVolumeScheduleLock: KeyedLock;
   readonly withVariableLock: KeyedLock;
+  readonly variableClaims: Ref.Ref<Readonly<Record<string, ReadonlyArray<string>>>>;
+  readonly hydratedVariableStacks: Ref.Ref<Readonly<Record<string, boolean>>>;
   readonly volumeScheduleSetters: Ref.Ref<
     Readonly<Record<string, Readonly<Record<string, VolumeScheduleSetter>>>>
   >;
@@ -289,6 +291,8 @@ export const RailwayClientStateLive = Layer.effect(
     const withVolumeScheduleLock = makeKeyedLockUnsafe();
     const withVariableLock = makeKeyedLockUnsafe();
 
+    const variableClaims = yield* Ref.make<Readonly<Record<string, ReadonlyArray<string>>>>({});
+    const hydratedVariableStacks = yield* Ref.make<Readonly<Record<string, boolean>>>({});
     const volumeScheduleSetters = yield* Ref.make<
       Readonly<Record<string, Readonly<Record<string, VolumeScheduleSetter>>>>
     >({});
@@ -304,6 +308,8 @@ export const RailwayClientStateLive = Layer.effect(
       withVolumeAttachLock,
       withVolumeScheduleLock,
       withVariableLock,
+      variableClaims,
+      hydratedVariableStacks,
       volumeScheduleSetters,
     };
   }),

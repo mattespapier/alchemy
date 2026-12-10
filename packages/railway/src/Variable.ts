@@ -1,23 +1,35 @@
-import { createHash } from "node:crypto";
 import { Query } from "@distilled.cloud/core/query";
 import { Railway, type VariableUpsertInput } from "@distilled.cloud/railway";
 import { Unowned } from "alchemy/AdoptPolicy";
 import { isResolved } from "alchemy/Diff";
+import * as Output from "alchemy/Output";
 import * as Provider from "alchemy/Provider";
 import { Resource } from "alchemy/Resource";
+import { Stack } from "alchemy/Stack";
+import { isActionState, State } from "alchemy/State/State";
+import { unwrapRedacted } from "alchemy/Util/data";
+import { sha256 } from "alchemy/Util/sha256";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
-import * as Stream from "effect/Stream";
-import { waitUntilDeleted } from "./GraphQL.ts";
-import { createRailwayName, matchesAlchemyPhysicalName } from "./Metadata.ts";
+import * as Ref from "effect/Ref";
 import {
-  ownedProjects,
-  projectEnvironmentIds,
-  type Project,
-  type ProjectRef,
-} from "./Project.ts";
+  collect,
+  waitUntilDeleted,
+  idPending,
+  placementChanged,
+  environmentIdOf,
+  idOf,
+  projectIdOf,
+} from "./GraphQL.ts";
+import { RailwayClientState } from "./internal/clientState.ts";
+import { refuseRacedCreate, resolveAdopt } from "./internal/racedCreate.ts";
+import { createRailwayName, matchesAlchemyPhysicalName } from "./Metadata.ts";
+import { listInOwnedProjects, type Project, type ProjectRef } from "./Project.ts";
 import type { Providers } from "./Providers.ts";
+import { retryDeleteOnShortRateLimit } from "./transient.ts";
 
 /**
  * A resource-valued prop: the resource itself, or an Effect that produces
@@ -41,13 +53,15 @@ export type VariableService = { readonly serviceId: string };
 export interface VariableProps {
   /**
    * Parent Railway Project. Changing it replaces the variable.
+   * Also accepts a {@link ProjectRef} (`{ projectId, environmentId }`) for a
+   * project made outside this stack.
    */
   project: Ref<Project | ProjectRef>;
   /**
    * Environment to store the variable in. Accepts a `Railway.Project`
    * (primary environment), a `Railway.Environment`, or `{ environmentId }`.
-   * Defaults to the project's primary environment. Changing it replaces
-   * the variable.
+   * Defaults to the project's primary environment, or the supplied
+   * `ProjectRef.environmentId`. Changing it replaces the variable.
    */
   environment?: Ref<VariableEnvironment>;
   /**
@@ -85,7 +99,12 @@ export type Variable = Resource<
     serviceId: string | undefined;
     /** Variable name (unique per project + environment + service). */
     name: string;
-    /** sha256 of the current value. Not the plaintext. */
+    /**
+     * Unsalted sha256 of the current value, to detect changes without storing the
+     * plaintext. It is not encryption: anyone with state access can test guesses,
+     * so restrict state like the secret. For a sealed variable it is the digest of
+     * the value Alchemy last wrote, or `"sealed"`.
+     */
     digest: string;
   },
   never,
@@ -149,6 +168,7 @@ const VariableResource = Resource<Variable>("Railway.Variable");
  *
  * **Example:** Explicit name
  * ```typescript
+ * export const Site = Railway.Project("Site");
  * export const ApiToken = Railway.Variable("ApiToken", {
  *   project: Site,
  *   name: "API_TOKEN",
@@ -167,6 +187,7 @@ const VariableResource = Resource<Variable>("Railway.Variable");
  *
  * **Example:** Extra environment
  * ```typescript
+ * const site = yield* Railway.Project("Site");
  * const staging = yield* Railway.Environment("Staging", { project: site });
  * const token = yield* Railway.Variable("StagingToken", {
  *   project: site,
@@ -185,6 +206,7 @@ const VariableResource = Resource<Variable>("Railway.Variable");
  *
  * **Example:** Service variable
  * ```typescript
+ * const site = yield* Railway.Project("Site");
  * const api = yield* Railway.Service("Api", {
  *   project: site,
  *   image: "hashicorp/http-echo",
@@ -208,6 +230,7 @@ const VariableResource = Resource<Variable>("Railway.Variable");
  *
  * **Example:** Reference Postgres DATABASE_URL
  * ```typescript
+ * const site = yield* Railway.Project("Site");
  * const db = yield* Railway.Postgres("Db", { project: site });
  * const api = yield* Railway.Service("Api", {
  *   project: site,
@@ -223,6 +246,8 @@ const VariableResource = Resource<Variable>("Railway.Variable");
  *
  * **Example:** Shared variable
  * ```typescript
+ * const site = yield* Railway.Project("Site");
+ * const api = yield* Railway.Service("Api", { project: site, image: "hashicorp/http-echo" });
  * yield* Railway.Variable("SentryDsn", {
  *   project: site,
  *   name: "SENTRY_DSN",
@@ -242,12 +267,18 @@ const VariableResource = Resource<Variable>("Railway.Variable");
  *
  * **Example:** New value
  * ```typescript
+ * export const Site = Railway.Project("Site");
  * export const ApiToken = Railway.Variable("ApiToken", {
  *   project: Site,
  *   name: "API_TOKEN",
  *   value: Redacted.make("sk_live_rotated"),
  * });
  * ```
+ *
+ * ### Sealed variables <!-- api-prose -->
+ * Railway never returns a sealed variable's value. A deploy with an unchanged
+ * `value` leaves it alone, and a changed `value` is written over it. It stays
+ * sealed.
  *
  * ### Module-scope declarations
  * Declare the Project once. Pass it into every child. Resource-valued
@@ -276,45 +307,110 @@ export const Variable: typeof VariableResource = Object.assign(
   VariableResource,
 );
 
+/** Railway accepted the upsert but the variable was not there when read back. */
 export class VariableNotCreated extends Data.TaggedError("Railway.VariableNotCreated")<{
   projectId: string;
   environmentId: string;
   variableName: string;
-}> {}
+}> {
+  override get message(): string {
+    return `Railway did not return variable "${this.variableName}" in project ${this.projectId}, environment ${this.environmentId} after setting it.`;
+  }
+}
 
+/**
+ * Two Railway.Variable declarations in one deploy set the same key in the same
+ * scope.
+ */
+export class VariableConflict extends Data.TaggedError("Railway.VariableConflict")<{
+  /** Railway project id. */
+  projectId: string;
+  /** Environment the key is set in. */
+  environmentId: string;
+  /** Service the key is scoped to, or `undefined` for a shared variable. */
+  serviceId: string | undefined;
+  /** The variable key both declarations set. */
+  variableName: string;
+}> {
+  override get message(): string {
+    const scope = this.serviceId === undefined ? "shared" : `service ${this.serviceId}`;
+    return `Another Railway.Variable already sets "${this.variableName}" (${scope}) in project ${this.projectId}, environment ${this.environmentId}. Give each declaration its own name.`;
+  }
+}
+
+/** The Variable was declared without the project it belongs to. */
 export class VariableProjectRequired extends Data.TaggedError("Railway.VariableProjectRequired")<{
   message: string;
 }> {}
 
+/** No environment could be resolved for the Variable from `environment` or `project`. */
 export class VariableEnvironmentRequired extends Data.TaggedError(
   "Railway.VariableEnvironmentRequired",
 )<{ message: string }> {}
 
-const projectIdOf = (value: unknown): string | undefined => {
-  if (value === null || typeof value !== "object") return undefined;
-  const rec = value as { projectId?: unknown };
-  return typeof rec.projectId === "string" && rec.projectId.length > 0 ? rec.projectId : undefined;
+const digestOf = (plain: string) => sha256(plain);
+
+const persistedClaimKeyOf = (
+  stack: { readonly name: string; readonly stage: string },
+  row: { readonly attr?: unknown },
+): string | undefined => {
+  const attr = row.attr as
+    | {
+        projectId?: string;
+        environmentId?: string;
+        serviceId?: string;
+        name?: string;
+      }
+    | undefined;
+  if (
+    attr?.projectId === undefined ||
+    attr.environmentId === undefined ||
+    attr.name === undefined
+  ) {
+    return undefined;
+  }
+  return variableClaimKey(stack, attr.projectId, attr.environmentId, attr.serviceId, attr.name);
 };
 
-const environmentIdOf = (value: unknown): string | undefined => {
-  if (value === null || typeof value !== "object") return undefined;
-  const rec = value as { environmentId?: unknown };
-  return typeof rec.environmentId === "string" && rec.environmentId.length > 0
-    ? rec.environmentId
-    : undefined;
+const variableClaimKey = (
+  stack: { readonly name: string; readonly stage: string } | undefined,
+  projectId: string,
+  environmentId: string,
+  serviceId: string | undefined,
+  name: string,
+) => {
+  const prefix = stack !== undefined ? `${stack.name}/${stack.stage}/` : "";
+  return `${prefix}${projectId}/${environmentId}/${serviceId ?? "shared"}/${name}`;
 };
 
-const serviceIdOf = (value: unknown): string | undefined => {
-  if (value === null || typeof value !== "object") return undefined;
-  const rec = value as { serviceId?: unknown };
-  return typeof rec.serviceId === "string" && rec.serviceId.length > 0 ? rec.serviceId : undefined;
+const claimOwnerToken = (fqn: string, instanceId: string) => `${fqn}\n${instanceId}`;
+
+const claimFqnOf = (token: string) => {
+  const sep = token.indexOf("\n");
+  return sep === -1 ? token : token.slice(0, sep);
 };
 
-const unwrapSecret = (value: Redacted.Redacted<string> | string): string =>
-  Redacted.isRedacted(value) ? Redacted.value(value) : value;
-
-const digestOf = (plain: string) =>
-  Effect.sync(() => createHash("sha256").update(Buffer.from(plain, "utf8")).digest("hex"));
+const releaseVariableClaim = (key: string, match: (token: string) => boolean) =>
+  Effect.serviceOption(RailwayClientState).pipe(
+    Effect.flatMap(
+      Option.match({
+        onNone: () => Effect.void,
+        onSome: (clientState) =>
+          clientState.withVariableLock(
+            key,
+            Ref.update(clientState.variableClaims, (claims) => {
+              const current = Object.hasOwn(claims, key) ? claims[key] : undefined;
+              if (current === undefined) return claims;
+              const remaining = current.filter((token) => !match(token));
+              if (remaining.length === current.length) return claims;
+              if (remaining.length > 0) return { ...claims, [key]: remaining };
+              const { [key]: _removed, ...rest } = claims;
+              return rest;
+            }),
+          ),
+      }),
+    ),
+  );
 
 const resolveName = (id: string, name: string | undefined, existing?: string) =>
   Effect.gen(function* () {
@@ -357,83 +453,116 @@ const readVariables = Query.fn((projectId: string, environmentId: string, servic
 
 const variableUpsert = Query.fn((input: VariableUpsertInput) => Railway.variableUpsert({ input }));
 
-const variableDelete = Query.fn(
-  (input: { projectId: string; environmentId: string; name: string; serviceId?: string }) =>
-    Railway.variableDelete({ input }),
+const variableDelete = retryDeleteOnShortRateLimit(
+  Query.fn(
+    (input: { projectId: string; environmentId: string; name: string; serviceId?: string }) =>
+      Railway.variableDelete({ input }),
+  ),
 );
 
-const listVariableMap = (projectId: string, environmentId: string, serviceId?: string) =>
+interface EnvironmentVariableRow {
+  name: string;
+  serviceId: string | null;
+  isSealed: boolean;
+}
+
+const readEnvironmentVariables = (projectId: string, environmentId: string) =>
+  collect(
+    Railway.environment({ id: environmentId, projectId })
+      .variables({ first: 100 })
+      .pipe(
+        Query.map((variable) => ({
+          name: variable.name,
+          serviceId: variable.serviceId,
+          isSealed: variable.isSealed,
+        })),
+      ),
+  ).pipe(
+    Effect.map((items): ReadonlyArray<EnvironmentVariableRow> => items),
+    Effect.catchTag("RailwayNotFound", () =>
+      Effect.succeed([] as ReadonlyArray<EnvironmentVariableRow>),
+    ),
+  );
+
+/** A sealed variable maps to `null`: Railway lists it but never returns its value. */
+type VariableMap = Record<string, string | null>;
+
+const readValueMap = (projectId: string, environmentId: string, serviceId?: string) =>
   readVariables(projectId, environmentId, serviceId).pipe(
     Effect.map(asVariableMap),
     Effect.catchTag("RailwayNotFound", () => Effect.succeed({} as Record<string, string>)),
   );
 
+const withSealed = (
+  values: Record<string, string>,
+  rows: ReadonlyArray<EnvironmentVariableRow>,
+  serviceId: string | undefined,
+): VariableMap => {
+  const out: VariableMap = { ...values };
+  for (const row of rows) {
+    if (row.isSealed && (row.serviceId ?? undefined) === serviceId && out[row.name] === undefined) {
+      out[row.name] = null;
+    }
+  }
+  return out;
+};
+
+// The sealed list is read only when the key has no value.
 const getValue = (projectId: string, environmentId: string, name: string, serviceId?: string) =>
-  listVariableMap(projectId, environmentId, serviceId).pipe(Effect.map((vars) => vars[name]));
+  Effect.gen(function* () {
+    const values = yield* readValueMap(projectId, environmentId, serviceId);
+    if (values[name] !== undefined) return values[name];
+    const rows = yield* readEnvironmentVariables(projectId, environmentId);
+    return withSealed({}, rows, serviceId)[name];
+  });
+
+const SEALED_DIGEST = "sealed";
 
 const upsertVariable = (input: {
   projectId: string;
   environmentId: string;
   name: string;
-  value: string;
+  value: string | Redacted.Redacted<string>;
   serviceId?: string;
 }) =>
   variableUpsert({
     projectId: input.projectId,
     environmentId: input.environmentId,
     name: input.name,
-    value: Redacted.make(input.value),
+    value: Redacted.isRedacted(input.value) ? input.value : Redacted.make(input.value),
     skipDeploys: true,
     ...(input.serviceId !== undefined ? { serviceId: input.serviceId } : {}),
   });
-
-const _listEnvironmentIds = (project: { projectId: string; environmentId: string }) =>
-  Query.items(
-    Railway.environments({ projectId: project.projectId, first: 50 }).pipe(
-      Query.map((env) => ({ id: env.id, deletedAt: env.deletedAt })),
-    ),
-  ).pipe(
-    Stream.filter((env) => env.deletedAt == null),
-    Stream.map((env) => env.id),
-    Stream.runCollect,
-    Effect.map((ids) => {
-      const set = new Set(Array.from(ids));
-      if (project.environmentId.length > 0) {
-        set.add(project.environmentId);
-      }
-      return Array.from(set);
-    }),
-    Effect.catchTag("RailwayNotFound", () =>
-      Effect.succeed(project.environmentId.length > 0 ? [project.environmentId] : []),
-    ),
-  );
 
 export const VariableProvider = () =>
   Provider.succeed(Variable, {
     stables: ["projectId", "environmentId", "serviceId", "name"],
     nuke: { dependsOn: ["Railway.Project"] },
 
-    diff: Effect.fn(function* ({ news, output }) {
-      if (news === undefined || !isResolved(news)) return undefined;
-      if (output === undefined) return undefined;
-      const desiredName = news.name !== undefined ? news.name : output.name;
-      const nameChanged = desiredName !== output.name;
-      const nextProject = projectIdOf(news.project);
-      const projectChanged = nextProject !== undefined && nextProject !== output.projectId;
-      const nextEnv = environmentIdOf(news.environment);
-      const environmentChanged = nextEnv !== undefined && nextEnv !== output.environmentId;
-      const nextService = serviceIdOf(news.service);
-      const serviceChanged = news.service !== undefined && nextService !== output.serviceId;
-      if (nameChanged || projectChanged || environmentChanged || serviceChanged) {
-        return {
-          action: "replace" as const,
-          deleteFirst: nameChanged && !projectChanged && !environmentChanged && !serviceChanged,
-        };
+    diff: Effect.fn(function* ({ id, news, olds, output }) {
+      if (news === undefined || output === undefined) return undefined;
+      if (Output.isExpr(news)) return { action: "replace" as const, deleteFirst: true };
+      const service = "service" in news ? news.service : undefined;
+      const serviceChanged = idOf(service, "serviceId") !== output.serviceId;
+      if (idPending(service, "serviceId") || placementChanged(news, output) || serviceChanged) {
+        return { action: "replace" as const };
+      }
+      const name = "name" in news ? news.name : undefined;
+      if (!isResolved(name)) {
+        return { action: "replace" as const, deleteFirst: true };
+      }
+      const desiredName = yield* resolveName(
+        id,
+        name,
+        olds?.name === undefined ? output.name : undefined,
+      );
+      if (desiredName !== output.name) {
+        return { action: "replace" as const };
       }
       return undefined;
     }),
 
-    read: Effect.fn(function* ({ id, olds, output }) {
+    read: Effect.fn(function* ({ id, olds, output, previous }) {
       const projectId =
         output?.projectId ?? (olds !== undefined ? projectIdOf(olds.project) : undefined);
       const environmentId =
@@ -446,48 +575,78 @@ export const VariableProvider = () =>
       }
       const name = yield* resolveName(id, olds?.name, output?.name);
       const serviceId =
-        output?.serviceId ?? (olds !== undefined ? serviceIdOf(olds.service) : undefined);
+        output?.serviceId ?? (olds !== undefined ? idOf(olds.service, "serviceId") : undefined);
       const value = yield* getValue(projectId, environmentId, name, serviceId);
       if (value === undefined) return undefined;
-      const digest = yield* digestOf(value);
+      const digest = value === null ? (output?.digest ?? SEALED_DIGEST) : yield* digestOf(value);
       const attrs = toAttrs({ projectId, environmentId, serviceId, name, digest });
       if (output !== undefined) return attrs;
-      return matchesAlchemyPhysicalName(name) ? attrs : Unowned(attrs);
+      const isPrevious =
+        previous?.projectId === projectId &&
+        previous.environmentId === environmentId &&
+        previous.serviceId === serviceId &&
+        previous.name === name;
+      return isPrevious || (olds?.name === undefined && matchesAlchemyPhysicalName(name))
+        ? attrs
+        : Unowned(attrs);
     }),
 
-    list: Effect.fn(function* () {
-      const projects = yield* ownedProjects();
-      const rows = yield* Effect.forEach(projects, (project) =>
+    list: () =>
+      listInOwnedProjects("sharedVariable", ({ project, environmentIds, owns }) =>
         Effect.gen(function* () {
-          const envIds = yield* projectEnvironmentIds(project);
-          const nested = yield* Effect.forEach(envIds, (environmentId) =>
-            listVariableMap(project.projectId, environmentId).pipe(
-              Effect.flatMap((vars) =>
-                Effect.forEach(
-                  Object.keys(vars).filter((name) => matchesAlchemyPhysicalName(name)),
-                  (name) =>
-                    digestOf(vars[name]!).pipe(
-                      Effect.map((digest) =>
-                        toAttrs({
-                          projectId: project.projectId,
-                          environmentId,
-                          serviceId: undefined,
-                          name,
-                          digest,
-                        }),
-                      ),
+          const nested = yield* Effect.forEach(environmentIds, (environmentId) =>
+            Effect.gen(function* () {
+              const rows = yield* readEnvironmentVariables(project.projectId, environmentId);
+              // Values are read only in a scope that holds an Alchemy-named key.
+              const namesByScope = new Map<string | undefined, string[]>();
+              for (const row of rows) {
+                if (
+                  !matchesAlchemyPhysicalName(row.name) ||
+                  (row.serviceId == null && !owns("sharedVariable", row, environmentId))
+                ) {
+                  continue;
+                }
+                const serviceId = row.serviceId ?? undefined;
+                const names = namesByScope.get(serviceId);
+                if (names === undefined) {
+                  namesByScope.set(serviceId, [row.name]);
+                } else {
+                  names.push(row.name);
+                }
+              }
+              const perScope = yield* Effect.forEach([...namesByScope], ([serviceId, names]) =>
+                readValueMap(project.projectId, environmentId, serviceId).pipe(
+                  Effect.map((values) => withSealed(values, rows, serviceId)),
+                  Effect.flatMap((vars) =>
+                    Effect.forEach(
+                      names.filter((name) => vars[name] !== undefined),
+                      (name) =>
+                        (vars[name] === null
+                          ? Effect.succeed(SEALED_DIGEST)
+                          : digestOf(vars[name]!)
+                        ).pipe(
+                          Effect.map((digest) =>
+                            toAttrs({
+                              projectId: project.projectId,
+                              environmentId,
+                              serviceId,
+                              name,
+                              digest,
+                            }),
+                          ),
+                        ),
                     ),
+                  ),
                 ),
-              ),
-            ),
+              );
+              return perScope.flat();
+            }),
           );
           return nested.flat();
         }),
-      );
-      return rows.flat();
-    }),
+      ),
 
-    reconcile: Effect.fn(function* ({ id, news, output }) {
+    reconcile: Effect.fn(function* ({ id, fqn, instanceId, news, olds, output }) {
       const props = news ?? ({} as VariableProps);
       const projectId = projectIdOf(props.project) ?? output?.projectId;
       if (projectId === undefined) {
@@ -505,52 +664,263 @@ export const VariableProvider = () =>
             "Variable requires a Railway environment (pass environment or a Project with environmentId)",
         });
       }
-      const serviceId =
-        props.service !== undefined ? serviceIdOf(props.service) : output?.serviceId;
-      const name = yield* resolveName(id, props.name, output?.name);
-      const desiredPlain = unwrapSecret(props.value);
+      const serviceId = idOf(props.service, "serviceId");
+      const name = yield* resolveName(
+        id,
+        props.name,
+        olds === undefined || olds.name === undefined ? output?.name : undefined,
+      );
+      const desiredPlain = unwrapRedacted(props.value);
 
-      let current =
-        output !== undefined
-          ? yield* getValue(output.projectId, output.environmentId, output.name, output.serviceId)
-          : undefined;
-      if (
-        current === undefined &&
-        (output === undefined ||
-          output.projectId !== projectId ||
-          output.environmentId !== environmentId ||
-          output.name !== name ||
-          output.serviceId !== serviceId)
-      ) {
-        current = yield* getValue(projectId, environmentId, name, serviceId);
+      const stackOpt = yield* Effect.serviceOption(Stack);
+      const stack = Option.getOrUndefined(stackOpt);
+      const stateServiceOpt = yield* Effect.serviceOption(State);
+      const stateService = Option.getOrUndefined(stateServiceOpt);
+      const key = variableClaimKey(stack, projectId, environmentId, serviceId, name);
+      const ownerToken = claimOwnerToken(fqn, instanceId);
+      const clientStateOpt = yield* Effect.serviceOption(RailwayClientState);
+      const clientState = Option.getOrUndefined(clientStateOpt);
+      let addedClaim = false;
+      if (clientState !== undefined) {
+        if (stack !== undefined && stateService !== undefined) {
+          const stackKey = `${stack.name}\0${stack.stage}`;
+          const hydrated = yield* Ref.get(clientState.hydratedVariableStacks);
+          if (!Object.hasOwn(hydrated, stackKey)) {
+            yield* clientState.withKeyedLock(
+              `variable-index:${stackKey}`,
+              Effect.gen(function* () {
+                const already = yield* Ref.get(clientState.hydratedVariableStacks);
+                if (Object.hasOwn(already, stackKey)) return;
+                const state = yield* stateService;
+                const persisted: Record<string, Array<string>> = {};
+                for (const otherFqn of yield* state.list({
+                  stack: stack.name,
+                  stage: stack.stage,
+                })) {
+                  const row = yield* state.get({
+                    stack: stack.name,
+                    stage: stack.stage,
+                    fqn: otherFqn,
+                  });
+                  if (!row || isActionState(row) || row.resourceType !== "Railway.Variable") {
+                    continue;
+                  }
+                  if (row.status === "deleting") continue;
+                  const persistedKey = persistedClaimKeyOf(stack, row);
+                  if (persistedKey === undefined) continue;
+                  const token = claimOwnerToken(otherFqn, row.instanceId);
+                  const existing = persisted[persistedKey];
+                  if (existing === undefined) {
+                    persisted[persistedKey] = [token];
+                  } else if (!existing.includes(token)) {
+                    existing.push(token);
+                  }
+                }
+                yield* Ref.update(clientState.variableClaims, (claims) => {
+                  const merged: Record<string, ReadonlyArray<string>> = { ...claims };
+                  for (const [persistedKey, tokens] of Object.entries(persisted)) {
+                    const existing = Object.hasOwn(merged, persistedKey)
+                      ? merged[persistedKey]!
+                      : [];
+                    merged[persistedKey] = [
+                      ...existing,
+                      ...tokens.filter((token) => !existing.includes(token)),
+                    ];
+                  }
+                  return merged;
+                });
+                yield* Ref.update(clientState.hydratedVariableStacks, (stacks) => ({
+                  ...stacks,
+                  [stackKey]: true,
+                }));
+              }),
+            );
+          }
+        }
+        const claim = yield* clientState.withVariableLock(
+          key,
+          Effect.gen(function* () {
+            const claims = yield* Ref.get(clientState.variableClaims);
+            const holders = Object.hasOwn(claims, key) ? claims[key]! : [];
+            const otherHolders = holders.filter((holder) => claimFqnOf(holder) !== fqn);
+            const stale = new Set<string>();
+            if (otherHolders.length > 0 && stack !== undefined && stateService !== undefined) {
+              const state = yield* stateService;
+              for (const holder of otherHolders) {
+                const row = yield* state.get({
+                  stack: stack.name,
+                  stage: stack.stage,
+                  fqn: claimFqnOf(holder),
+                });
+                if (
+                  !row ||
+                  isActionState(row) ||
+                  row.status === "deleting" ||
+                  ((row.status === "created" || row.status === "updated") &&
+                    persistedClaimKeyOf(stack, row) !== key)
+                ) {
+                  stale.add(holder);
+                }
+              }
+            }
+            return yield* Ref.modify(
+              clientState.variableClaims,
+              (
+                current,
+              ): readonly [
+                { readonly conflict: string | undefined; readonly addedClaim: boolean },
+                Readonly<Record<string, ReadonlyArray<string>>>,
+              ] => {
+                const live = Object.hasOwn(current, key) ? current[key]! : [];
+                const next = stale.size > 0 ? live.filter((holder) => !stale.has(holder)) : live;
+                const pruned = next.length !== live.length;
+                const conflict = next.find((holder) => claimFqnOf(holder) !== fqn);
+                if (conflict !== undefined) {
+                  return [
+                    { conflict, addedClaim: false },
+                    pruned ? { ...current, [key]: next } : current,
+                  ];
+                }
+                if (next.includes(ownerToken)) {
+                  return [
+                    { conflict: undefined, addedClaim: false },
+                    pruned ? { ...current, [key]: next } : current,
+                  ];
+                }
+                return [
+                  { conflict: undefined, addedClaim: true },
+                  { ...current, [key]: [...next, ownerToken] },
+                ];
+              },
+            );
+          }),
+        );
+        if (claim.conflict !== undefined) {
+          return yield* new VariableConflict({
+            projectId,
+            environmentId,
+            serviceId,
+            variableName: name,
+          });
+        }
+        addedClaim = claim.addedClaim;
+      } else if (stack !== undefined && stateService !== undefined) {
+        const state = yield* stateService;
+        for (const otherFqn of yield* state.list({ stack: stack.name, stage: stack.stage })) {
+          if (otherFqn === fqn) continue;
+          const row = yield* state.get({ stack: stack.name, stage: stack.stage, fqn: otherFqn });
+          if (!row || isActionState(row) || row.resourceType !== "Railway.Variable") continue;
+          if (row.status === "deleting") continue;
+          if (
+            row.attr?.projectId === projectId &&
+            row.attr?.environmentId === environmentId &&
+            row.attr?.serviceId === serviceId &&
+            row.attr?.name === name
+          ) {
+            return yield* new VariableConflict({
+              projectId,
+              environmentId,
+              serviceId,
+              variableName: name,
+            });
+          }
+        }
       }
+      return yield* Effect.gen(function* () {
+        let current =
+          output !== undefined
+            ? yield* getValue(output.projectId, output.environmentId, output.name, output.serviceId)
+            : undefined;
+        if (
+          current === undefined &&
+          (output === undefined ||
+            output.projectId !== projectId ||
+            output.environmentId !== environmentId ||
+            output.name !== name ||
+            output.serviceId !== serviceId)
+        ) {
+          current = yield* getValue(projectId, environmentId, name, serviceId);
+        }
+        if (
+          output === undefined &&
+          current !== undefined &&
+          (props.name !== undefined || !matchesAlchemyPhysicalName(name)) &&
+          !(yield* resolveAdopt(fqn))
+        ) {
+          return yield* refuseRacedCreate(
+            { id: `${environmentId}/${serviceId ?? "shared"}/${name}` },
+            {
+              name,
+              resourceType: "Railway.Variable",
+              logicalId: id,
+            },
+          );
+        }
 
-      let createdThisRun = false;
-      if (current === undefined) {
-        yield* upsertVariable({ projectId, environmentId, name, value: desiredPlain, serviceId });
-        current = yield* getValue(projectId, environmentId, name, serviceId);
-        createdThisRun = true;
-      }
+        let createdThisRun = false;
+        if (current === undefined) {
+          yield* upsertVariable({
+            projectId,
+            environmentId,
+            name,
+            value: props.value,
+            serviceId,
+          });
+          current = yield* getValue(projectId, environmentId, name, serviceId);
+          createdThisRun = true;
+        }
 
-      if (current === undefined) {
-        return yield* new VariableNotCreated({ projectId, environmentId, variableName: name });
-      }
+        if (current === undefined) {
+          return yield* new VariableNotCreated({ projectId, environmentId, variableName: name });
+        }
 
-      if (!createdThisRun && current !== desiredPlain) {
-        yield* upsertVariable({ projectId, environmentId, name, value: desiredPlain, serviceId });
-        current = (yield* getValue(projectId, environmentId, name, serviceId)) ?? desiredPlain;
-      }
+        const desiredDigest = yield* digestOf(desiredPlain);
+        if (current === null) {
+          if (!createdThisRun && output?.digest !== desiredDigest) {
+            yield* upsertVariable({
+              projectId,
+              environmentId,
+              name,
+              value: props.value,
+              serviceId,
+            });
+          }
+          return toAttrs({ projectId, environmentId, serviceId, name, digest: desiredDigest });
+        }
 
-      const digest = yield* digestOf(current);
-      return toAttrs({ projectId, environmentId, serviceId, name, digest });
+        if (!createdThisRun && current !== desiredPlain) {
+          yield* upsertVariable({ projectId, environmentId, name, value: props.value, serviceId });
+          current = (yield* getValue(projectId, environmentId, name, serviceId)) ?? desiredPlain;
+        }
+
+        const digest = current === desiredPlain ? desiredDigest : yield* digestOf(current);
+        return toAttrs({ projectId, environmentId, serviceId, name, digest });
+      }).pipe(
+        Effect.onExit((exit) =>
+          Exit.isSuccess(exit) || !addedClaim
+            ? Effect.void
+            : releaseVariableClaim(key, (token) => token === ownerToken),
+        ),
+      );
     }),
 
-    delete: Effect.fn(function* ({ output }) {
+    delete: Effect.fn(function* ({ fqn, instanceId, output }) {
+      const stackOpt = yield* Effect.serviceOption(Stack);
+      const stack = Option.getOrUndefined(stackOpt);
+      const key = variableClaimKey(
+        stack,
+        output.projectId,
+        output.environmentId,
+        output.serviceId,
+        output.name,
+      );
+      const ownerToken = claimOwnerToken(fqn, instanceId);
       if (
         output.projectId.length === 0 ||
         output.environmentId.length === 0 ||
         output.name.length === 0
       ) {
+        yield* releaseVariableClaim(key, (token) => token === ownerToken);
         return;
       }
       yield* variableDelete({
@@ -566,5 +936,6 @@ export const VariableProvider = () =>
           Effect.map((value) => value === undefined),
         ),
       );
+      yield* releaseVariableClaim(key, (token) => token === ownerToken);
     }),
   });

@@ -3,6 +3,7 @@ import { idOf, idPending, placementChanged } from "@alchemy.run/railway/GraphQL"
 import { createRailwayName, optionalRailwayName } from "@alchemy.run/railway/Metadata";
 import { describe, expect } from "@alchemy.run/test";
 import * as Test from "@alchemy.run/test/Alchemy";
+import * as Apply from "alchemy/Apply";
 import * as Output from "alchemy/Output";
 import * as Plan from "alchemy/Plan";
 import { ResourceContext } from "alchemy/ResourceContext";
@@ -10,11 +11,13 @@ import * as Stack from "alchemy/Stack";
 import { Stage } from "alchemy/Stage";
 import { InMemoryService, State, type ResourceState } from "alchemy/State";
 import { ServerProvider as WebsiteServerProvider } from "alchemy/Website/Server";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
 
 const TEST_STACK = "railway-plan-diff";
+const OTHER_STACK = "railway-plan-diff-other";
 const TEST_STAGE = "unit";
 const INSTANCE_ID = "852f6ec2e19b66589825efe14dca2971";
 
@@ -939,6 +942,259 @@ describe(
         if (otherEnvPlan.resources.Net?.action === "replace") {
           expect(otherEnvPlan.resources.Net.deleteFirst).not.toBe(true);
         }
+      }),
+    );
+
+    test(
+      "Variable.diff replaces on pending Project replacement or unresolved name",
+      Effect.gen(function* () {
+        const ref = { projectId: "proj-1", environmentId: "env-1", workspaceId: "ws-1" };
+        yield* seedStack(TEST_STACK, {
+          Project: projectSeed("initial"),
+          Var: createdRow(
+            "Var",
+            "Railway.Variable",
+            { project: ref, name: "API_URL", value: "v1" },
+            {
+              projectId: "proj-1",
+              environmentId: "env-1",
+              serviceId: undefined,
+              name: "API_URL",
+              digest: "hash-1",
+            },
+          ),
+        });
+
+        const replacedProjectPlan = yield* runPlan(
+          TEST_STACK,
+          Effect.gen(function* () {
+            const project = yield* Railway.Project("Project", {
+              description: "initial",
+              workspaceId: "ws-2",
+            });
+            yield* Railway.Variable("Var", {
+              project,
+              name: "API_URL",
+              value: "v1",
+            });
+          }),
+        );
+        expect(replacedProjectPlan.resources.Project?.action).toBe("replace");
+        expect(replacedProjectPlan.resources.Var?.action).toBe("replace");
+
+        const unresolvedNamePlan = yield* runPlan(
+          TEST_STACK,
+          Effect.gen(function* () {
+            const fresh = yield* Railway.Service("FreshSvc", {
+              project: ref,
+              image: "hashicorp/http-echo",
+              port: 5678,
+            });
+            const unresolvedText = Output.map(fresh.url, (url) => url ?? "NEXT_URL");
+            yield* Railway.Variable("Var", {
+              project: ref,
+              name: unresolvedText,
+              value: "v1",
+            });
+          }),
+        );
+        expect(unresolvedNamePlan.resources.Var?.action).toBe("replace");
+        if (unresolvedNamePlan.resources.Var?.action === "replace") {
+          expect(unresolvedNamePlan.resources.Var.deleteFirst).toBe(true);
+        }
+      }),
+    );
+
+    test(
+      "detects staggered duplicate Railway.Variable keys in the same stack and stage while isolating distinct stacks",
+      Effect.gen(function* () {
+        const ref = { projectId: "proj-1", environmentId: "env-1", workspaceId: "ws-1" };
+        const priorVarTwo = createdRow(
+          "VarTwo",
+          "Railway.Variable",
+          { project: ref, name: "SHARED_KEY", value: "old" },
+          {
+            projectId: "proj-1",
+            environmentId: "env-1",
+            serviceId: undefined,
+            name: "SHARED_KEY",
+            digest: "hash-old",
+          },
+        );
+        yield* seedStack(TEST_STACK, {
+          VarOne: createdRow(
+            "VarOne",
+            "Railway.Variable",
+            { project: ref, name: "SHARED_KEY", value: "one" },
+            {
+              projectId: "proj-1",
+              environmentId: "env-1",
+              serviceId: undefined,
+              name: "SHARED_KEY",
+              digest: "hash-one",
+            },
+          ),
+          VarTwo: priorVarTwo,
+        });
+        yield* seedStack(OTHER_STACK, {
+          VarTwo: priorVarTwo,
+        });
+
+        const tokenConfigLayer = ConfigProvider.layer(
+          ConfigProvider.fromUnknown({
+            RAILWAY_TOKEN: "offline-placeholder",
+            RAILWAY_API_URL: "http://127.0.0.1:1",
+          }),
+        );
+
+        const sameStackPlan = yield* runPlan(
+          TEST_STACK,
+          Effect.gen(function* () {
+            yield* Railway.Variable("VarOne", {
+              project: ref,
+              name: "SHARED_KEY",
+              value: "one",
+            });
+            yield* Railway.Variable("VarTwo", {
+              project: ref,
+              name: "SHARED_KEY",
+              value: "two",
+            });
+          }),
+        );
+        expect(sameStackPlan.resources.VarOne?.action).toBe("noop");
+        expect(sameStackPlan.resources.VarTwo?.action).toBe("update");
+
+        const conflict = yield* Apply.apply(sameStackPlan).pipe(
+          Effect.provide(Railway.providers()),
+          Effect.provide(tokenConfigLayer),
+          Effect.provideService(Stage, TEST_STAGE),
+          Effect.provideService(Stack.Stack, {
+            name: TEST_STACK,
+            stage: TEST_STAGE,
+            resources: {},
+            bindings: {},
+            actions: {},
+          }),
+          Effect.flip,
+        );
+        expect(conflict).toBeInstanceOf(Railway.VariableConflict);
+
+        const otherStackPlan = yield* runPlan(
+          OTHER_STACK,
+          Railway.Variable("VarTwo", {
+            project: ref,
+            name: "SHARED_KEY",
+            value: "two",
+          }),
+        );
+        expect(otherStackPlan.resources.VarTwo?.action).toBe("update");
+
+        const otherStackError = yield* Apply.apply(otherStackPlan).pipe(
+          Effect.provide(Railway.providers()),
+          Effect.provide(tokenConfigLayer),
+          Effect.provideService(Stage, TEST_STAGE),
+          Effect.provideService(Stack.Stack, {
+            name: OTHER_STACK,
+            stage: TEST_STAGE,
+            resources: {},
+            bindings: {},
+            actions: {},
+          }),
+          Effect.flip,
+        );
+        expect(otherStackError).not.toBeInstanceOf(Railway.VariableConflict);
+      }),
+    );
+
+    test(
+      "preserves a persisted Railway.Variable claim when an in-place update fails so a later duplicate still hits VariableConflict",
+      Effect.gen(function* () {
+        const ref = { projectId: "proj-1", environmentId: "env-1", workspaceId: "ws-1" };
+        const priorVarOne = createdRow(
+          "VarOne",
+          "Railway.Variable",
+          { project: ref, name: "SHARED_KEY", value: "one" },
+          {
+            projectId: "proj-1",
+            environmentId: "env-1",
+            serviceId: undefined,
+            name: "SHARED_KEY",
+            digest: "hash-one",
+          },
+        );
+        yield* seedStack(TEST_STACK, { VarOne: priorVarOne });
+
+        const tokenConfigLayer = ConfigProvider.layer(
+          ConfigProvider.fromUnknown({
+            RAILWAY_TOKEN: "offline-placeholder",
+            RAILWAY_API_URL: "http://127.0.0.1:1",
+          }),
+        );
+
+        const failedUpdatePlan = yield* runPlan(
+          TEST_STACK,
+          Railway.Variable("VarOne", {
+            project: ref,
+            name: "SHARED_KEY",
+            value: "one-updated",
+          }),
+        );
+        expect(failedUpdatePlan.resources.VarOne?.action).toBe("update");
+
+        const { updateError, conflictError } = yield* Effect.gen(function* () {
+          const updateError = yield* Apply.apply(failedUpdatePlan).pipe(Effect.flip);
+          // Seed VarTwo after hydration so Plan.make plans an offline update while
+          // Apply.apply relies on the already-hydrated in-memory claims for VarOne.
+          yield* seedStack(TEST_STACK, {
+            VarOne: priorVarOne,
+            VarTwo: createdRow(
+              "VarTwo",
+              "Railway.Variable",
+              { project: ref, name: "SHARED_KEY", value: "old" },
+              {
+                projectId: "proj-1",
+                environmentId: "env-1",
+                serviceId: undefined,
+                name: "SHARED_KEY",
+                digest: "hash-old",
+              },
+            ),
+          });
+          const duplicatePlan = yield* runPlan(
+            TEST_STACK,
+            Effect.gen(function* () {
+              yield* Railway.Variable("VarOne", {
+                project: ref,
+                name: "SHARED_KEY",
+                value: "one",
+              });
+              yield* Railway.Variable("VarTwo", {
+                project: ref,
+                name: "SHARED_KEY",
+                value: "two",
+              });
+            }),
+          );
+          expect(duplicatePlan.resources.VarOne?.action).toBe("noop");
+          expect(duplicatePlan.resources.VarTwo?.action).toBe("update");
+          const conflictError = yield* Apply.apply(duplicatePlan).pipe(Effect.flip);
+          return { updateError, conflictError };
+        }).pipe(
+          Effect.provide(Railway.providers()),
+          Effect.provide(tokenConfigLayer),
+          Effect.provideService(Stage, TEST_STAGE),
+          Effect.provideService(Stack.Stack, {
+            name: TEST_STACK,
+            stage: TEST_STAGE,
+            resources: {},
+            bindings: {},
+            actions: {},
+          }),
+        );
+
+        expect(updateError).not.toBeInstanceOf(Railway.VariableConflict);
+        expect(conflictError).toBeInstanceOf(Railway.VariableConflict);
       }),
     );
   },

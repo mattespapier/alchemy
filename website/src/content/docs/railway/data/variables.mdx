@@ -136,9 +136,7 @@ export default class Api extends Railway.Service<Api>()(
     );
 
     return {
-      fetch: Effect.succeed(
-        HttpServerResponse.json({ name: "API_TOKEN", set: name.length > 0 }),
-      ),
+      fetch: HttpServerResponse.json({ name: "API_TOKEN", set: name.length > 0 }),
     };
   }),
 ) {}
@@ -184,6 +182,17 @@ yield* Railway.Variable("ApiSentry", {
 Railway interpolates by service **name**. Set `name` on
 Postgres/Service to the LogicalId if the template must resolve to
 that service.
+
+## Sealed variables and conflicts
+
+Railway never returns a **sealed** variable's plaintext value. When a
+managed `Railway.Variable` is sealed, a deploy with an unchanged `value`
+leaves it alone (recording `"sealed"` or the last written digest), and a
+changed `value` overwrites it while keeping the variable sealed.
+
+Declaring two `Railway.Variable` resources with the same `name` in the
+same scope (the same project, environment, and optional service) fails
+with `Railway.VariableConflict`.
 
 ## Environment
 

@@ -1,68 +1,22 @@
 import * as Railway from "@alchemy.run/railway";
 import { expect } from "@alchemy.run/test";
-import * as Test from "@alchemy.run/test/Alchemy";
-import { Query } from "@distilled.cloud/core/query";
-import { Railway as RailwaySdk } from "@distilled.cloud/railway";
 import * as Effect from "effect/Effect";
 import * as Redacted from "effect/Redacted";
 import { MinimumLogLevel } from "effect/References";
-import * as Schedule from "effect/Schedule";
-import { railwayApi } from "./limit.ts";
-import { suitePartition } from "./suiteProject.ts";
+import { makeRailwayPartitionTest } from "./railwayTest.ts";
+import { readVariables, waitUntilVariableGone } from "./variableQueries.ts";
 
-const { test } = Test.make({ limit: railwayApi, providers: Railway.providers() });
-
-const logLevel = Effect.provideService(MinimumLogLevel, process.env.DEBUG ? "Debug" : "Info");
-
-const asVariableMap = (variables: unknown): Record<string, string> => {
-  // distilled marks the variables map sensitive, so it arrives as Redacted.
-  const value = Redacted.isRedacted(variables) ? Redacted.value(variables) : variables;
-  if (value === null || typeof value !== "object" || Array.isArray(value)) {
-    return {};
-  }
-  const out: Record<string, string> = {};
-  for (const [key, item] of Object.entries(value)) {
-    if (typeof item === "string") {
-      out[key] = item;
-    }
-  }
-  return out;
-};
-
-const queryVariables = Query.fn((projectId: string, environmentId: string, serviceId?: string) =>
-  RailwaySdk.variables({
-    projectId,
-    environmentId,
-    ...(serviceId !== undefined ? { serviceId } : {}),
-    unrendered: true,
-  }),
+const { partition: sharedPartition, inPartition } = makeRailwayPartitionTest(
+  { providers: Railway.providers() },
+  "VariableRef",
 );
 
-const readVariables = (projectId: string, environmentId: string, serviceId?: string) =>
-  queryVariables(projectId, environmentId, serviceId).pipe(
-    Effect.map(asVariableMap),
-    Effect.catchTag("RailwayNotFound", () => Effect.succeed({} as Record<string, string>)),
-  );
-
-const waitUntilVariableGone = (
-  projectId: string,
-  environmentId: string,
-  name: string,
-  serviceId?: string,
-) =>
-  readVariables(projectId, environmentId, serviceId).pipe(
-    Effect.map((vars) => (Object.hasOwn(vars, name) ? ("found" as const) : ("gone" as const))),
-    Effect.repeat({
-      schedule: Schedule.spaced("1 second"),
-      until: (status) => status === "gone",
-      times: 10,
-    }),
-  );
+const logLevel = Effect.provideService(MinimumLogLevel, process.env.DEBUG ? "Debug" : "Info");
 
 const isPostgresUri = (value: string | undefined) =>
   value !== undefined && (value.startsWith("postgres://") || value.startsWith("postgresql://"));
 
-test.provider(
+inPartition(
   "upserting DATABASE_URL: Railway.ref(Db, DATABASE_URL) stores the template, not a resolved URI",
   (stack) =>
     Effect.gen(function* () {
@@ -73,7 +27,7 @@ test.provider(
 
       const created = yield* stack.deploy(
         Effect.gen(function* () {
-          const { project, environment } = yield* suitePartition;
+          const { project, environment } = yield* sharedPartition;
           const db = yield* Railway.Postgres("Db", { project, environment, public: false });
           const template = Railway.ref(db, "DATABASE_URL");
           const databaseUrl = yield* Railway.Variable("DatabaseUrl", {
@@ -134,7 +88,7 @@ test.provider(
         created.databaseUrl.name,
       );
       expect(variableGone).toEqual("gone");
-    }).pipe(logLevel),
+    }).pipe(Effect.ensuring(stack.destroy().pipe(Effect.ignore)), logLevel),
   {
     tags: [
       "provider:railway",
@@ -144,6 +98,6 @@ test.provider(
       "provider:railway:variable",
       "live",
     ],
-    timeout: 120_000,
+    timeout: 300_000,
   },
 );
