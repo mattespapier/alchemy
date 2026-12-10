@@ -69,6 +69,8 @@ import {
   sameImage,
   syncEnv,
   syncMounts,
+  managedTracingEnv,
+  tracingSwitches,
 } from "./internal/serviceInstance.ts";
 import {
   type CloudService,
@@ -123,6 +125,8 @@ const attributeInstanceFields = <E>(instance: Query<RailwayServiceInstance, E>) 
 });
 const instanceFields = <E>(instance: Query<RailwayServiceInstance, E>) => ({
   ...attributeInstanceFields(instance),
+  tracingEnabled: instance.tracingEnabled,
+  autoInstrumentationEnabled: instance.autoInstrumentationEnabled,
   // Under restart `NEVER` Railway keeps a crashed deployment `SUCCESS`; only its
   // instance reads `CRASHED`.
   latestDeployment: instance.latestDeployment.pipe(
@@ -260,6 +264,17 @@ export interface FunctionProps<
    * `sleepApplication`). When unset, the current setting is kept.
    */
   sleepApplication?: boolean;
+  /**
+   * Railway tracing. `true` turns on **Traced**, `{ autoInstrumentation: true }`
+   * also asks for auto-instrumentation (which does not instrument Bun), and
+   * `false` turns both off. When unset, the current setting is kept.
+   *
+   * With tracing on, Railway adds `OTEL_EXPORTER_OTLP_*` and `OTEL_SERVICE_NAME`
+   * on the next deploy. Alchemy sets the metrics and logs exporters to `none`
+   * because the receiver accepts traces only. An Effect-native Function exports
+   * a server span per request with its child spans.
+   */
+  tracing?: boolean | { autoInstrumentation?: boolean };
   /**
    * Region the function runs in (`us-west2`, `europe-west4-drams3a`, …).
    * Railway places replicas with `deploy.multiRegionConfig`. Omit this
@@ -607,6 +622,25 @@ const resolveFunctionProps = (
  *   path: "./fn.ts",
  *   limits: { cpu: 1, memoryBytes: 2_000_000_000 },
  * });
+ * ```
+ *
+ * ### Tracing
+ * `tracing: true` turns on Railway tracing. An Effect-native Function
+ * continues the edge's trace with a server span per request.
+ *
+ * **Example:** Traced Function
+ * ```typescript
+ * export default class Ping extends Railway.Function<Ping>()(
+ *   "Ping",
+ *   { project: Site, main: import.meta.url, tracing: true },
+ *   Effect.gen(function* () {
+ *     return {
+ *       fetch: Effect.succeed(HttpServerResponse.text("ok")).pipe(
+ *         Effect.withSpan("ping"),
+ *       ),
+ *     };
+ *   }),
+ * ) {}
  * ```
  *
  * ### Schemaless RPC
@@ -1154,6 +1188,17 @@ const instanceSettingsDelta = (input: {
     delta.sleepApplication = input.props.sleepApplication;
     changed = true;
   }
+  const tracing = tracingSwitches(input.props.tracing);
+  if (tracing !== undefined) {
+    if ((instance?.tracingEnabled ?? false) !== tracing.tracingEnabled) {
+      delta.tracingEnabled = tracing.tracingEnabled;
+      changed = true;
+    }
+    if ((instance?.autoInstrumentationEnabled ?? false) !== tracing.autoInstrumentationEnabled) {
+      delta.autoInstrumentationEnabled = tracing.autoInstrumentationEnabled;
+      changed = true;
+    }
+  }
   // `serviceInstanceUpdate` defaults `numReplicas` to 1 when omitted.
   // Pass the desired or observed count so a scale is not reset.
   const numReplicas = input.props.replicas ?? instance?.numReplicas;
@@ -1680,6 +1725,9 @@ export const FunctionProvider = () =>
           }
           let needsDeploy = false;
 
+          // Railway's switch before this reconcile changes it: an omitted `tracing` keeps it,
+          // and exporter settings written while it was on are ours to remove.
+          const observedTracing = instance?.tracingEnabled ?? undefined;
           let knownConfig: { readonly config: EnvironmentConfig | undefined } | undefined;
           const instanceDelta = instanceSettingsDelta({
             instance,
@@ -1752,15 +1800,24 @@ export const FunctionProvider = () =>
             if (limitsSync.changed) needsDeploy = true;
           }
 
+          const tracingVars = managedTracingEnv({
+            next: props.tracing,
+            previous: olds?.tracing,
+            observed: observedTracing,
+          });
           const envChanged = yield* syncEnv({
             projectId,
             environmentId,
             serviceId: current.id,
-            desired: env,
+            desired: {
+              ...tracingVars.desired,
+              ...env,
+            },
             previous: {
               ...(olds?.port !== undefined || olds?.main !== undefined ? { PORT: "" } : {}),
               ...(olds?.main !== undefined ? hosted.alchemyEnv : {}),
               ...Object.fromEntries((output?.boundEnvKeys ?? []).map((name) => [name, ""])),
+              ...tracingVars.previous,
               ...toEnvRecord(olds?.env),
             },
           });

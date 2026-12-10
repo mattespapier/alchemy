@@ -235,3 +235,45 @@ export const syncMounts = Effect.fn(function* (input: {
   }
   return attachedAny;
 });
+
+export type TracingProp = boolean | { readonly autoInstrumentation?: boolean } | undefined;
+
+export const tracingSwitches = (tracing: TracingProp) =>
+  tracing === undefined
+    ? undefined
+    : {
+        tracingEnabled: tracing !== false,
+        autoInstrumentationEnabled:
+          typeof tracing === "object" && tracing.autoInstrumentation === true,
+      };
+
+/**
+ * Railway's OTLP receiver accepts traces only, so turn off metrics and logs
+ * export.
+ */
+const tracingEnv = (tracing: TracingProp): Record<string, string> =>
+  tracing === undefined || tracing === false
+    ? {}
+    : { OTEL_METRICS_EXPORTER: "none", OTEL_LOGS_EXPORTER: "none" };
+
+/**
+ * Desired and previous tracing env entries for `syncEnv`. When the new Alchemy
+ * declaration omits `tracing` and the previous declaration either omitted it or
+ * disabled it (`false`), returns empty maps so out-of-band
+ * `OTEL_METRICS_EXPORTER` / `OTEL_LOGS_EXPORTER` settings are never overwritten
+ * or removed.
+ */
+export const managedTracingEnv = (input: {
+  readonly next: TracingProp;
+  readonly previous: TracingProp;
+  readonly observed: boolean | undefined;
+}): {
+  readonly desired: Record<string, string>;
+  readonly previous: Record<string, string>;
+} =>
+  input.next === undefined && (input.previous === undefined || input.previous === false)
+    ? { desired: {}, previous: {} }
+    : {
+        desired: tracingEnv(input.next ?? input.observed),
+        previous: tracingEnv(input.previous ?? input.observed),
+      };

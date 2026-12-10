@@ -137,7 +137,7 @@ const waitUntilNoServiceDomains = (input: {
   );
 
 inPartition.skipIf(!!process.env.FAST)(
-  "create, serve, list, update, and delete an image service",
+  "create, serve, list, update, trace, and delete an image service",
   (stack) =>
     Effect.gen(function* () {
       yield* stack.destroy();
@@ -440,6 +440,82 @@ inPartition.skipIf(!!process.env.FAST)(
       expect(remainingIds).toContain(foreignDomainId);
       expect(remainingIds).not.toContain(publicUpdate.api.domainId);
 
+      const traced = (tracing: Railway.ServiceProps["tracing"]) =>
+        Effect.gen(function* () {
+          const { project, environment } = yield* sharedPartition;
+          const api = yield* Railway.Service("Api", {
+            project,
+            environment,
+            image: "hashicorp/http-echo",
+            port: 5678,
+            name: nextName,
+            healthcheckPath: "/health",
+            publicDomain: false,
+            tracing,
+          });
+          return { api };
+        });
+      const { projectId, environmentId, serviceId } = privateWithForeignDomain.api;
+
+      yield* stack.deploy(traced(true));
+      expect(yield* readTracingSwitches(environmentId, serviceId)).toEqual({
+        tracingEnabled: true,
+        autoInstrumentationEnabled: false,
+      });
+      const tracingVarsOn = yield* readServiceVariables(projectId, environmentId, serviceId);
+      expect({
+        OTEL_METRICS_EXPORTER: tracingVarsOn.OTEL_METRICS_EXPORTER,
+        OTEL_LOGS_EXPORTER: tracingVarsOn.OTEL_LOGS_EXPORTER,
+      }).toEqual({
+        OTEL_METRICS_EXPORTER: "none",
+        OTEL_LOGS_EXPORTER: "none",
+      });
+
+      const auto = yield* Effect.result(stack.deploy(traced({ autoInstrumentation: true })));
+      if (Result.isSuccess(auto)) {
+        expect(yield* readTracingSwitches(environmentId, serviceId)).toEqual({
+          tracingEnabled: true,
+          autoInstrumentationEnabled: true,
+        });
+      } else {
+        expect({
+          _tag: auto.failure._tag,
+          message: "message" in auto.failure ? auto.failure.message : undefined,
+        }).toEqual({
+          _tag: "RailwayValidationError",
+          message: expect.stringMatching(/Auto-instrumentation is not available/i),
+        });
+      }
+
+      // Omitting `tracing` keeps Railway's switches and OTLP exporter variables.
+      yield* stack.deploy(traced(undefined));
+      expect(yield* readTracingSwitches(environmentId, serviceId)).toEqual({
+        tracingEnabled: true,
+        autoInstrumentationEnabled: Result.isSuccess(auto),
+      });
+      const tracingVarsKept = yield* readServiceVariables(projectId, environmentId, serviceId);
+      expect({
+        OTEL_METRICS_EXPORTER: tracingVarsKept.OTEL_METRICS_EXPORTER,
+        OTEL_LOGS_EXPORTER: tracingVarsKept.OTEL_LOGS_EXPORTER,
+      }).toEqual({
+        OTEL_METRICS_EXPORTER: "none",
+        OTEL_LOGS_EXPORTER: "none",
+      });
+
+      yield* stack.deploy(traced(false));
+      expect(yield* readTracingSwitches(environmentId, serviceId)).toEqual({
+        tracingEnabled: false,
+        autoInstrumentationEnabled: false,
+      });
+      const tracingVarsOff = yield* readServiceVariables(projectId, environmentId, serviceId);
+      expect({
+        OTEL_METRICS_EXPORTER: tracingVarsOff.OTEL_METRICS_EXPORTER,
+        OTEL_LOGS_EXPORTER: tracingVarsOff.OTEL_LOGS_EXPORTER,
+      }).toEqual({
+        OTEL_METRICS_EXPORTER: undefined,
+        OTEL_LOGS_EXPORTER: undefined,
+      });
+
       yield* stack.destroy();
 
       const gone = yield* waitUntilGone(created.api.serviceId);
@@ -543,7 +619,7 @@ const upsertHandMadeVariable = Query.fn(
 );
 
 test.provider.skipIf(!!process.env.FAST)(
-  "create a service with a volume in a region, then move it, drop a removed env key, and protect it",
+  "create a traced service with a volume in a region at one replica, then move it, drop a removed env key, and protect it",
   (stack) =>
     Effect.gen(function* () {
       yield* stack.destroy();
@@ -570,6 +646,7 @@ test.provider.skipIf(!!process.env.FAST)(
             port: 5678,
             publicDomain: false,
             env: props.env,
+            tracing: true,
             ...(props.region !== undefined ? { region: props.region } : {}),
             ...(props.replicas !== undefined ? { replicas: props.replicas } : {}),
           }).pipe(RemovalPolicy.protect(props.protect ?? false));
@@ -593,6 +670,10 @@ test.provider.skipIf(!!process.env.FAST)(
       const { projectId, environmentId, serviceId } = created.api;
       const where = { environmentId, projectId, serviceId };
       expect(yield* placedReplicas(where)).toEqual({ [region]: 1 });
+      expect(yield* readTracingSwitches(environmentId, serviceId)).toEqual({
+        tracingEnabled: true,
+        autoInstrumentationEnabled: false,
+      });
       const before = yield* readServiceVariables(projectId, environmentId, serviceId);
       expect({
         WORKERS: before.WORKERS,
@@ -1020,6 +1101,14 @@ inPartition(
     timeout: 120_000,
   },
 );
+
+const readTracingSwitches = Query.fn((environmentId: string, serviceId: string) => {
+  const instance = RailwayApi.serviceInstance({ environmentId, serviceId });
+  return {
+    tracingEnabled: instance.tracingEnabled,
+    autoInstrumentationEnabled: instance.autoInstrumentationEnabled,
+  };
+});
 
 const readEdgeRules = Query.fn((environmentId: string, serviceId: string) =>
   RailwayApi.serviceInstance({ environmentId, serviceId }).edgeConfig.pipe(

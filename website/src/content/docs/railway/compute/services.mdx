@@ -330,6 +330,24 @@ const api = yield* Railway.Service("Api", {
 });
 ```
 
+## Tracing
+
+Set `tracing: true` to turn on Railway tracing on a Service. An
+Effect-native Service exports server spans under Railway's edge request
+span on the project's **Traces** page. Pass
+`tracing: { autoInstrumentation: true }` to enable Railway's eBPF
+auto-instrumentation as well. Omit `tracing` to leave Railway's current
+setting unchanged, or pass `tracing: false` to turn it off.
+
+```typescript
+const api = yield* Railway.Service("Api", {
+  project: site,
+  image: "hashicorp/http-echo",
+  port: 5678,
+  tracing: { autoInstrumentation: true },
+});
+```
+
 ## Canvas groups
 
 [`Railway.Group`](/providers/railway/group) organizes services,

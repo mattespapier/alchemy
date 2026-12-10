@@ -1,3 +1,4 @@
+import { managedTracingEnv } from "@alchemy.run/railway/internal/serviceInstance";
 import {
   ServiceRegistryCredentialsInvalid,
   hasStoredRegistryCredentials,
@@ -258,4 +259,36 @@ describe("Railway service registry credentials", { tags }, () => {
       }
     }),
   );
+});
+
+describe("Railway service OpenTelemetry tracing env", { tags }, () => {
+  it("never injects or clears OTEL exporter vars when tracing is unset in both old and new props", () => {
+    expect(managedTracingEnv({ next: undefined, previous: undefined, observed: true })).toEqual({
+      desired: {},
+      previous: {},
+    });
+    expect(managedTracingEnv({ next: undefined, previous: undefined, observed: false })).toEqual({
+      desired: {},
+      previous: {},
+    });
+    expect(managedTracingEnv({ next: undefined, previous: false, observed: true })).toEqual({
+      desired: {},
+      previous: {},
+    });
+  });
+
+  it("sets OTEL exporter vars when tracing is enabled and removes them when disabled", () => {
+    expect(managedTracingEnv({ next: true, previous: undefined, observed: false })).toEqual({
+      desired: { OTEL_METRICS_EXPORTER: "none", OTEL_LOGS_EXPORTER: "none" },
+      previous: {},
+    });
+    expect(managedTracingEnv({ next: undefined, previous: true, observed: true })).toEqual({
+      desired: { OTEL_METRICS_EXPORTER: "none", OTEL_LOGS_EXPORTER: "none" },
+      previous: { OTEL_METRICS_EXPORTER: "none", OTEL_LOGS_EXPORTER: "none" },
+    });
+    expect(managedTracingEnv({ next: false, previous: true, observed: true })).toEqual({
+      desired: {},
+      previous: { OTEL_METRICS_EXPORTER: "none", OTEL_LOGS_EXPORTER: "none" },
+    });
+  });
 });

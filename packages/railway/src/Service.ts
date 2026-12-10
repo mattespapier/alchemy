@@ -408,6 +408,18 @@ export interface ServiceProps extends PlatformProps {
    */
   watchPatterns?: string[];
   /**
+   * Railway tracing. `true` turns on **Traced**, `{ autoInstrumentation: true }`
+   * also turns on eBPF auto-instrumentation, and `false` turns both off. When
+   * unset, the current setting is kept.
+   *
+   * With tracing on, Railway adds `OTEL_EXPORTER_OTLP_*` and `OTEL_SERVICE_NAME`
+   * on the next deploy. Alchemy sets the metrics and logs exporters to `none`
+   * because the receiver accepts traces only. An Effect-native program exports
+   * its spans there. Setting `OTEL_EXPORTER_OTLP_ENDPOINT` yourself stops Railway
+   * adding its variables.
+   */
+  tracing?: boolean | { autoInstrumentation?: boolean };
+  /**
    * Rules Railway applies at its edge, in priority order: block, allow,
    * challenge, redirect or override caching. They apply to every domain of the
    * service, so it needs a public domain. An invalid ruleset fails with
@@ -894,6 +906,35 @@ const createServiceRuntimeContext = (id: string): ServiceRuntimeContext => {
  *   project: site,
  *   image: "hashicorp/http-echo",
  *   cronSchedule: "0 * * * *",
+ * });
+ * ```
+ *
+ * ### Tracing
+ * `tracing: true` turns on Railway tracing. The Effect-native program's spans
+ * show under the edge's request span on the project's **Traces** page.
+ *
+ * **Example:** Traced Service
+ * ```typescript
+ * export default class Api extends Railway.Service<Api>()(
+ *   "Api",
+ *   { project: Site, main: import.meta.url, tracing: true },
+ *   Effect.gen(function* () {
+ *     return {
+ *       fetch: Effect.succeed(HttpServerResponse.text("hello")).pipe(
+ *         Effect.withSpan("hello"),
+ *       ),
+ *     };
+ *   }),
+ * ) {}
+ * ```
+ *
+ * **Example:** Automatic instrumentation of an image
+ * ```typescript
+ * const api = yield* Railway.Service("Api", {
+ *   project: site,
+ *   image: "hashicorp/http-echo",
+ *   port: 5678,
+ *   tracing: { autoInstrumentation: true },
  * });
  * ```
  *

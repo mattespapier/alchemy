@@ -23,6 +23,7 @@ import UnboundFn from "./fixtures/fn-binding-env-unbound.ts";
 import Ping, { PingEnvironment } from "./fixtures/ping.ts";
 import { Cache } from "./fixtures/redis-shared.ts";
 import { SuiteEnvironment } from "./fixtures/suite-env.ts";
+import TracedFn from "./fixtures/traced-fn.ts";
 import { DeploymentFailed, NotServing } from "./notServing.ts";
 import { makeRailwayPartitionTest } from "./railwayTest.ts";
 import { placedRegions } from "./regionPlacement.ts";
@@ -1248,5 +1249,80 @@ inPartition(
       "live",
     ],
     timeout: 600_000,
+  },
+);
+
+const readTracingSwitches = Query.fn((environmentId: string, serviceId: string) => {
+  const instance = RailwayApi.serviceInstance({ environmentId, serviceId });
+  return {
+    tracingEnabled: instance.tracingEnabled,
+    autoInstrumentationEnabled: instance.autoInstrumentationEnabled,
+  };
+});
+
+const readTracingStatus = Query.fn((environmentId: string) =>
+  RailwayApi.tracingStatus({ environmentId }).pipe(
+    Query.map((row) => ({ serviceId: row.serviceId, lastServiceSpanAt: row.lastServiceSpanAt })),
+  ),
+);
+
+inPartition(
+  "a traced Effect-native Function exports its spans to Railway",
+  (stack) =>
+    Effect.gen(function* () {
+      yield* stack.destroy();
+      const { environment } = yield* sharedPartition;
+
+      const created = yield* stack.deploy(
+        Effect.gen(function* () {
+          const fn = yield* TracedFn;
+          return { fn };
+        }).pipe(Effect.provideService(SuiteEnvironment, environment)),
+      );
+      const { environmentId, serviceId } = created.fn;
+      expect((yield* readTracingSwitches(environmentId, serviceId)).tracingEnabled).toEqual(true);
+
+      const client = yield* HttpClient.HttpClient;
+      const get = client.get(created.fn.url!).pipe(
+        Effect.timeout("10 seconds"),
+        Effect.flatMap((res) =>
+          res.status === 200
+            ? res.text
+            : res.text.pipe(
+                Effect.flatMap((text) =>
+                  Effect.fail(new NotServing({ status: res.status, body: text })),
+                ),
+              ),
+        ),
+      );
+      const body = yield* get.pipe(
+        // An uploaded Function installs its packages as it starts.
+        Effect.retry({ schedule: Schedule.spaced("6 seconds"), times: 10 }),
+        withDeploymentLogs(environmentId, serviceId),
+      );
+      expect(body).toEqual("traced");
+
+      // Railway records when the app (not the edge) last exported a span.
+      const status = yield* readTracingStatus(environmentId).pipe(
+        Effect.map((rows) => rows.find((row) => row.serviceId === serviceId)),
+        Effect.repeat({
+          schedule: Schedule.spaced("5 seconds"),
+          until: (row) => row?.lastServiceSpanAt != null,
+          times: 10,
+        }),
+      );
+      expect(status?.lastServiceSpanAt).toEqual(expect.any(String));
+
+      yield* stack.destroy();
+      expect(yield* waitUntilGone(serviceId)).toEqual("gone");
+    }).pipe(logLevel),
+  {
+    tags: [
+      "provider:railway",
+      "provider:railway:function",
+      "provider:railway:projectenvironment",
+      "live",
+    ],
+    timeout: 450_000,
   },
 );

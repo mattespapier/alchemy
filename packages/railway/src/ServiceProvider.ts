@@ -59,6 +59,9 @@ import {
   sameImage,
   syncEnv,
   syncMounts,
+  managedTracingEnv,
+  tracingSwitches,
+  type TracingProp,
 } from "./internal/serviceInstance.ts";
 import {
   type CloudService,
@@ -182,6 +185,8 @@ const instanceFields = <E>(instance: Query<RailwayServiceInstance, E>) => ({
   rootDirectory: instance.rootDirectory,
   startCommand: instance.startCommand,
   watchPatterns: instance.watchPatterns,
+  tracingEnabled: instance.tracingEnabled,
+  autoInstrumentationEnabled: instance.autoInstrumentationEnabled,
 });
 type ServiceInstanceResponse = UnwrapPlan<ReturnType<typeof instanceFields>>;
 
@@ -384,6 +389,7 @@ const instanceSettingsDelta = (input: {
     dockerfilePath?: string | null;
     builder?: Builder;
     watchPatterns?: string[];
+    tracing?: TracingProp;
   };
 }): ServiceInstanceUpdateInput | undefined => {
   const instance = input.instance;
@@ -509,6 +515,23 @@ const instanceSettingsDelta = (input: {
       instance?.dockerfilePath,
     ) || changed;
   changed = assignIfChanged(delta, "builder", input.props.builder, instance?.builder) || changed;
+  const tracing = tracingSwitches(input.props.tracing);
+  if (tracing !== undefined) {
+    changed =
+      assignIfChanged(
+        delta,
+        "tracingEnabled",
+        tracing.tracingEnabled,
+        instance?.tracingEnabled ?? false,
+      ) || changed;
+    changed =
+      assignIfChanged(
+        delta,
+        "autoInstrumentationEnabled",
+        tracing.autoInstrumentationEnabled,
+        instance?.autoInstrumentationEnabled ?? false,
+      ) || changed;
+  }
 
   const watchPatterns = input.props.watchPatterns;
   if (watchPatterns !== undefined && !sameWatchPatterns(instance?.watchPatterns, watchPatterns)) {
@@ -1898,6 +1921,9 @@ export const ServiceProvider = () =>
               (source.mode === "repo" && props.dockerfilePath === undefined));
           const dockerfilePath =
             localPrepared?.dockerfilePath ?? (clearsDockerfilePath ? null : props.dockerfilePath);
+          // Railway's switch before this reconcile changes it: an omitted `tracing` keeps it,
+          // and exporter settings written while it was on are ours to remove.
+          const observedTracing = instance?.tracingEnabled ?? undefined;
           const oldSource =
             olds !== undefined
               ? yield* resolveRailwayServiceSource(olds).pipe(Effect.option)
@@ -2065,11 +2091,19 @@ export const ServiceProvider = () =>
             }
           }
 
+          const tracingVars = managedTracingEnv({
+            next: props.tracing,
+            previous: olds?.tracing,
+            observed: observedTracing,
+          });
           const envChanged = yield* syncEnv({
             projectId,
             environmentId,
             serviceId: current.id,
-            desired: env,
+            desired: {
+              ...tracingVars.desired,
+              ...env,
+            },
             previous: {
               ...((plainEnvValue(output?.rpcToken) ?? "").length > 0
                 ? { [RPC_TOKEN_ENV]: "" }
@@ -2077,6 +2111,7 @@ export const ServiceProvider = () =>
               ...(olds?.port !== undefined || olds?.main !== undefined ? { PORT: "" } : {}),
               ...(olds?.main !== undefined ? hosted.alchemyEnv : {}),
               ...Object.fromEntries((output?.boundEnvKeys ?? []).map((name) => [name, ""])),
+              ...tracingVars.previous,
               ...toEnvRecord(olds?.env),
             },
           });

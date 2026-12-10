@@ -142,12 +142,14 @@ const job = yield* Railway.Function("Cleanup", {
 });
 ```
 
-## Replicas, limits, and IPv6 egress
+## Replicas, limits, outbound IPv6, and tracing
 
 `replicas` sets the number of instances in `region` (or the function's
 current region), `limits` caps each replica's vCPUs (`cpu`) and memory
-(`memoryBytes`), and `ipv6Egress` toggles outbound IPv6 connections.
-Omit any of them to leave Railway's current setting alone; pass
+(`memoryBytes`), `ipv6Egress` toggles outbound IPv6 connections, and
+`tracing: true` (or `{ autoInstrumentation: true }`) enables Railway
+tracing so Effect-native Functions export spans under the edge request
+span. Omit any of them to leave Railway's current setting alone; pass
 `limits: null` to clear both limits. A Function with a mounted Volume
 and more than one replica fails with `VolumeWithReplicas`.
 
@@ -159,6 +161,7 @@ const ping = yield* Railway.Function("Ping", {
   replicas: 2,
   limits: { cpu: 0.5, memoryBytes: 1_000_000_000 },
   ipv6Egress: true,
+  tracing: true,
 });
 ```
 
