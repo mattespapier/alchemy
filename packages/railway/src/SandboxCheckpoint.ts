@@ -1,27 +1,25 @@
-import { Query, type UnwrapPlan } from "@distilled.cloud/core/query";
-import {
-  Railway,
-  type SandboxCheckpoint as RailwaySandboxCheckpoint,
-} from "@distilled.cloud/railway";
 import { OwnedBySomeoneElse, unownedUnlessPrevious } from "alchemy/AdoptPolicy";
 import { isResolved } from "alchemy/Diff";
+import * as Output from "alchemy/Output";
 import * as Provider from "alchemy/Provider";
 import { Resource } from "alchemy/Resource";
 import * as Effect from "effect/Effect";
-import { waitUntilDeleted } from "./GraphQL.ts";
-import { createRailwayName, matchesAlchemyPhysicalName } from "./Metadata.ts";
-import { ownedProjects, projectEnvironmentIds } from "./Project.ts";
+import {
+  waitUntilDeleted,
+  idPending,
+  environmentIdOf,
+  idOf,
+  sandboxCheckpointCreate,
+  sandboxCheckpointDelete,
+  sandboxCheckpointRename,
+  sandboxCheckpoints,
+  type CloudCheckpoint,
+} from "./GraphQL.ts";
+import { resolveAdopt } from "./internal/racedCreate.ts";
+import { createRailwayName } from "./Metadata.ts";
+import { listInOwnedProjects } from "./Project.ts";
 import type { Providers } from "./Providers.ts";
 import type { SandboxIdentity } from "./Sandbox.ts";
-
-const checkpointFields = <E>(checkpoint: Query<RailwaySandboxCheckpoint, E>) => ({
-  id: checkpoint.id,
-  key: checkpoint.key,
-  environmentId: checkpoint.environmentId,
-  createdAt: checkpoint.createdAt,
-});
-
-type CloudCheckpoint = UnwrapPlan<ReturnType<typeof checkpointFields>>;
 
 export interface SandboxCheckpointProps {
   /**
@@ -78,6 +76,7 @@ export type SandboxCheckpoint = Resource<
  * ### Capture a sandbox
  * **Example:** Managed snapshot
  * ```typescript
+ * const site = yield* Railway.Project("Site");
  * const box = yield* Railway.Sandbox("Box", { environment: site });
  * const checkpoint = yield* Railway.SandboxCheckpoint("Prepared", {
  *   sandbox: box,
@@ -87,6 +86,9 @@ export type SandboxCheckpoint = Resource<
  * ### Restore a checkpoint
  * **Example:** Boot an independent sandbox
  * ```typescript
+ * const site = yield* Railway.Project("Site");
+ * const box = yield* Railway.Sandbox("Box", { environment: site });
+ * const checkpoint = yield* Railway.SandboxCheckpoint("Prepared", { sandbox: box });
  * const restored = yield* Railway.Sandbox("Restored", {
  *   environment: site,
  *   template: { name: checkpoint.key },
@@ -96,10 +98,13 @@ export type SandboxCheckpoint = Resource<
  * ### Adopt an existing checkpoint
  * **Example:** Manage a named snapshot without recapturing it
  * ```typescript
+ * import * as Alchemy from "alchemy";
+ * const site = yield* Railway.Project("Site");
+ * const box = yield* Railway.Sandbox("Box", { environment: site });
  * const checkpoint = yield* Railway.SandboxCheckpoint("Prepared", {
  *   sandbox: box,
  *   name: "after-deps",
- * }).pipe(Alchemy.adopt(true));
+ * }).pipe(Alchemy.AdoptPolicy.adopt(true));
  * ```
  *
  * @see https://docs.railway.com/sandboxes#checkpoints
@@ -108,25 +113,6 @@ export type SandboxCheckpoint = Resource<
  * @product Sandbox
  */
 export const SandboxCheckpoint = Resource<SandboxCheckpoint>("Railway.SandboxCheckpoint");
-
-const listCheckpoints = Query.fn((environmentId: string) =>
-  Railway.sandboxCheckpoints({ environmentId }).pipe(Query.map(checkpointFields)),
-);
-
-const sandboxCheckpointCreate = Query.fn(
-  (input: { environmentId: string; sandboxId: string; name: string }) =>
-    checkpointFields(Railway.sandboxCheckpointCreate(input)),
-);
-
-const sandboxCheckpointRename = Query.fn(
-  (input: { environmentId: string; id: string; name: string }) =>
-    checkpointFields(Railway.sandboxCheckpointRename(input)),
-);
-
-/** Railway answers a missing checkpoint with `false`, not an error. */
-const sandboxCheckpointDelete = Query.fn((input: { environmentId: string; id: string }) =>
-  Railway.sandboxCheckpointDelete(input),
-);
 
 const toAttrs = (
   checkpoint: CloudCheckpoint,
@@ -170,21 +156,59 @@ const conflict = (id: string, name: string) =>
     physicalName: name,
   });
 
+const observeUnrecordedCheckpoint = Effect.fn(function* (input: {
+  id: string;
+  props: SandboxCheckpointProps | undefined;
+  previous?: SandboxCheckpoint["Attributes"];
+}) {
+  const environmentId = input.props?.sandbox?.environmentId;
+  if (environmentId === undefined) return undefined;
+  const items = yield* sandboxCheckpoints(environmentId);
+  const generatedName = yield* createRailwayName(input.id);
+  const name = input.props?.name ?? generatedName;
+  const found = items.find((item) => item.key === name);
+  if (found === undefined) return undefined;
+  const attrs = toAttrs(found, input.props?.sandbox?.sandboxId);
+  if (found.key === generatedName) return attrs;
+  // A delete-first replacement that keeps its name finds the generation it replaces.
+  return unownedUnlessPrevious(
+    attrs,
+    input.previous !== undefined && input.previous.createdAt === found.createdAt
+      ? input.previous
+      : undefined,
+    "sandboxCheckpointId",
+  );
+});
+
 export const SandboxCheckpointProvider = () =>
   Provider.succeed(SandboxCheckpoint, {
     stables: ["environmentId", "sandboxId"],
     nuke: { dependsOn: ["Railway.Project", "Railway.Environment"] },
 
     diff: Effect.fn(function* ({ news, output }) {
-      if (!isResolved(news) || output === undefined) return;
+      if (news === undefined || output === undefined) return;
+      if (Output.isExpr(news) || !("sandbox" in news)) {
+        return { action: "replace" as const, deleteFirst: true };
+      }
+      const sandbox = news.sandbox;
+      const name = "name" in news ? news.name : undefined;
+      const nextSandboxId = idOf(sandbox, "sandboxId");
+      const nextEnvId = environmentIdOf(sandbox);
+      const sandboxChanged =
+        (nextSandboxId !== undefined && nextSandboxId !== output.sandboxId) ||
+        (nextEnvId !== undefined && nextEnvId !== output.environmentId);
       if (
-        news.sandbox.sandboxId !== output.sandboxId ||
-        news.sandbox.environmentId !== output.environmentId
+        idPending(sandbox, "sandboxId") ||
+        idPending(sandbox, "environmentId") ||
+        sandboxChanged
       ) {
+        const sameOrPendingEnv =
+          idPending(sandbox, "environmentId") || nextEnvId === output.environmentId;
+        const sameOrPendingName =
+          name !== undefined && (!isResolved(name) || (name.length > 0 && name === output.name));
         return {
           action: "replace" as const,
-          deleteFirst:
-            news.sandbox.environmentId === output.environmentId && news.name === output.name,
+          deleteFirst: sameOrPendingEnv && sameOrPendingName,
         };
       }
     }),
@@ -192,8 +216,8 @@ export const SandboxCheckpointProvider = () =>
     read: Effect.fn(function* ({ id, olds, output, previous }) {
       const environmentId = output?.environmentId ?? olds?.sandbox?.environmentId;
       if (environmentId === undefined) return;
-      const items = yield* listCheckpoints(environmentId);
       if (output !== undefined) {
+        const items = yield* sandboxCheckpoints(environmentId);
         const found = yield* findRecordedCheckpoint(id, olds, output, items);
         if (found === undefined) return;
         if (found.createdAt !== output.createdAt) {
@@ -201,47 +225,36 @@ export const SandboxCheckpointProvider = () =>
         }
         return toAttrs(found, output.sandboxId);
       }
-      const generatedName = yield* createRailwayName(id);
-      const name = olds?.name ?? generatedName;
-      const found = items.find((item) => item.key === name);
-      if (found === undefined) return;
-      const attrs = toAttrs(found, olds?.sandbox?.sandboxId);
-      // A delete-first replacement that keeps its name finds the generation it replaces.
-      return found.key === generatedName
-        ? attrs
-        : unownedUnlessPrevious(attrs, previous, "sandboxCheckpointId");
+      return yield* observeUnrecordedCheckpoint({ id, props: olds, previous });
     }),
 
-    list: Effect.fn(function* () {
-      const projects = yield* ownedProjects();
-      const rows = yield* Effect.forEach(projects, (project) =>
-        Effect.gen(function* () {
-          const environments = yield* projectEnvironmentIds(project);
-          return (yield* Effect.forEach(environments, (environmentId) =>
-            listCheckpoints(environmentId).pipe(
-              Effect.map((items) =>
-                items
-                  .filter((item) => matchesAlchemyPhysicalName(item.key))
-                  .map((item) => toAttrs(item)),
-              ),
+    list: () =>
+      listInOwnedProjects("sandboxCheckpoint", ({ environmentIds, owns }) =>
+        Effect.forEach(environmentIds, (environmentId) =>
+          sandboxCheckpoints(environmentId).pipe(
+            Effect.map((items) =>
+              items
+                .filter((item) =>
+                  owns("sandboxCheckpoint", { id: item.id, name: item.key }, environmentId),
+                )
+                .map((item) => toAttrs(item)),
             ),
-          )).flat();
-        }),
-      );
-      return rows.flat();
-    }),
+          ),
+        ).pipe(Effect.map((nested) => nested.flat())),
+      ),
 
-    reconcile: Effect.fn(function* ({ id, news, output }) {
+    reconcile: Effect.fn(function* ({ id, fqn, news, output }) {
       const { sandboxId, environmentId } = news.sandbox;
       const generatedName = yield* createRailwayName(id);
       const name = news.name ?? generatedName;
-      const items = yield* listCheckpoints(environmentId);
+      const adopt = yield* resolveAdopt(fqn);
+      const items = yield* sandboxCheckpoints(environmentId);
       let current = output
         ? items.find((item) => item.id === output.sandboxCheckpointId)
         : items.find((item) => item.key === name);
       if (
         current !== undefined &&
-        (output ? !sameCapture(current, output) : current.key !== generatedName)
+        (output ? !sameCapture(current, output) : current.key !== generatedName && !adopt)
       ) {
         return yield* conflict(id, current.key);
       }
@@ -268,14 +281,16 @@ export const SandboxCheckpointProvider = () =>
     }),
 
     delete: Effect.fn(function* ({ id, olds, output }) {
-      const items = yield* listCheckpoints(output.environmentId);
+      const items = yield* sandboxCheckpoints(output.environmentId);
       const current = yield* findRecordedCheckpoint(id, olds, output, items);
-      if (current === undefined || current.createdAt !== output.createdAt) return;
+      if (current === undefined || current.createdAt !== output.createdAt) {
+        return;
+      }
       yield* sandboxCheckpointDelete({ environmentId: output.environmentId, id: current.id });
       yield* waitUntilDeleted(
         "SandboxCheckpoint",
         current.id,
-        listCheckpoints(output.environmentId).pipe(
+        sandboxCheckpoints(output.environmentId).pipe(
           Effect.map(
             (rows) =>
               !rows.some((item) => item.id === current.id && item.createdAt === current.createdAt),

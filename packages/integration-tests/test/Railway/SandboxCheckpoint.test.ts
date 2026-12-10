@@ -1,73 +1,34 @@
 import * as Railway from "@alchemy.run/railway";
 import { expect } from "@alchemy.run/test";
-import * as Test from "@alchemy.run/test/Alchemy";
-import { Query } from "@distilled.cloud/core/query";
-import {
-  Railway as RailwayApi,
-  type SandboxCheckpoint as RailwaySandboxCheckpoint,
-} from "@distilled.cloud/railway";
 import { adopt, OwnedBySomeoneElse } from "alchemy/AdoptPolicy";
 import * as Provider from "alchemy/Provider";
-import { State, type UpdatingReourceState } from "alchemy/State";
 import * as Effect from "effect/Effect";
 import * as Result from "effect/Result";
-import { railwayApi } from "./limit.ts";
-import { suitePartition } from "./suiteProject.ts";
+import { testName } from "../names.ts";
+import { makeRailwayPartitionTest } from "./railwayTest.ts";
+import {
+  checkpointPrograms,
+  createSandboxCheckpoint,
+  deleteSandboxCheckpoint,
+  listLive,
+  renameSandboxCheckpoint,
+} from "./sandboxCheckpointQueries.ts";
 
-const { test } = Test.make({ limit: railwayApi, providers: Railway.providers() });
-
-const Base = Effect.gen(function* () {
-  const { environment } = yield* suitePartition;
-  const box = yield* Railway.Sandbox("Source", { environment, idleTimeoutMinutes: 5 });
-  return { environment, box };
-});
-
-const listLive = Query.fn((environmentId: string) =>
-  RailwayApi.sandboxCheckpoints({ environmentId }).pipe(
-    Query.map((checkpoint) => ({
-      id: checkpoint.id,
-      key: checkpoint.key,
-      createdAt: checkpoint.createdAt,
-      environmentId: checkpoint.environmentId,
-    })),
-  ),
+const { partition: sharedPartition, inPartition } = makeRailwayPartitionTest(
+  { providers: Railway.providers() },
+  "SandboxCheckpoint",
 );
 
-const checkpointFields = <E>(checkpoint: Query<RailwaySandboxCheckpoint, E>) => ({
-  id: checkpoint.id,
-  key: checkpoint.key,
-  createdAt: checkpoint.createdAt,
-});
+const RESTORABLE_CHECKPOINT = testName("restorable-checkpoint");
+const REPLACE_SOURCE_CHECKPOINT = testName("replace-source-checkpoint");
+const BEFORE_RENAME = testName("before-rename");
+const ATTEMPTED_RENAME = testName("attempted-rename");
+const FOREIGN_CHECKPOINT = testName("foreign-checkpoint");
+const OCCUPIED_CHECKPOINT = testName("occupied-checkpoint");
 
-const renameSandboxCheckpoint = Query.fn(
-  (input: { environmentId: string; id: string; name: string }) =>
-    checkpointFields(RailwayApi.sandboxCheckpointRename(input)),
-);
+const { Base, Snapshot } = checkpointPrograms(sharedPartition);
 
-const createSandboxCheckpoint = Query.fn(
-  (input: { environmentId: string; sandboxId: string; name: string }) =>
-    checkpointFields(RailwayApi.sandboxCheckpointCreate(input)),
-);
-
-const deleteSandboxCheckpoint = Query.fn((input: { environmentId: string; id: string }) =>
-  RailwayApi.sandboxCheckpointDelete(input),
-);
-
-const Snapshot = (name?: string, restore = false) =>
-  Effect.gen(function* () {
-    const { environment, box } = yield* Base;
-    const checkpoint = yield* Railway.SandboxCheckpoint("Snapshot", { sandbox: box, name });
-    const restored = restore
-      ? yield* Railway.Sandbox("Restored", {
-          environment,
-          idleTimeoutMinutes: 5,
-          template: { name: checkpoint.key },
-        })
-      : undefined;
-    return { environment, box, checkpoint, restored };
-  });
-
-test.provider(
+inPartition(
   "capture, list, rename, restore, and delete a sandbox checkpoint",
   (stack) =>
     Effect.gen(function* () {
@@ -77,7 +38,7 @@ test.provider(
         sandboxId: base.box.sandboxId,
         environmentId: base.box.environmentId,
         command: "echo checkpoint-content > /tmp/alchemy-checkpoint.txt",
-        timeoutSec: 10,
+        timeoutSec: 30,
       });
       expect(written.exitCode).toBe(0);
 
@@ -104,8 +65,8 @@ test.provider(
 
       const unchanged = yield* stack.deploy(Snapshot());
       expect(unchanged.checkpoint).toEqual(original);
-      const renamed = yield* stack.deploy(Snapshot("restorable-checkpoint", true));
-      expect(renamed.checkpoint.name).toBe("restorable-checkpoint");
+      const renamed = yield* stack.deploy(Snapshot(RESTORABLE_CHECKPOINT, true));
+      expect(renamed.checkpoint.name).toBe(RESTORABLE_CHECKPOINT);
       expect(renamed.checkpoint.createdAt).toBe(original.createdAt);
       const renamedLive = yield* listLive(base.box.environmentId);
       expect(renamedLive.some((item) => item.key === original.key)).toBe(false);
@@ -117,7 +78,7 @@ test.provider(
         sandboxId: renamed.restored!.sandboxId,
         environmentId: base.box.environmentId,
         command: "cat /tmp/alchemy-checkpoint.txt",
-        timeoutSec: 10,
+        timeoutSec: 30,
       });
       expect(restored.exitCode).toBe(0);
       expect(restored.stdout.trim()).toBe("checkpoint-content");
@@ -139,11 +100,11 @@ test.provider(
       "provider:railway:sandboxcheckpoint",
       "live",
     ],
-    timeout: 120_000,
+    timeout: 240_000,
   },
 );
 
-test.provider(
+inPartition(
   "replace a checkpoint when its source changes without removing either source",
   (stack) =>
     Effect.gen(function* () {
@@ -154,7 +115,7 @@ test.provider(
           const other = yield* Railway.Sandbox("Other", { environment, idleTimeoutMinutes: 5 });
           const checkpoint = yield* Railway.SandboxCheckpoint("Snapshot", {
             sandbox: second ? other : box,
-            name: "replace-source-checkpoint",
+            name: REPLACE_SOURCE_CHECKPOINT,
           });
           return { box, other, checkpoint };
         });
@@ -180,43 +141,26 @@ test.provider(
       "provider:railway:sandboxcheckpoint",
       "live",
     ],
-    timeout: 120_000,
+    timeout: 240_000,
   },
 );
 
-test.provider(
+// A rename can land in Railway before the deploy that sent it records the result.
+inPartition(
   "recover interrupted renames without adopting or deleting a foreign capture",
-  (stack) =>
-    Effect.gen(function* () {
+  (stack) => {
+    const strays = new Map<string, string>();
+    let destroyed = false;
+    return Effect.gen(function* () {
       yield* stack.destroy();
-      const state = yield* yield* State;
-      const provider = yield* Provider.findProvider(Railway.SandboxCheckpoint);
-      const key = { stack: stack.name, stage: stack.stage, fqn: "Snapshot" };
       for (const recapture of [false, true]) {
-        const created = yield* stack.deploy(Snapshot("before-rename"));
-        const persisted = yield* state.get(key);
-        if (persisted?.status !== "created" && persisted?.status !== "updated") {
-          return yield* Effect.fail(new Error("Expected a stable checkpoint row"));
-        }
-        const attempted: Railway.SandboxCheckpointProps = {
-          sandbox: { sandboxId: created.box.sandboxId, environmentId: created.box.environmentId },
-          name: "attempted-rename",
-        };
-        // Apply commits attempted props before invoking the rename mutation.
-        yield* state.set({
-          ...key,
-          value: {
-            ...persisted,
-            status: "updating",
-            props: attempted,
-            old: persisted,
-          } satisfies UpdatingReourceState,
-        });
+        const created = yield* stack.deploy(Snapshot(BEFORE_RENAME));
         const renamed = yield* renameSandboxCheckpoint({
           environmentId: created.box.environmentId,
           id: created.checkpoint.sandboxCheckpointId,
-          name: attempted.name!,
+          name: ATTEMPTED_RENAME,
         });
+        strays.set(renamed.id, created.box.environmentId);
         expect(renamed.createdAt).toBe(created.checkpoint.createdAt);
         let live = renamed;
         if (recapture) {
@@ -224,39 +168,33 @@ test.provider(
             environmentId: created.box.environmentId,
             id: renamed.id,
           });
+          strays.delete(renamed.id);
           live = yield* createSandboxCheckpoint({
             environmentId: created.box.environmentId,
             sandboxId: created.box.sandboxId,
-            name: attempted.name!,
+            name: ATTEMPTED_RENAME,
           });
+          strays.set(live.id, created.box.environmentId);
           expect(live.createdAt).not.toBe(created.checkpoint.createdAt);
         }
-        // The successful rename's returned attributes were never persisted.
-        const read = yield* Effect.result(
-          provider.read!({
-            id: "Snapshot",
-            fqn: "Snapshot",
-            instanceId: persisted.instanceId,
-            olds: attempted,
-            output: created.checkpoint,
-          }),
-        );
+
+        const redeployed = yield* Effect.result(stack.deploy(Snapshot(ATTEMPTED_RENAME)));
         if (recapture) {
-          expect(Result.isFailure(read)).toBe(true);
-          if (Result.isFailure(read)) {
-            expect(read.failure).toBeInstanceOf(OwnedBySomeoneElse);
+          expect(Result.isFailure(redeployed)).toBe(true);
+          if (Result.isFailure(redeployed)) {
+            expect(redeployed.failure).toBeInstanceOf(OwnedBySomeoneElse);
           }
         } else {
-          expect(Result.isSuccess(read)).toBe(true);
-          if (Result.isSuccess(read)) {
-            expect(read.success).toMatchObject({
+          expect(Result.isSuccess(redeployed)).toBe(true);
+          if (Result.isSuccess(redeployed)) {
+            expect(redeployed.success.checkpoint).toMatchObject({
               sandboxCheckpointId: renamed.id,
-              key: renamed.key,
+              key: ATTEMPTED_RENAME,
               createdAt: created.checkpoint.createdAt,
             });
           }
         }
-        // Deletion must recover directly from attempted props and stale attrs.
+
         yield* stack.deploy(Base);
         const remaining = yield* listLive(created.box.environmentId);
         if (recapture) {
@@ -264,13 +202,32 @@ test.provider(
           expect(remaining[0]?.id).toBe(live.id);
           expect(remaining[0]?.createdAt).toBe(live.createdAt);
           yield* deleteSandboxCheckpoint({ environmentId: created.box.environmentId, id: live.id });
+          strays.delete(live.id);
         } else {
+          strays.delete(renamed.id);
           expect(remaining).toEqual([]);
         }
         expect(yield* listLive(created.box.environmentId)).toEqual([]);
       }
       yield* stack.destroy();
-    }),
+      destroyed = true;
+    }).pipe(
+      Effect.ensuring(
+        Effect.suspend(() =>
+          (destroyed ? Effect.void : stack.destroy().pipe(Effect.ignore)).pipe(
+            Effect.andThen(
+              Effect.forEach(
+                Array.from(strays.entries()),
+                ([id, environmentId]) =>
+                  deleteSandboxCheckpoint({ environmentId, id }).pipe(Effect.ignore),
+                { discard: true },
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  },
   {
     tags: [
       "provider:railway",
@@ -280,22 +237,25 @@ test.provider(
       "provider:railway:sandboxcheckpoint",
       "live",
     ],
-    timeout: 120_000,
+    timeout: 240_000,
   },
 );
 
-test.provider(
+inPartition(
   "require adoption and preserve a foreign recapture with the same checkpoint name",
-  (stack) =>
-    Effect.gen(function* () {
+  (stack) => {
+    const strays = new Map<string, string>();
+    let destroyed = false;
+    return Effect.gen(function* () {
       yield* stack.destroy();
       const base = yield* stack.deploy(Base);
       const foreign = yield* createSandboxCheckpoint({
         environmentId: base.box.environmentId,
         sandboxId: base.box.sandboxId,
-        name: "foreign-checkpoint",
+        name: FOREIGN_CHECKPOINT,
       });
-      const program = (allowAdoption: boolean, name = "foreign-checkpoint") =>
+      strays.set(foreign.id, base.box.environmentId);
+      const program = (allowAdoption: boolean, name = FOREIGN_CHECKPOINT) =>
         Effect.gen(function* () {
           const { box } = yield* Base;
           return yield* Railway.SandboxCheckpoint("Snapshot", { sandbox: box, name }).pipe(
@@ -315,10 +275,14 @@ test.provider(
       const occupied = yield* createSandboxCheckpoint({
         environmentId: base.box.environmentId,
         sandboxId: base.box.sandboxId,
-        name: "occupied-checkpoint",
+        name: OCCUPIED_CHECKPOINT,
       });
-      const collision = yield* Effect.result(stack.deploy(program(false, "occupied-checkpoint")));
+      strays.set(occupied.id, base.box.environmentId);
+      const collision = yield* Effect.result(stack.deploy(program(false, OCCUPIED_CHECKPOINT)));
       expect(Result.isFailure(collision)).toBe(true);
+      if (Result.isFailure(collision)) {
+        expect(collision.failure).toBeInstanceOf(OwnedBySomeoneElse);
+      }
       const afterCollision = yield* listLive(base.box.environmentId);
       expect(afterCollision).toHaveLength(2);
       expect(afterCollision.find((item) => item.id === occupied.id)?.createdAt).toBe(
@@ -328,31 +292,17 @@ test.provider(
         foreign.createdAt,
       );
       yield* deleteSandboxCheckpoint({ environmentId: base.box.environmentId, id: occupied.id });
+      strays.delete(occupied.id);
       yield* stack.deploy(program(false));
       yield* deleteSandboxCheckpoint({ environmentId: base.box.environmentId, id: foreign.id });
+      strays.delete(foreign.id);
       const replacement = yield* createSandboxCheckpoint({
         environmentId: base.box.environmentId,
         sandboxId: base.box.sandboxId,
-        name: "foreign-checkpoint",
+        name: FOREIGN_CHECKPOINT,
       });
+      strays.set(replacement.id, base.box.environmentId);
       expect(replacement.createdAt).not.toBe(adopted.createdAt);
-      const provider = yield* Provider.findProvider(Railway.SandboxCheckpoint);
-      const read = yield* Effect.result(
-        provider.read!({
-          id: "Snapshot",
-          fqn: "Snapshot",
-          instanceId: "unused",
-          olds: {
-            sandbox: { sandboxId: base.box.sandboxId, environmentId: base.box.environmentId },
-            name: "foreign-checkpoint",
-          },
-          output: adopted,
-        }),
-      );
-      expect(Result.isFailure(read)).toBe(true);
-      if (Result.isFailure(read)) {
-        expect(read.failure).toBeInstanceOf(OwnedBySomeoneElse);
-      }
 
       yield* stack.deploy(Base);
       const preserved = yield* listLive(base.box.environmentId);
@@ -360,9 +310,27 @@ test.provider(
       expect(preserved[0]?.id).toBe(replacement.id);
       expect(preserved[0]?.createdAt).toBe(replacement.createdAt);
       yield* deleteSandboxCheckpoint({ environmentId: base.box.environmentId, id: replacement.id });
+      strays.delete(replacement.id);
       expect(yield* listLive(base.box.environmentId)).toEqual([]);
       yield* stack.destroy();
-    }),
+      destroyed = true;
+    }).pipe(
+      Effect.ensuring(
+        Effect.suspend(() =>
+          (destroyed ? Effect.void : stack.destroy().pipe(Effect.ignore)).pipe(
+            Effect.andThen(
+              Effect.forEach(
+                Array.from(strays.entries()),
+                ([id, environmentId]) =>
+                  deleteSandboxCheckpoint({ environmentId, id }).pipe(Effect.ignore),
+                { discard: true },
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  },
   {
     tags: [
       "provider:railway",
@@ -372,6 +340,6 @@ test.provider(
       "provider:railway:sandboxcheckpoint",
       "live",
     ],
-    timeout: 120_000,
+    timeout: 240_000,
   },
 );

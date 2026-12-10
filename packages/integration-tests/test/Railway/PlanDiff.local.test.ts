@@ -1197,5 +1197,85 @@ describe(
         expect(conflictError).toBeInstanceOf(Railway.VariableConflict);
       }),
     );
+
+    test(
+      "keeps Sandbox at noop on in-place Project update, replaces on unresolved region, and updates SandboxCheckpoint on unresolved name",
+      Effect.gen(function* () {
+        const ref = { projectId: "proj-1", environmentId: "env-1", workspaceId: "ws-1" };
+        const boxRef = {
+          sandboxId: "sb-1",
+          projectId: "proj-1",
+          environmentId: "env-1",
+        };
+        yield* seedStack(TEST_STACK, {
+          Project: projectSeed("initial"),
+          Box: createdRow(
+            "Box",
+            "Railway.Sandbox",
+            { environment: { projectId: "proj-1", environmentId: "env-1" }, region: "us-west2" },
+            {
+              sandboxId: "sb-1",
+              environmentId: "env-1",
+              projectId: "proj-1",
+              region: "us-west2",
+              status: "RUNNING",
+              idleTimeoutMinutes: undefined,
+              networkIsolation: "ISOLATED",
+              createdAt: "2026-01-01T00:00:00Z",
+              domains: [],
+            },
+          ),
+          Ckpt: createdRow(
+            "Ckpt",
+            "Railway.SandboxCheckpoint",
+            { sandbox: boxRef, name: "cp-1" },
+            {
+              sandboxCheckpointId: "cp-id-1",
+              key: "cp-1",
+              name: "cp-1",
+              sandboxId: "sb-1",
+              environmentId: "env-1",
+              createdAt: "2026-01-01T00:00:00Z",
+            },
+          ),
+        });
+
+        const inPlacePlan = yield* runPlan(
+          TEST_STACK,
+          Effect.gen(function* () {
+            const project = yield* Railway.Project("Project", { description: "updated" });
+            yield* Railway.Sandbox("Box", {
+              environment: project,
+              region: "us-west2",
+            });
+          }),
+        );
+        expect(inPlacePlan.resources.Project?.action).toBe("update");
+        expect(inPlacePlan.resources.Box?.action).toBe("noop");
+
+        const unresolvedPlan = yield* runPlan(
+          TEST_STACK,
+          Effect.gen(function* () {
+            const project = yield* Railway.Project("Project", { description: "updated" });
+            const fresh = yield* Railway.Service("Fresh", {
+              project: ref,
+              image: "hashicorp/http-echo",
+              port: 5678,
+            });
+            const dynamicText = Output.map(fresh.url, (url) => url ?? "us-east4");
+            yield* Railway.Sandbox("Box", {
+              environment: project,
+              region: dynamicText,
+            });
+            yield* Railway.SandboxCheckpoint("Ckpt", {
+              sandbox: boxRef,
+              name: dynamicText,
+            });
+          }),
+        );
+        expect(unresolvedPlan.resources.Box?.action).toBe("replace");
+        expect(unresolvedPlan.resources.Ckpt?.action).toBe("update");
+      }),
+    );
   },
 );
