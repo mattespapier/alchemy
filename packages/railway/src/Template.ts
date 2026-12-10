@@ -6,24 +6,47 @@ import {
   type Template as RailwayTemplate,
   type TemplateDeployV2Input,
 } from "@distilled.cloud/railway";
-import { Unowned } from "alchemy/AdoptPolicy";
 import { isResolved } from "alchemy/Diff";
 import * as Provider from "alchemy/Provider";
 import { Resource } from "alchemy/Resource";
+import { Stack } from "alchemy/Stack";
+import * as Cache from "effect/Cache";
 import * as Data from "effect/Data";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Option from "effect/Option";
 import * as Schedule from "effect/Schedule";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { RailwayEnvironment } from "./Environment.ts";
-import { projectServices as fetchProjectServices } from "./GraphQL.ts";
+import {
+  deleteResendingOnGatewayError,
+  deleteServiceInEnvironment,
+  environmentServiceInstances,
+  environmentVolumes,
+  failNothingFound,
+  isOutcomeUnknown,
+  projectServices as fetchProjectServices,
+  serviceInstancesIn,
+  waitForPatches,
+  waitUntilDeleted,
+  placementPending,
+  environmentIdOf,
+  idOf,
+  projectIdOf,
+} from "./GraphQL.ts";
+import { deleteVolumeInEnvironment } from "./internal/environmentVolume.ts";
 import { createRailwayName, matchesAlchemyPhysicalName } from "./Metadata.ts";
 import {
+  listInOwnedProjects,
   createProject,
   environmentIdOf as projectEnvironmentId,
   ownedProjects,
   workspaceIdOf as projectWorkspaceId,
 } from "./Project.ts";
 import type { Providers } from "./Providers.ts";
+import { retryDeleteOnShortRateLimit, withEnvironmentConfigLock } from "./transient.ts";
 
 const templateFields = <E>(template: Query<RailwayTemplate, E>) => ({
   id: template.id,
@@ -66,8 +89,11 @@ type Ref<T> = T | Effect.Effect<T, never, Providers>;
  * or a `{ projectId }` stub.
  */
 export type TemplateProject = {
+  /** Project to deploy into. */
   readonly projectId: string;
+  /** The project's primary environment, used when `environment` is unset. */
   readonly environmentId?: string;
+  /** Workspace the project lives in. */
   readonly workspaceId?: string;
 };
 
@@ -99,11 +125,14 @@ export interface TemplateProps {
    */
   environment?: Ref<TemplateEnvironment>;
   /**
-   * Serialized template config passed to `templateDeployV2`. If omitted,
-   * Alchemy fetches it from the marketplace template. Variables without
-   * a `value` are filled from `defaultValue`.
+   * Serialized template config for `templateDeployV2`, as an object or a JSON
+   * string. If omitted, the marketplace template's config is used. Variables
+   * without a `value` take their `defaultValue`. Create-only: a later change
+   * leaves the deployed services alone.
+   *
+   * @default the marketplace template's serialized config
    */
-  serializedConfig?: unknown;
+  serializedConfig?: Record<string, unknown> | string;
 }
 
 export type Template = Resource<
@@ -126,6 +155,11 @@ export type Template = Resource<
     workflowId: string | undefined;
     /** Service ids created from the template. */
     serviceIds: string[];
+    /**
+     * Volume ids mounted on the template's services at the last deploy or read.
+     * Delete removes them even after their service is gone.
+     */
+    volumeIds: string[];
     /**
      * True when Alchemy created the Project because `project` was
      * omitted. Delete then removes that Project.
@@ -171,11 +205,25 @@ const TemplateResource = Resource<Template>("Railway.Template");
  * Alchemy creates an owned Project first (the workspace project-create
  * cap is serialized).
  *
+ * In a passed Project, Alchemy gives each of the template's services a
+ * generated name, and a config variable that references a service by its
+ * template name references the generated name instead. A deploy stopped
+ * partway is found again by those names.
+ *
  * @see https://docs.railway.com/templates/deploy
  *
  * ### Deploy a marketplace template
  * `templateId` is a marketplace UUID or code (`postgres`). Pass a
  * Project to deploy into it.
+ *
+ * Pass the code when you can: Alchemy reads the template by code in one
+ * request. A workspace token can't read a published template by UUID,
+ * so Alchemy finds that UUID in the marketplace listing instead,
+ * paced to 80 pages a minute to stay under Railway's limit. For
+ * Postgres that is about 75 pages, or under a minute, on the first
+ * deploy. Alchemy keeps the code it finds, so later deploys read the
+ * template by code. A UUID not in the first 100 pages fails with
+ * `TemplateNotListed`.
  *
  * **Example:** Postgres into a Project
  * ```typescript
@@ -209,6 +257,10 @@ const TemplateResource = Resource<Template>("Railway.Template");
  *
  * **Example:** Override config
  * ```typescript
+ * // The template's serializedConfig with its variable values set.
+ * import config from "./postgres-template.json";
+ *
+ * const site = yield* Railway.Project("Site");
  * const db = yield* Railway.Template("Postgres", {
  *   templateId: "postgres",
  *   project: site,
@@ -221,6 +273,7 @@ const TemplateResource = Resource<Template>("Railway.Template");
  *
  * **Example:** Extra environment
  * ```typescript
+ * const site = yield* Railway.Project("Site");
  * const staging = yield* Railway.Environment("Staging", { project: site });
  * const db = yield* Railway.Template("StagingPostgres", {
  *   templateId: "postgres",
@@ -244,6 +297,12 @@ const TemplateResource = Resource<Template>("Railway.Template");
  * });
  * ```
  *
+ * ### Destroying needs project Admin <!-- api-prose -->
+ * Only a project Admin can delete a Railway service. A "Can edit" member can
+ * deploy and update this Template, but destroy fails with
+ * `Railway.DeleteNeedsAdmin` and the Template stays in state. Destroy again
+ * with an Admin token.
+ *
  * @resource
  * @product Project
  */
@@ -253,55 +312,69 @@ export const Template: typeof TemplateResource = Object.assign(
   TemplateResource,
 );
 
+/** The marketplace has no template with that id or code, or none was given. */
 export class TemplateNotFound extends Data.TaggedError("Railway.TemplateNotFound")<{
   templateId: string;
-}> {}
+}> {
+  override get message(): string {
+    return this.templateId.length === 0
+      ? "Railway.Template needs a templateId."
+      : `Railway has no marketplace template "${this.templateId}".`;
+  }
+}
 
+/** A published template's UUID was not in the marketplace pages Alchemy reads. */
+export class TemplateNotListed extends Data.TaggedError("Railway.TemplateNotListed")<{
+  templateId: string;
+  pages: number;
+}> {
+  override get message(): string {
+    return `Railway template ${this.templateId} can't be read by id and is not in the first ${this.pages} marketplace pages; pass the template's code (such as "postgres") as templateId.`;
+  }
+}
+
+/** The project the template deploys into is missing or deleted. */
 export class TemplateNotCreated extends Data.TaggedError("Railway.TemplateNotCreated")<{
   templateId: string;
   projectId: string;
-}> {}
+}> {
+  override get message(): string {
+    return `Railway template ${this.templateId} did not deploy into project ${this.projectId || "(none)"}: the project or its services are missing.`;
+  }
+}
 
+/** The template publishes no serialized config, so `serializedConfig` must be passed. */
 export class TemplateConfigRequired extends Data.TaggedError("Railway.TemplateConfigRequired")<{
   templateId: string;
-}> {}
+}> {
+  override get message(): string {
+    return `Railway template ${this.templateId} has no serialized config, so pass serializedConfig.`;
+  }
+}
 
+/** Railway's deploy workflow for the template ended in an error. */
 export class TemplateWorkflowFailed extends Data.TaggedError("Railway.TemplateWorkflowFailed")<{
   workflowId: string;
   error: string;
-}> {}
+}> {
+  override get message(): string {
+    return `Railway template deploy workflow ${this.workflowId} failed: ${this.error}`;
+  }
+}
 
-class TemplatePending extends Data.TaggedError("Railway.TemplatePending")<{
+/** The template deploy did not finish in time. Deploy again to pick it up. */
+export class TemplatePending extends Data.TaggedError("Railway.TemplatePending")<{
   projectId: string;
   state: string;
-}> {}
+}> {
+  override get message(): string {
+    return `Railway template deploy into project ${this.projectId} is still pending (${this.state}); deploy again to continue.`;
+  }
+}
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-const projectIdOf = (value: unknown): string | undefined => {
-  if (value === null || typeof value !== "object") return undefined;
-  const rec = value as { projectId?: unknown };
-  return typeof rec.projectId === "string" && rec.projectId.length > 0 ? rec.projectId : undefined;
-};
-
-const environmentIdOf = (value: unknown): string | undefined => {
-  if (value === null || typeof value !== "object") return undefined;
-  const rec = value as { environmentId?: unknown };
-  return typeof rec.environmentId === "string" && rec.environmentId.length > 0
-    ? rec.environmentId
-    : undefined;
-};
-
-const workspaceIdOf = (value: unknown): string | undefined => {
-  if (value === null || typeof value !== "object") return undefined;
-  const rec = value as { workspaceId?: unknown };
-  return typeof rec.workspaceId === "string" && rec.workspaceId.length > 0
-    ? rec.workspaceId
-    : undefined;
-};
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  value !== null && typeof value === "object" && !Array.isArray(value);
+const isJsonRecord = Schema.is(Schema.Record(Schema.String, Schema.Unknown));
 
 const isGoneProject = (project: CloudProject | undefined) =>
   project === undefined || project.deletedAt != null;
@@ -310,7 +383,7 @@ const isGoneService = (service: CloudService | undefined) =>
   service === undefined || service.deletedAt != null;
 
 const currentWorkspaceId = Effect.fn(function* () {
-  const env = yield* yield* RailwayEnvironment;
+  const env = yield* RailwayEnvironment.current;
   return env.workspaceId;
 });
 
@@ -318,10 +391,15 @@ const environmentIdFromProject = (project: CloudProject) => projectEnvironmentId
 
 const toAttrs = (input: {
   template: { id: string; code?: string; name?: string };
-  project: CloudProject;
+  project: {
+    id: string;
+    workspaceId?: string | null;
+    workspace?: { readonly id?: string | null } | null;
+  };
   environmentId: string;
   workspaceId: string;
   serviceIds: string[];
+  volumeIds: string[];
   workflowId: string | undefined;
   ownsProject: boolean;
 }): Template["Attributes"] => ({
@@ -333,6 +411,7 @@ const toAttrs = (input: {
   workspaceId: input.workspaceId || projectWorkspaceId(input.project) || "",
   workflowId: input.workflowId,
   serviceIds: input.serviceIds,
+  volumeIds: [...input.volumeIds].sort(),
   ownsProject: input.ownsProject,
   url: `https://railway.com/project/${input.project.id}`,
 });
@@ -354,44 +433,97 @@ const readTemplateSummary = Query.fn((id: string) =>
 );
 
 const getTemplateById = (id: string) =>
-  readTemplateById(id).pipe(Effect.map((template): CloudTemplate | undefined => template));
+  readTemplateById(id).pipe(
+    Effect.map((template): CloudTemplate | undefined => template),
+    Effect.catchTag("RailwayNotFound", () => Effect.undefined),
+  );
 
 const getTemplateByCode = (code: string) =>
-  readTemplateByCode(code).pipe(Effect.map((template): CloudTemplate | undefined => template));
+  readTemplateByCode(code).pipe(
+    Effect.map((template): CloudTemplate | undefined => template),
+    Effect.catchTag("RailwayNotFound", () => Effect.undefined),
+  );
+
+const PAGE_SIZE = 100;
+const PAGE_CAP = 100;
+
+// Railway refuses every marketplace page for the rest of a minute once a token reads about 100 to
+// 130 in it, so the walk reads at most 80 a minute.
+const paceMarketplace = (index: number) => {
+  const page = (index + 1) / PAGE_SIZE;
+  if (!Number.isInteger(page)) return Effect.void;
+  return Effect.sleep("750 millis").pipe(
+    Effect.andThen(
+      page % 20 === 0
+        ? Effect.logInfo(`Railway.Template: read ${page} marketplace pages`)
+        : Effect.void,
+    ),
+  );
+};
 
 const findPublished = (needle: string) =>
   Query.items(
-    Railway.templates({ first: 50 }).pipe(
+    Railway.templates({ first: PAGE_SIZE }).pipe(
       Query.map((template) => ({ id: template.id, code: template.code })),
     ),
   ).pipe(
-    Stream.filter((template) => template.id === needle || template.code === needle),
-    Stream.take(1),
-    Stream.runHead,
+    Stream.zipWithIndex,
+    Stream.take(PAGE_CAP * PAGE_SIZE),
+    Stream.takeUntil(([template]) => template.id === needle || template.code === needle),
+    Stream.tap(([template, index]) =>
+      template.id === needle || template.code === needle || index >= PAGE_CAP * PAGE_SIZE - 1
+        ? Effect.void
+        : paceMarketplace(index),
+    ),
+    Stream.runLast,
     Effect.flatMap((option) =>
-      option._tag === "Some" ? getTemplateByCode(option.value.code) : Effect.undefined,
+      Effect.gen(function* () {
+        if (option._tag === "None") return undefined;
+        const [template, index] = option.value;
+        if (template.id === needle || template.code === needle) {
+          return yield* getTemplateByCode(template.code);
+        }
+        if (index === PAGE_CAP * PAGE_SIZE - 1) {
+          return yield* new TemplateNotListed({ templateId: needle, pages: PAGE_CAP });
+        }
+        return undefined;
+      }),
     ),
   );
 
 const resolveMarketplaceTemplate = (templateId: string) =>
   Effect.gen(function* () {
-    const primary = UUID.test(templateId)
-      ? yield* getTemplateById(templateId).pipe(
-          Effect.catchTag("RailwayForbidden", (failure) =>
-            findPublished(templateId).pipe(
-              Effect.flatMap((template) =>
-                template === undefined ? Effect.fail(failure) : Effect.succeed(template),
-              ),
+    if (UUID.test(templateId)) {
+      const primary = yield* getTemplateById(templateId).pipe(
+        Effect.catchTag("RailwayForbidden", (failure) =>
+          findPublished(templateId).pipe(
+            Effect.flatMap((template) =>
+              template === undefined ? Effect.fail(failure) : Effect.succeed(template),
             ),
           ),
-        )
-      : yield* getTemplateByCode(templateId);
-    if (primary != null) return primary;
-    const secondary = UUID.test(templateId)
-      ? yield* getTemplateByCode(templateId)
-      : yield* getTemplateById(templateId);
-    if (secondary != null) return secondary;
-    return yield* findPublished(templateId);
+        ),
+      );
+      return primary ?? (yield* getTemplateByCode(templateId));
+    }
+    return yield* getTemplateByCode(templateId);
+  });
+
+type KnownTemplate = { id: string } & Partial<CloudTemplate>;
+
+// What read knows of the template without walking the listing: Railway refuses a published
+// template's metadata by id, so read keeps only its id until reconcile stores its code.
+const readKnownTemplate = (templateId: string) =>
+  Effect.gen(function* () {
+    if (UUID.test(templateId)) {
+      return yield* getTemplateById(templateId).pipe(
+        Effect.map((template): KnownTemplate | undefined => template),
+        Effect.catchTag("RailwayForbidden", () =>
+          Effect.succeed<KnownTemplate | undefined>({ id: templateId }),
+        ),
+      );
+    }
+    const template: KnownTemplate | undefined = yield* getTemplateByCode(templateId);
+    return template;
   });
 
 const readSourceForProject = Query.fn((projectId: string) =>
@@ -420,40 +552,23 @@ const hydrateService = (serviceId: string) =>
     Effect.catchTag("RailwayNotFound", () => Effect.undefined),
   );
 
-const hydrateServices = (services: readonly CloudService[]) =>
-  Effect.forEach(services, (service) => hydrateService(service.id), { concurrency: 4 }).pipe(
+const hydrateServices = (serviceIds: readonly string[]) =>
+  Effect.forEach(serviceIds, hydrateService, { concurrency: 4 }).pipe(
     Effect.map((rows) => rows.filter((row): row is CloudService => row !== undefined)),
   );
 
-const matchingServices = (input: {
-  services: readonly CloudService[];
-  templateId: string;
-  sourceId: string | undefined;
-  ownsProject: boolean;
-}): CloudService[] => {
-  const byTemplate = input.services.filter((service) => service.templateId === input.templateId);
-  if (byTemplate.length > 0) return byTemplate;
-  if (input.sourceId === input.templateId || input.ownsProject) {
-    return [...input.services];
-  }
-  return [];
-};
+const decodeJsonUnknown = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
 
 const parseConfig = (config: unknown) =>
-  Effect.sync(() => {
-    if (typeof config !== "string") return config;
-    try {
-      return JSON.parse(config) as unknown;
-    } catch {
-      return config;
-    }
-  });
+  Effect.sync(() =>
+    typeof config === "string" ? Option.getOrElse(decodeJsonUnknown(config), () => config) : config,
+  );
 
 const normalizeVariables = (variables: unknown): unknown => {
-  if (!isRecord(variables)) return variables;
+  if (!isJsonRecord(variables)) return variables;
   const out: Record<string, unknown> = {};
   for (const [key, item] of Object.entries(variables)) {
-    if (!isRecord(item)) {
+    if (!isJsonRecord(item)) {
       out[key] = item;
       continue;
     }
@@ -469,10 +584,10 @@ const normalizeVariables = (variables: unknown): unknown => {
 };
 
 const normalizeConfig = (config: unknown): unknown => {
-  if (!isRecord(config) || !isRecord(config.services)) return config;
+  if (!isJsonRecord(config) || !isJsonRecord(config.services)) return config;
   const services: Record<string, unknown> = {};
   for (const [id, service] of Object.entries(config.services)) {
-    if (!isRecord(service)) {
+    if (!isJsonRecord(service)) {
       services[id] = service;
       continue;
     }
@@ -503,63 +618,172 @@ const waitForWorkflow = (workflowId: string, projectId: string) =>
   }).pipe(
     Effect.retry({
       while: (e) => e._tag === "Railway.TemplatePending",
-      times: 10,
-      schedule: Schedule.spaced("3 seconds"),
+      times: 36,
+      schedule: Schedule.spaced("5 seconds"),
     }),
+    Effect.catchTag("RailwayForbidden", () => Effect.void),
   );
 
-const waitForServices = (input: {
+const environmentServices = (projectId: string, environmentId: string) =>
+  environmentServiceInstances(environmentId, projectId, (instance) => ({
+    serviceId: instance.serviceId,
+    deletedAt: instance.deletedAt,
+  })).pipe(
+    Effect.map((rows) => rows.filter((row) => row.deletedAt == null).map((row) => row.serviceId)),
+    Effect.catchTag("RailwayNotFound", () => Effect.succeed([] as string[])),
+  );
+
+const servicesIn = (projectId: string, environmentId: string, ids: readonly string[]) =>
+  Effect.gen(function* () {
+    const liveIds = yield* environmentServices(projectId, environmentId);
+    const live = new Set(liveIds);
+    return yield* hydrateServices(ids.filter((id) => live.has(id)));
+  });
+
+// Railway keeps a template database's volume, detached, when its service is
+// deleted, so stored volume ids are kept as well.
+const templateVolumes = Effect.fn(function* (input: {
   projectId: string;
-  templateId: string;
-  sourceId: string | undefined;
-  ownsProject: boolean;
-}) =>
-  listProjectServices(input.projectId).pipe(
-    Effect.flatMap((listed) => hydrateServices(listed)),
-    Effect.flatMap((services) => {
-      const matched = matchingServices({
-        services,
-        templateId: input.templateId,
-        sourceId: input.sourceId,
-        ownsProject: input.ownsProject,
-      });
-      if (matched.length === 0) {
+  environmentId: string;
+  serviceIds: readonly string[];
+  volumeIds: readonly string[];
+}) {
+  if (
+    input.projectId.length === 0 ||
+    input.environmentId.length === 0 ||
+    (input.serviceIds.length === 0 && input.volumeIds.length === 0)
+  ) {
+    return [];
+  }
+  const rows = yield* environmentVolumes(input.environmentId, input.projectId, (instance) => ({
+    id: instance.id,
+    volumeId: instance.volumeId,
+    serviceId: instance.serviceId,
+    name: instance.volume.name,
+    deletedAt: instance.deletedAt,
+    state: instance.state,
+  })).pipe(Effect.catchTag("RailwayNotFound", () => Effect.succeed([])));
+  return rows.filter(
+    (row) =>
+      row.deletedAt == null &&
+      row.state !== "DELETED" &&
+      row.state !== "DELETING" &&
+      (input.volumeIds.includes(row.volumeId) ||
+        (row.serviceId != null && input.serviceIds.includes(row.serviceId))),
+  );
+});
+
+// When Railway stamps the new services with the template, only stamped ones
+// count. In a passed project, only the ones with this Template's names count.
+const waitForServices = (
+  input: {
+    projectId: string;
+    environmentId: string;
+    templateId: string;
+    before: ReadonlySet<string>;
+    names: ReadonlySet<string>;
+    expectedCount: number;
+  },
+  times = 24,
+) =>
+  environmentServices(input.projectId, input.environmentId).pipe(
+    Effect.flatMap((ids) => hydrateServices(ids.filter((id) => !input.before.has(id)))),
+    Effect.flatMap((gained) => {
+      const stamped = gained.filter((service) => service.templateId === input.templateId);
+      const made =
+        input.names.size > 0
+          ? gained.filter((service) => input.names.has(service.name))
+          : stamped.length > 0
+            ? stamped
+            : gained;
+      if (made.length < Math.max(input.names.size, input.expectedCount, 1)) {
         return Effect.fail(new TemplatePending({ projectId: input.projectId, state: "services" }));
       }
-      return Effect.succeed(matched);
+      return Effect.succeed(made);
     }),
     Effect.retry({
       while: (e) => e._tag === "Railway.TemplatePending",
-      times: 8,
-      schedule: Schedule.spaced("2 seconds"),
+      times,
+      schedule: Schedule.spaced("5 seconds"),
     }),
   );
 
-const waitUntilServiceGone = (serviceId: string, projectId: string) =>
-  hydrateService(serviceId).pipe(
-    Effect.flatMap((service) =>
-      service === undefined
-        ? Effect.void
-        : Effect.fail(new TemplatePending({ projectId, state: `service ${serviceId} deletion` })),
+// In a passed project each service is named `createRailwayName(<id>-<key>)` by its config key, so
+// the services an interrupted deploy made are found by name.
+const generatedServiceNames = Effect.fn(function* (id: string, config: unknown) {
+  const names = new Map<string, string>();
+  if (!isJsonRecord(config) || !isJsonRecord(config.services)) return names;
+  for (const key of Object.keys(config.services)) {
+    const serviceName = yield* createRailwayName(`${id}-${key}`);
+    names.set(key, serviceName);
+  }
+  return names;
+});
+
+const SERVICE_REFERENCE = /\$\{\{(\s*)([^{}.]+?)(\s*)\./g;
+
+// A reference to a renamed service's template name renders empty, so each
+// variable's references follow the new names.
+const withServiceNames = (config: unknown, names: ReadonlyMap<string, string>): unknown => {
+  if (!isJsonRecord(config) || !isJsonRecord(config.services)) return config;
+  const renamed = new Map<string, string>();
+  for (const [key, service] of Object.entries(config.services)) {
+    const name = names.get(key);
+    if (isJsonRecord(service) && typeof service.name === "string" && name !== undefined) {
+      renamed.set(service.name, name);
+    }
+  }
+  const followNames = (value: string) =>
+    value.replace(SERVICE_REFERENCE, (reference, before: string, name: string, after: string) => {
+      const next = renamed.get(name);
+      return next === undefined ? reference : `\${{${before}${next}${after}.`;
+    });
+  const services: Record<string, unknown> = {};
+  for (const [key, service] of Object.entries(config.services)) {
+    const name = names.get(key);
+    if (!isJsonRecord(service) || name === undefined) {
+      services[key] = service;
+      continue;
+    }
+    const variables = isJsonRecord(service.variables)
+      ? Object.fromEntries(
+          Object.entries(service.variables).map(([variable, item]) => [
+            variable,
+            isJsonRecord(item) && typeof item.value === "string"
+              ? { ...item, value: followNames(item.value) }
+              : item,
+          ]),
+        )
+      : service.variables;
+    services[key] = { ...service, name, ...(variables === undefined ? {} : { variables }) };
+  }
+  return { ...config, services };
+};
+
+const servicesNamed = (projectId: string, environmentId: string, names: ReadonlySet<string>) =>
+  environmentServiceInstances(environmentId, projectId, (instance) => ({
+    serviceId: instance.serviceId,
+    name: instance.serviceName,
+    deletedAt: instance.deletedAt,
+  })).pipe(
+    Effect.catchTag("RailwayNotFound", () => Effect.succeed([])),
+    Effect.flatMap((rows) =>
+      hydrateServices(
+        rows
+          .filter((row) => row.deletedAt == null && names.has(row.name))
+          .map((row) => row.serviceId),
+      ),
     ),
-    Effect.retry({
-      schedule: Schedule.spaced("1 second"),
-      while: (error) => error._tag === "Railway.TemplatePending",
-      times: 8,
-    }),
   );
 
-const waitUntilProjectGone = (projectId: string) =>
-  getProject(projectId).pipe(
-    Effect.flatMap((project) =>
-      project === undefined
-        ? Effect.void
-        : Effect.fail(new TemplatePending({ projectId, state: "project deletion" })),
-    ),
-    Effect.retry({
-      schedule: Schedule.spaced("1 second"),
-      while: (error) => error._tag === "Railway.TemplatePending",
-      times: 8,
+// Railway lists a template's services 2 to 5 s after it accepts the deploy,
+// so a deploy stopped in between leaves services that appear only later.
+const awaitServicesNamed = (projectId: string, environmentId: string, names: ReadonlySet<string>) =>
+  servicesNamed(projectId, environmentId, names).pipe(
+    Effect.repeat({
+      schedule: Schedule.spaced("3 seconds"),
+      until: (found) => found.length >= names.size,
+      times: 10,
     }),
   );
 
@@ -568,261 +792,464 @@ const templateDeploy = Query.fn((input: TemplateDeployV2Input) => {
   return { projectId: deployed.projectId, workflowId: deployed.workflowId };
 });
 
-const serviceDelete = Query.fn((id: string) => Railway.serviceDelete({ id }));
-
-const projectDelete = Query.fn((id: string) => Railway.projectDelete({ id }));
-
-const observeDeployment = Effect.fn(function* (input: {
-  projectId: string;
-  templateId: string;
-  ownsProject: boolean;
-}) {
-  const project = yield* getProject(input.projectId);
-  if (project === undefined) {
-    return undefined;
-  }
-  const source = yield* sourceForProject(input.projectId);
-  const listed = yield* listProjectServices(input.projectId);
-  const services = yield* hydrateServices(listed);
-  const matched = matchingServices({
-    services,
-    templateId: input.templateId,
-    sourceId: source?.id,
-    ownsProject: input.ownsProject,
-  });
-  return { project, source, services: matched };
-});
+const projectDelete = retryDeleteOnShortRateLimit(
+  Query.fn((id: string) => Railway.projectDelete({ id })),
+);
 
 export const TemplateProvider = () =>
-  Provider.succeed(Template, {
-    stables: ["templateId", "code", "projectId", "workspaceId"],
-    nuke: { dependsOn: ["Railway.Project"] },
-
-    diff: Effect.fn(function* ({ news, output }) {
-      if (news === undefined || !isResolved(news)) return undefined;
-      if (output === undefined) return undefined;
-      const templateChanged =
-        news.templateId !== output.templateId && news.templateId !== output.code;
-      const nextProject = projectIdOf(news.project);
-      const projectChanged = nextProject !== undefined && nextProject !== output.projectId;
-      const nextEnv = environmentIdOf(news.environment);
-      const environmentChanged = nextEnv !== undefined && nextEnv !== output.environmentId;
-      if (templateChanged || projectChanged || environmentChanged) {
-        return { action: "replace" as const };
-      }
-      return undefined;
-    }),
-
-    read: Effect.fn(function* ({ olds, output }) {
-      const templateRef = output?.templateId ?? olds?.templateId;
-      if (templateRef === undefined || templateRef.length === 0) {
-        return undefined;
-      }
-      const marketplace = yield* resolveMarketplaceTemplate(templateRef);
-      const templateId = marketplace?.id ?? output?.templateId ?? templateRef;
-      const projectId =
-        output?.projectId ?? (olds !== undefined ? projectIdOf(olds.project) : undefined);
-      if (projectId === undefined) return undefined;
-      const ownsProject = output?.ownsProject ?? olds?.project === undefined;
-      const observed = yield* observeDeployment({ projectId, templateId, ownsProject });
-      if (observed === undefined || observed.services.length === 0) {
-        return undefined;
-      }
-      const template = marketplace ?? observed.source;
-      if (template === undefined) return undefined;
-      const environmentId =
-        output?.environmentId ??
-        (olds !== undefined
-          ? (environmentIdOf(olds.environment) ?? environmentIdOf(olds.project))
-          : undefined) ??
-        environmentIdFromProject(observed.project);
-      const workspaceId =
-        output?.workspaceId ??
-        (olds !== undefined ? workspaceIdOf(olds.project) : undefined) ??
-        projectWorkspaceId(observed.project);
-      const attrs = toAttrs({
-        template,
-        project: observed.project,
-        environmentId,
-        workspaceId,
-        serviceIds: observed.services.map((service) => service.id),
-        workflowId: output?.workflowId,
-        ownsProject,
+  Provider.effect(
+    Template,
+    Effect.gen(function* () {
+      // A create reads before it reconciles, and a published template passed by id is found only by
+      // walking the marketplace, so both share one walk.
+      const templateCache = yield* Cache.makeWith(resolveMarketplaceTemplate, {
+        capacity: 64,
+        requireServicesAt: "lookup",
+        timeToLive: (exit) =>
+          Exit.isSuccess(exit) && exit.value !== undefined ? Duration.infinity : Duration.zero,
       });
-      if (output !== undefined) return attrs;
-      return matchesAlchemyPhysicalName(observed.project.name) ? attrs : Unowned(attrs);
-    }),
+      const resolveTemplate = (ref: string) => Cache.get(templateCache, ref);
+      return {
+        stables: ["templateId", "code", "projectId", "workspaceId"],
+        nuke: { dependsOn: ["Railway.Project"] },
 
-    list: Effect.fn(function* () {
-      const projects = yield* ownedProjects();
-      const rows = yield* Effect.forEach(projects, (project) =>
-        Effect.gen(function* () {
-          const live = yield* readProject(project.projectId).pipe(
-            Effect.catchTag("RailwayNotFound", () => Effect.undefined),
-          );
-          if (live === undefined || live.deletedAt != null) {
-            return [] as Template["Attributes"][];
+        diff: Effect.fn(function* ({ news, olds, output }) {
+          if (news === undefined || output === undefined) return undefined;
+          const project = "project" in news ? news.project : undefined;
+          const environment = "environment" in news ? news.environment : undefined;
+          const nextProject = projectIdOf(project);
+          const projectChanged = nextProject !== undefined && nextProject !== output.projectId;
+          const projectRemoved = project === undefined && !output.ownsProject;
+          if (placementPending(news) || projectChanged || projectRemoved) {
+            return { action: "replace" as const };
           }
-          const services = yield* listProjectServices(project.projectId);
-          const source = yield* sourceForProject(project.projectId);
-          const deployments = new Map<string, CloudService[]>();
-          for (const service of services) {
-            const templateId = service.templateId ?? source?.id;
-            if (templateId == null) continue;
-            const group = deployments.get(templateId) ?? [];
-            group.push(service);
-            deployments.set(templateId, group);
+          const nextEnv = environmentIdOf(environment) ?? environmentIdOf(project);
+          if (
+            (nextEnv !== undefined && nextEnv !== output.environmentId) ||
+            (environment === undefined && olds?.environment !== undefined && nextEnv === undefined)
+          ) {
+            return { action: "replace" as const };
           }
-          return yield* Effect.forEach(deployments, ([templateId, members]) =>
-            Effect.gen(function* () {
-              const template =
-                source?.id === templateId
-                  ? source
-                  : yield* readTemplateSummary(templateId).pipe(
-                      Effect.catchTag("RailwayForbidden", () => Effect.succeed({ id: templateId })),
-                    );
-              return toAttrs({
-                template: template ?? { id: templateId },
-                project: live,
-                environmentId: project.environmentId,
-                workspaceId: project.workspaceId,
-                serviceIds: members.map((service) => service.id),
-                workflowId: undefined,
-                ownsProject: false,
-              });
-            }),
-          );
+          const templateId = "templateId" in news ? news.templateId : undefined;
+          if (
+            templateId === undefined ||
+            Effect.isEffect(templateId) ||
+            !isResolved(templateId) ||
+            (templateId !== output.templateId && templateId !== output.code)
+          ) {
+            return { action: "replace" as const };
+          }
+          return undefined;
         }),
-      );
-      const seen = new Set<string>();
-      const unique: Template["Attributes"][] = [];
-      for (const row of rows.flat()) {
-        const key = `${row.projectId}:${row.templateId}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        unique.push(row);
-      }
-      return unique;
+
+        read: Effect.fn(function* ({ id, fqn, olds, output }) {
+          const templateRef = output?.code ?? output?.templateId ?? olds?.templateId;
+          if (templateRef === undefined || templateRef.length === 0) {
+            return undefined;
+          }
+          const ownsProject = output?.ownsProject ?? olds?.project === undefined;
+          // With no stored output, an owned project holds only this Template's services;
+          // in a passed project, their generated names mark them.
+          let project: CloudProject | undefined;
+          if (output !== undefined) {
+            project = yield* getProject(output.projectId);
+          } else if (olds !== undefined && ownsProject) {
+            const name = yield* createRailwayName(id);
+            const earlier = (yield* ownedProjects()).find((owned) => owned.name === name);
+            project = earlier === undefined ? undefined : yield* getProject(earlier.projectId);
+          } else if (olds !== undefined) {
+            const passedId = projectIdOf(olds.project);
+            project = passedId === undefined ? undefined : yield* getProject(passedId);
+          }
+          if (project === undefined) return undefined;
+          const environmentId =
+            output?.environmentId ??
+            environmentIdOf(olds?.environment) ??
+            environmentIdOf(olds?.project) ??
+            environmentIdFromProject(project);
+          const needsResolvedTemplate =
+            !UUID.test(templateRef) ||
+            (output === undefined && !ownsProject && olds?.serializedConfig == null);
+          const marketplace: KnownTemplate | undefined = needsResolvedTemplate
+            ? yield* resolveTemplate(templateRef)
+            : yield* readKnownTemplate(templateRef);
+          let services: CloudService[] = [];
+          if (output !== undefined) {
+            services = yield* servicesIn(project.id, environmentId, output.serviceIds);
+          } else if (ownsProject) {
+            const listed = yield* environmentServices(project.id, environmentId);
+            services = yield* hydrateServices(listed);
+          } else {
+            const config = yield* parseConfig(
+              olds?.serializedConfig ?? marketplace?.serializedConfig,
+            );
+            const names = yield* generatedServiceNames(id, config);
+            const expectedNames = new Set(names.values());
+            if (expectedNames.size > 0) {
+              const stack = yield* Effect.serviceOption(Stack);
+              // Only poll from zero when tearing down an interrupted create (the resource is absent from
+              // the current stack's declarations); a greenfield read does a single point-in-time check
+              // and polls only when a multi-service template is partway through materializing.
+              const recoveringDelete = Option.isSome(stack) && !(fqn in stack.value.resources);
+              if (recoveringDelete) {
+                services = yield* awaitServicesNamed(project.id, environmentId, expectedNames);
+              } else {
+                const found = yield* servicesNamed(project.id, environmentId, expectedNames);
+                services =
+                  found.length > 0 && found.length < expectedNames.size
+                    ? yield* awaitServicesNamed(project.id, environmentId, expectedNames)
+                    : found;
+              }
+            }
+          }
+          const serviceIds = services.map((service) => service.id);
+          const volumes = yield* templateVolumes({
+            projectId: project.id,
+            environmentId,
+            serviceIds,
+            volumeIds: output?.volumeIds ?? [],
+          });
+          if (services.length === 0 && volumes.length === 0 && !ownsProject) return undefined;
+          return toAttrs({
+            template: marketplace ?? { id: output?.templateId ?? templateRef },
+            project,
+            environmentId,
+            workspaceId: output?.workspaceId ?? projectWorkspaceId(project),
+            serviceIds,
+            volumeIds: volumes.map((volume) => volume.volumeId),
+            workflowId: output?.workflowId,
+            ownsProject,
+          });
+        }),
+
+        list: () => {
+          const summaries = new Map<string, { id: string; code?: string; name?: string }>();
+          const summaryFor = (templateId: string) =>
+            Effect.gen(function* () {
+              const cached = summaries.get(templateId);
+              if (cached !== undefined) return cached;
+              const summary = yield* readTemplateSummary(templateId).pipe(
+                Effect.catchTag(["RailwayForbidden", "RailwayNotFound"], () =>
+                  Effect.succeed({ id: templateId }),
+                ),
+              );
+              const resolved = summary ?? { id: templateId };
+              summaries.set(templateId, resolved);
+              return resolved;
+            });
+          return listInOwnedProjects(
+            "service",
+            ({ project, environmentIds: scanned, owns }) =>
+              Effect.gen(function* () {
+                const projectServices = yield* listProjectServices(project.projectId);
+                const templateServices = projectServices.filter(
+                  (service) => service.templateId != null,
+                );
+                if (templateServices.length === 0) {
+                  return [] as Template["Attributes"][];
+                }
+                // A Template is often deployed outside the project's primary environment, so read
+                // every environment.
+                const environmentIds = [...scanned].sort(
+                  (a, b) =>
+                    Number(b === project.environmentId) - Number(a === project.environmentId),
+                );
+                const instancesByEnvironment = yield* serviceInstancesIn(
+                  project.projectId,
+                  environmentIds,
+                  (instance) => ({
+                    serviceId: instance.serviceId,
+                    deletedAt: instance.deletedAt,
+                  }),
+                );
+                const ownedInEnvironments = environmentIds
+                  .map((environmentId, index) => {
+                    const liveIds = new Set(
+                      (instancesByEnvironment[index] ?? [])
+                        .filter((instance) => instance.deletedAt == null)
+                        .map((instance) => instance.serviceId),
+                    );
+                    return {
+                      environmentId,
+                      services: templateServices.filter(
+                        (service) =>
+                          liveIds.has(service.id) &&
+                          (owns("service", service, environmentId) ||
+                            matchesAlchemyPhysicalName(project.name)),
+                      ),
+                    };
+                  })
+                  .filter((entry) => entry.services.length > 0);
+                if (ownedInEnvironments.length === 0) {
+                  return [] as Template["Attributes"][];
+                }
+                const source = yield* sourceForProject(project.projectId);
+                const groupedByEnvironment = ownedInEnvironments
+                  .map(({ environmentId, services }) => {
+                    const deployments = new Map<string, CloudService[]>();
+                    for (const service of services) {
+                      const templateId = service.templateId;
+                      if (templateId == null) continue;
+                      const group = deployments.get(templateId) ?? [];
+                      group.push(service);
+                      deployments.set(templateId, group);
+                    }
+                    return { environmentId, deployments };
+                  })
+                  .filter((entry) => entry.deployments.size > 0);
+                if (groupedByEnvironment.length === 0) {
+                  return [] as Template["Attributes"][];
+                }
+                const perEnvironment = yield* Effect.forEach(
+                  groupedByEnvironment,
+                  ({ environmentId, deployments }) =>
+                    Effect.forEach(deployments, ([templateId, members]) =>
+                      Effect.gen(function* () {
+                        const template =
+                          source?.id === templateId ? source : yield* summaryFor(templateId);
+                        return toAttrs({
+                          template: template ?? { id: templateId },
+                          project: { id: project.projectId, workspaceId: project.workspaceId },
+                          environmentId,
+                          workspaceId: project.workspaceId,
+                          serviceIds: members.map((service) => service.id),
+                          volumeIds: [],
+                          workflowId: undefined,
+                          ownsProject: false,
+                        });
+                      }),
+                    ),
+                );
+                return perEnvironment.flat();
+              }),
+            (row) => `${row.projectId}:${row.environmentId}:${row.templateId}`,
+          );
+        },
+
+        reconcile: Effect.fn(function* ({ id, news, output }) {
+          const props = news ?? ({} as TemplateProps);
+          const templateRef =
+            (props.templateId === output?.templateId ? output?.code : undefined) ??
+            props.templateId ??
+            output?.code ??
+            output?.templateId;
+          if (templateRef === undefined || templateRef.length === 0) {
+            return yield* new TemplateNotFound({ templateId: "" });
+          }
+          const marketplace = yield* resolveTemplate(templateRef);
+          if (marketplace === undefined) {
+            return yield* new TemplateNotFound({ templateId: templateRef });
+          }
+
+          const providedProject = props.project !== undefined;
+          const ownsProject = !providedProject;
+          const providedProjectId = projectIdOf(props.project);
+          let workspaceId = idOf(props.project, "workspaceId") ?? output?.workspaceId;
+
+          let current: CloudProject | undefined;
+          if (providedProject) {
+            current =
+              providedProjectId === undefined ? undefined : yield* getProject(providedProjectId);
+          } else {
+            workspaceId ??= yield* currentWorkspaceId();
+            current =
+              output?.ownsProject === true && output.projectId.length > 0
+                ? yield* getProject(output.projectId)
+                : undefined;
+            if (current === undefined) {
+              const name = yield* createRailwayName(id);
+              const earlier = (yield* ownedProjects()).find((project) => project.name === name);
+              current = earlier !== undefined ? yield* getProject(earlier.projectId) : undefined;
+              if (current === undefined) {
+                if ((props.serializedConfig ?? marketplace.serializedConfig) == null) {
+                  return yield* new TemplateConfigRequired({ templateId: marketplace.id });
+                }
+                current = yield* createProject({ name, workspaceId });
+              }
+            }
+          }
+
+          if (current === undefined || isGoneProject(current)) {
+            return yield* new TemplateNotCreated({
+              templateId: marketplace.id,
+              projectId: providedProjectId ?? output?.projectId ?? "",
+            });
+          }
+
+          const projectId = current.id;
+          const environmentId =
+            environmentIdOf(props.environment) ??
+            environmentIdOf(props.project) ??
+            environmentIdFromProject(current);
+          const resolvedWorkspaceId = projectWorkspaceId(current, workspaceId);
+          workspaceId =
+            resolvedWorkspaceId.length > 0 ? resolvedWorkspaceId : yield* currentWorkspaceId();
+
+          const stored =
+            output !== undefined &&
+            output.projectId === projectId &&
+            output.environmentId === environmentId
+              ? output.serviceIds
+              : undefined;
+          const rawConfig = props.serializedConfig ?? marketplace.serializedConfig;
+          const parsedConfig = yield* parseConfig(rawConfig);
+          const config = normalizeConfig(parsedConfig);
+          const expectedCount =
+            isJsonRecord(config) && isJsonRecord(config.services)
+              ? Object.keys(config.services).length
+              : 0;
+          const names = ownsProject
+            ? new Map<string, string>()
+            : yield* generatedServiceNames(id, config);
+          const nameSet = new Set(names.values());
+          let services: CloudService[];
+          if (stored !== undefined || ownsProject) {
+            services = yield* environmentServices(projectId, environmentId).pipe(
+              Effect.flatMap((existing) =>
+                hydrateServices(
+                  stored !== undefined
+                    ? stored.filter((serviceId) => existing.includes(serviceId))
+                    : existing,
+                ),
+              ),
+            );
+          } else {
+            const found = yield* servicesNamed(projectId, environmentId, nameSet);
+            services =
+              found.length > 0 && found.length < nameSet.size
+                ? yield* awaitServicesNamed(projectId, environmentId, nameSet)
+                : found;
+          }
+          let workflowId = stored !== undefined ? output?.workflowId : undefined;
+
+          if (services.length === 0) {
+            if (rawConfig == null) {
+              return yield* new TemplateConfigRequired({ templateId: marketplace.id });
+            }
+            const serializedConfig = ownsProject ? config : withServiceNames(config, names);
+            services = [
+              ...(yield* withEnvironmentConfigLock(
+                environmentId,
+                Effect.gen(function* () {
+                  yield* waitForPatches(environmentId);
+                  const existingServices = yield* environmentServices(projectId, environmentId);
+                  const before = new Set(existingServices);
+                  return yield* templateDeploy({
+                    templateId: marketplace.id,
+                    serializedConfig,
+                    projectId,
+                    environmentId,
+                    workspaceId,
+                  }).pipe(
+                    Effect.tap((deployed) =>
+                      Effect.gen(function* () {
+                        workflowId = deployed.workflowId ?? workflowId;
+                        if (workflowId !== undefined && workflowId.length > 0) {
+                          yield* waitForWorkflow(workflowId, projectId);
+                        }
+                      }),
+                    ),
+                    Effect.flatMap(() =>
+                      waitForServices({
+                        projectId,
+                        environmentId,
+                        templateId: marketplace.id,
+                        before,
+                        names: nameSet,
+                        expectedCount,
+                      }),
+                    ),
+                    // A dropped 5xx or unanswered deploy may still materialize services 2–5 s later;
+                    // re-observe with a bounded window before failing with CreateOutcomeUnknown so
+                    // a retry never triggers a second template deployment.
+                    Effect.catchIf(isOutcomeUnknown, (error) =>
+                      waitForServices(
+                        {
+                          projectId,
+                          environmentId,
+                          templateId: marketplace.id,
+                          before,
+                          names: nameSet,
+                          expectedCount,
+                        },
+                        6,
+                      ).pipe(
+                        Effect.catchTag("Railway.TemplatePending", () =>
+                          failNothingFound(
+                            error,
+                            "Railway.Template",
+                            marketplace.code ?? marketplace.id,
+                          ),
+                        ),
+                      ),
+                    ),
+                  );
+                }),
+              )),
+            ];
+          }
+
+          const serviceIds = services.map((service) => service.id);
+          const volumes = yield* templateVolumes({
+            projectId,
+            environmentId,
+            serviceIds,
+            volumeIds: stored !== undefined ? (output?.volumeIds ?? []) : [],
+          });
+
+          return toAttrs({
+            template: marketplace,
+            project: current,
+            environmentId,
+            workspaceId,
+            serviceIds,
+            volumeIds: volumes.map((volume) => volume.volumeId),
+            workflowId,
+            ownsProject,
+          });
+        }),
+
+        delete: Effect.fn(function* ({ output }) {
+          if (output.ownsProject) {
+            const projectId = output.projectId;
+            if (projectId.length === 0) return;
+            const gone = getProject(projectId).pipe(Effect.map((project) => project === undefined));
+            yield* deleteResendingOnGatewayError(
+              projectDelete(projectId).pipe(Effect.catchTag("RailwayNotFound", () => Effect.void)),
+              gone,
+            );
+            yield* waitUntilDeleted("Project", projectId, gone);
+            return;
+          }
+          const serviceIds = output.serviceIds ?? [];
+          const volumes = yield* templateVolumes({
+            projectId: output.projectId,
+            environmentId: output.environmentId,
+            serviceIds,
+            volumeIds: output.volumeIds ?? [],
+          });
+          for (const serviceId of serviceIds) {
+            if (serviceId.length === 0) continue;
+            const service = yield* hydrateService(serviceId);
+            if (service === undefined) continue;
+            yield* deleteServiceInEnvironment({
+              serviceId,
+              environmentId: output.environmentId,
+              projectId: output.projectId,
+              resourceType: "Template",
+              resourceName: service.name,
+            });
+          }
+          for (const volume of volumes) {
+            yield* deleteVolumeInEnvironment({
+              volumeId: volume.volumeId,
+              volumeInstanceId: volume.id,
+              environmentId: output.environmentId,
+              projectId: output.projectId,
+              label: `volume ${volume.name}`,
+            });
+          }
+        }),
+      };
     }),
-
-    reconcile: Effect.fn(function* ({ id, news, output }) {
-      const props = news ?? ({} as TemplateProps);
-      const templateRef = props.templateId ?? output?.templateId;
-      if (templateRef === undefined || templateRef.length === 0) {
-        return yield* new TemplateNotFound({ templateId: "" });
-      }
-      const marketplace = yield* resolveMarketplaceTemplate(templateRef);
-      if (marketplace === undefined) {
-        return yield* new TemplateNotFound({ templateId: templateRef });
-      }
-
-      const providedProject = props.project !== undefined;
-      let ownsProject = providedProject ? false : (output?.ownsProject ?? true);
-      let projectId = projectIdOf(props.project) ?? output?.projectId;
-      let environmentId =
-        environmentIdOf(props.environment) ??
-        environmentIdOf(props.project) ??
-        output?.environmentId;
-      let workspaceId =
-        workspaceIdOf(props.project) ?? output?.workspaceId ?? (yield* currentWorkspaceId());
-
-      let current: CloudProject | undefined =
-        projectId !== undefined && projectId.length > 0 ? yield* getProject(projectId) : undefined;
-
-      if (current === undefined && !providedProject) {
-        const name = yield* createRailwayName(id);
-        const created = yield* createProject({ name, workspaceId }).pipe(
-          Effect.catchTag("RailwayValidationError", () => Effect.undefined),
-        );
-        current = created;
-        ownsProject = true;
-      }
-
-      if (current === undefined || isGoneProject(current)) {
-        return yield* new TemplateNotCreated({
-          templateId: marketplace.id,
-          projectId: projectId ?? "",
-        });
-      }
-
-      projectId = current.id;
-      environmentId =
-        environmentId && environmentId.length > 0
-          ? environmentId
-          : environmentIdFromProject(current);
-      workspaceId = projectWorkspaceId(current, workspaceId);
-
-      const observed = yield* observeDeployment({
-        projectId,
-        templateId: marketplace.id,
-        ownsProject,
-      });
-      let services = observed?.services ?? [];
-      let workflowId = output?.workflowId;
-
-      if (services.length === 0) {
-        const rawConfig = props.serializedConfig ?? marketplace.serializedConfig;
-        if (rawConfig == null) {
-          return yield* new TemplateConfigRequired({ templateId: marketplace.id });
-        }
-        const parsed = yield* parseConfig(rawConfig);
-        const serializedConfig = normalizeConfig(parsed);
-        const deployed = yield* templateDeploy({
-          templateId: marketplace.id,
-          serializedConfig,
-          projectId,
-          ...(environmentId.length > 0 ? { environmentId } : {}),
-          workspaceId,
-        });
-        projectId = deployed.projectId || projectId;
-        workflowId = deployed.workflowId ?? workflowId;
-        if (deployed.projectId.length > 0 && deployed.projectId !== current.id) {
-          const created = yield* getProject(deployed.projectId);
-          if (created !== undefined) current = created;
-        }
-        if (workflowId !== undefined && workflowId.length > 0) {
-          yield* waitForWorkflow(workflowId, projectId);
-        }
-        const source = yield* sourceForProject(projectId);
-        services = yield* waitForServices({
-          projectId,
-          templateId: marketplace.id,
-          sourceId: source?.id,
-          ownsProject,
-        });
-      }
-
-      if (services.length === 0) {
-        return yield* new TemplateNotCreated({ templateId: marketplace.id, projectId });
-      }
-
-      const live = (yield* getProject(projectId)) ?? current;
-      if (environmentId.length === 0) {
-        environmentId = environmentIdFromProject(live);
-      }
-
-      return toAttrs({
-        template: marketplace,
-        project: live,
-        environmentId,
-        workspaceId,
-        serviceIds: services.map((service) => service.id),
-        workflowId,
-        ownsProject,
-      });
-    }),
-
-    delete: Effect.fn(function* ({ output }) {
-      const serviceIds = output.serviceIds ?? [];
-      for (const serviceId of serviceIds) {
-        if (serviceId.length === 0) continue;
-        yield* serviceDelete(serviceId).pipe(Effect.catchTag("RailwayNotFound", () => Effect.void));
-        yield* waitUntilServiceGone(serviceId, output.projectId);
-      }
-      if (!output.ownsProject) return;
-      const projectId = output.projectId;
-      if (projectId.length === 0) return;
-      yield* projectDelete(projectId).pipe(Effect.catchTag("RailwayNotFound", () => Effect.void));
-      yield* waitUntilProjectGone(projectId);
-    }),
-  });
+  );

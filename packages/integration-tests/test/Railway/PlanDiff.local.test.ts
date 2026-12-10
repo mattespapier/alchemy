@@ -240,5 +240,59 @@ describe(
         expect(unresolvedNamePlan.resources.Grp?.action).toBe("update");
       }),
     );
+
+    test(
+      "Template.diff replaces on unresolved templateId or when explicit environment is removed on a project stub",
+      Effect.gen(function* () {
+        const ref = { projectId: "proj-1", environmentId: "env-1", workspaceId: "ws-1" };
+        yield* seedStack(TEST_STACK, {
+          Tpl: createdRow(
+            "Tpl",
+            "Railway.Template",
+            { project: { projectId: "proj-1" }, environment: { environmentId: "env-1" }, templateId: "postgres" },
+            {
+              templateId: "tpl-uuid-1",
+              code: "postgres",
+              name: "Postgres",
+              projectId: "proj-1",
+              environmentId: "env-1",
+              workspaceId: "ws-1",
+              workflowId: undefined,
+              serviceIds: ["svc-tpl-1"],
+              volumeIds: [],
+              ownsProject: false,
+              url: "https://railway.com/project/proj-1",
+            },
+          ),
+        });
+
+        const unresolvedTemplatePlan = yield* runPlan(
+          TEST_STACK,
+          Effect.gen(function* () {
+            const fresh = yield* Railway.Service("FreshSvc", {
+              project: ref,
+              image: "hashicorp/http-echo",
+              port: 5678,
+            });
+            const unresolvedText = Output.map(fresh.url, (url) => url ?? "postgres");
+            yield* Railway.Template("Tpl", {
+              project: ref,
+              environment: ref,
+              templateId: unresolvedText,
+            });
+          }),
+        );
+        expect(unresolvedTemplatePlan.resources.Tpl?.action).toBe("replace");
+
+        const removedEnvPlan = yield* runPlan(
+          TEST_STACK,
+          Railway.Template("Tpl", {
+            project: { projectId: "proj-1" },
+            templateId: "postgres",
+          }),
+        );
+        expect(removedEnvPlan.resources.Tpl?.action).toBe("replace");
+      }),
+    );
   },
 );

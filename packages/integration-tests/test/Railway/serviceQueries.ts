@@ -1,7 +1,28 @@
+import { isOutcomeUnknown, waitForPatches } from "@alchemy.run/railway/GraphQL";
 import { Query } from "@distilled.cloud/core/query";
 import { Railway as RailwayApi } from "@distilled.cloud/railway";
 import * as Effect from "effect/Effect";
+import * as Schedule from "effect/Schedule";
 import { reveal } from "../Utils/Reveal.ts";
+
+const runDeleteService = Query.fn((id: string, environmentId: string | undefined) =>
+  RailwayApi.serviceDelete({ id, environmentId }),
+);
+
+export const deleteService = (id: string, environmentId?: string) =>
+  (environmentId !== undefined ? waitForPatches(environmentId) : Effect.void).pipe(
+    Effect.andThen(
+      runDeleteService(id, environmentId).pipe(
+        Effect.catchTag("RailwayNotFound", () => Effect.void),
+        Effect.retry({
+          while: (error) =>
+            isOutcomeUnknown(error) || error._tag === "RailwayRequestProcessingError",
+          schedule: Schedule.exponential("2 seconds"),
+          times: 3,
+        }),
+      ),
+    ),
+  );
 
 export const readServiceDeletedAt = Query.fn((id: string) => ({
   deletedAt: RailwayApi.service({ id }).deletedAt,
@@ -16,6 +37,17 @@ export const readService = Query.fn((id: string) => {
     deletedAt: service.deletedAt,
   };
 });
+
+export const waitUntilGone = (serviceId: string) =>
+  readServiceDeletedAt(serviceId).pipe(
+    Effect.map((service) => (service.deletedAt != null ? ("gone" as const) : ("found" as const))),
+    Effect.catchTag("RailwayNotFound", () => Effect.succeed("gone" as const)),
+    Effect.repeat({
+      schedule: Schedule.spaced("3 seconds"),
+      until: (status) => status === "gone",
+      times: 10,
+    }),
+  );
 
 const asVariableMap = (variables: unknown): Record<string, string> => {
   const value = reveal(variables);
