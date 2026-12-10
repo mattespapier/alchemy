@@ -573,3 +573,57 @@ inPartition(
     }).pipe(Effect.ensuring(stack.destroy().pipe(Effect.ignore)), logLevel),
   { tags: endpointTags, timeout: 240_000 },
 );
+
+inPartition(
+  "a Service's dnsName follows its renamed private endpoint",
+  (stack) =>
+    Effect.gen(function* () {
+      yield* stack.destroy();
+
+      const program = (name?: string) =>
+        Effect.gen(function* () {
+          const partition = yield* networkStack();
+          const api = yield* Railway.Service("Api", {
+            project: partition.project,
+            environment: partition.environment,
+            image: "nginx:alpine",
+            port: 80,
+            publicDomain: false,
+          });
+          const endpoint = yield* Railway.PrivateNetworkEndpoint("ApiAlias", {
+            network: partition.network,
+            service: api,
+            ...(name === undefined ? {} : { name }),
+          });
+          return { ...partition, api, endpoint };
+        });
+      const created = yield* stack.deploy(program("aliased"));
+      expect(created.endpoint.dnsName).toBe("aliased");
+      expect(created.api.dnsName).toBe("aliased.railway.internal");
+      const input = {
+        environmentId: created.environment.environmentId,
+        privateNetworkId: created.network.publicId,
+        serviceId: created.api.serviceId,
+      };
+      const assertConfig = (prefix: string | null) =>
+        Effect.gen(function* () {
+          const { config } = yield* readConfig(input.environmentId);
+          expect(
+            config.services?.[input.serviceId]?.networking?.privateNetworkEndpoint ?? null,
+          ).toBe(prefix);
+        });
+
+      const renamed = yield* stack.deploy(program("renamed"));
+      expect(renamed.api.dnsName).toBe("renamed.railway.internal");
+      yield* assertConfig("renamed");
+      yield* waitForEndpoint(input, "renamed");
+
+      const reset = yield* stack.deploy(program());
+      expect(reset.api.dnsName).toBe(`${reset.api.name}.railway.internal`);
+      yield* assertConfig(null);
+      yield* waitForEndpoint(input, reset.api.name);
+
+      yield* stack.destroy();
+    }).pipe(logLevel),
+  { tags: [...endpointTags, "provider:railway:service"], timeout: 240_000 },
+);

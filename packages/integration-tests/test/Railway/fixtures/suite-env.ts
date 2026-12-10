@@ -4,7 +4,7 @@ import { suiteProject } from "../suiteProject.ts";
 /**
  * Shared live-test project. This is the cached Effect from
  * `suiteProject`, not a stack Resource — so `stack.destroy()` cannot
- * delete it (failed-test cleanup was wiping `alchsuite-testlive`).
+ * delete it.
  */
 export const Site = suiteProject;
 

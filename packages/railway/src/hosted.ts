@@ -9,9 +9,10 @@ import {
 } from "alchemy/Bundle/InstalledPackages";
 import { findCwdForBundle, getStableContextDir, resolveMainPath } from "alchemy/Bundle/TempRoot";
 import { safeHttpEffect } from "alchemy/Http";
+import * as Output from "alchemy/Output";
 import type { ResourceBinding } from "alchemy/Resource";
 import { createContainerRuntimeContext, type HostRuntimeContext } from "alchemy/Runtime/Process";
-import { envStrings } from "alchemy/RuntimeContext";
+import { envString, envStrings, isRedactedMarker } from "alchemy/RuntimeContext";
 import { Self } from "alchemy/Self";
 import {
   copyExtraFiles,
@@ -32,7 +33,9 @@ import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Path from "effect/Path";
 import * as Redacted from "effect/Redacted";
 import type * as rolldown from "rolldown";
+import { sanitizeRailwayName } from "./Metadata.ts";
 import type { MountSpec, ServiceBinding } from "./MountVolume.ts";
+import { DEFAULT_RPC_PORT } from "./rpc-token.ts";
 
 export type RailwayHostRuntimeContext = HostRuntimeContext;
 
@@ -87,7 +90,8 @@ export const createRailwayFunctionRuntimeContext =
   };
 
 export const DEFAULT_BASE_IMAGE = "node:26-slim";
-export const DEFAULT_PORT = 3000;
+// Defined in rpc-token.ts so a canvas Function bundle never pulls in this module.
+export const DEFAULT_PORT = DEFAULT_RPC_PORT;
 
 export interface RailwayBuildOptions extends Bundle.BundleConfig {
   /**
@@ -96,7 +100,8 @@ export interface RailwayBuildOptions extends Bundle.BundleConfig {
    * interop turns `Client` into a namespace (`The superclass is not a
    * constructor`). Same `build.install` shape as Lambda / Fly.
    *
-   * @example
+   * ### Installing native packages
+   * **Example:** Externalize and install `pg`
    * ```typescript
    * build: { install: ["pg"] }
    * ```
@@ -146,7 +151,11 @@ const matchesConfiguredExternal = (
 export class ExtraFileMissing extends Data.TaggedError("Railway.ExtraFileMissing")<{
   source: string;
   dest: string;
-}> {}
+}> {
+  override get message(): string {
+    return `Extra file ${this.source} (to be copied as ${this.dest}) does not exist.`;
+  }
+}
 
 const dockerfileCopyLines = (files: ReadonlyArray<ExtraFile> | undefined) =>
   (files ?? []).flatMap((file) => {
@@ -230,13 +239,8 @@ export const plainEnvValue = (value: unknown): string | undefined => {
     if (value.startsWith("{")) {
       try {
         const parsed: unknown = JSON.parse(value);
-        if (
-          typeof parsed === "object" &&
-          parsed !== null &&
-          (parsed as { _tag?: unknown })._tag === "Redacted" &&
-          typeof (parsed as { value?: unknown }).value === "string"
-        ) {
-          const inner = (parsed as { value: string }).value;
+        if (isRedactedMarker(parsed) && typeof parsed.value === "string") {
+          const inner = parsed.value;
           return inner.length > 0 ? inner : undefined;
         }
       } catch {
@@ -250,6 +254,37 @@ export const plainEnvValue = (value: unknown): string | undefined => {
   }
   return undefined;
 };
+
+/** A `packEnvValue` marker (`{"_tag":"Redacted","value":...}`). */
+const isPackedRedacted = (value: unknown): value is string => {
+  if (typeof value !== "string" || !value.startsWith("{")) return false;
+  try {
+    return isRedactedMarker(JSON.parse(value));
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * Like {@link envString}, but `Redacted` leaves and packed markers stay
+ * wrapped until `variableUpsert` unwraps them.
+ */
+const envVariableValue = (value: unknown): string | Redacted.Redacted<string> | undefined => {
+  if (isPackedRedacted(value)) return Redacted.make(value);
+  const text = envString(value);
+  if (text === undefined) return undefined;
+  return Redacted.isRedacted(value) ? Redacted.make(text) : text;
+};
+
+export const toEnvVariables = (
+  env: Readonly<Record<string, unknown>> | undefined,
+): Record<string, string | Redacted.Redacted<string>> =>
+  Object.fromEntries(
+    Object.entries(env ?? {}).flatMap(([key, value]) => {
+      const variable = envVariableValue(value);
+      return variable === undefined ? [] : [[key, variable]];
+    }),
+  );
 
 /**
  * `env` as Railway variables. Bound values keep the runtime context's
@@ -271,7 +306,7 @@ export const collectBindingState = (bindings: readonly ResourceBinding<ServiceBi
   const active = bindings.filter(
     (binding: ResourceBinding<ServiceBinding> & { action?: string }) => binding.action !== "delete",
   );
-  const env = toEnvRecord(
+  const env = toEnvVariables(
     active
       .map((binding) => binding?.data?.env)
       .reduce<Record<string, any>>((acc, value) => ({ ...acc, ...value }), {}),
@@ -288,7 +323,18 @@ export const collectBindingState = (bindings: readonly ResourceBinding<ServiceBi
       mounts.push({ volumeId, path: mount.path });
     }
   }
-  return { env, mounts };
+  const rawEndpoint = [...active]
+    .reverse()
+    .find((binding) => binding?.data?.privateEndpoint !== undefined)?.data?.privateEndpoint;
+  const endpoint = Output.isLiteralExpr(rawEndpoint) ? rawEndpoint.value : rawEndpoint;
+  const endpointString = plainEnvValue(endpoint);
+  const privateEndpoint =
+    endpoint === null
+      ? null
+      : endpointString !== undefined
+        ? sanitizeRailwayName(endpointString)
+        : undefined;
+  return { env, mounts, privateEndpoint };
 };
 
 export class FunctionBundleNotSingleFile extends Data.TaggedError(

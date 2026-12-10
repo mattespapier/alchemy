@@ -97,6 +97,19 @@ export class ServiceDomainNotCreated extends Data.TaggedError("Railway.ServiceDo
   }
 }
 
+/** The generated domain named in `publicDomain: { adopt }` was not found on the service. */
+export class AdoptedServiceDomainNotFound extends Data.TaggedError(
+  "Railway.AdoptedServiceDomainNotFound",
+)<{
+  readonly serviceId: string;
+  readonly environmentId: string;
+  readonly domain: string;
+}> {
+  override get message(): string {
+    return `Railway service ${this.serviceId} in environment ${this.environmentId} has no live generated domain "${this.domain}" to adopt.`;
+  }
+}
+
 type CloudDomain = DomainsResponseServiceDomainsItem;
 
 const isGone = (domain: CloudDomain | undefined) =>
@@ -413,12 +426,34 @@ const syncDomain = (input: {
   }).pipe(Effect.as(true));
 };
 
+const normalizeDomainName = (domain: string) =>
+  domain
+    .trim()
+    .replace(/^https?:\/\//i, "")
+    .replace(/\/+$/, "")
+    .toLowerCase();
+
+export const findServiceDomainByHostname = Effect.fn(function* (input: {
+  projectId: string;
+  environmentId: string;
+  serviceId: string;
+  domain: string;
+}) {
+  const target = normalizeDomainName(input.domain);
+  if (target.length === 0) return undefined;
+  const rows = yield* listServiceDomains(input.projectId, input.environmentId, input.serviceId);
+  const matched = rows.find((candidate) => candidate.domain.toLowerCase() === target);
+  return matched === undefined ? undefined : toRecord(matched);
+});
+
 const ensureServiceDomainWithList = Effect.fn(function* (
   input: {
     projectId: string;
     environmentId: string;
     serviceId: string;
     domainId?: string | null;
+    adoptDomain?: string | true;
+    previousAdoptDomain?: string | true;
     subdomain?: string;
     targetPort?: number;
   },
@@ -426,10 +461,32 @@ const ensureServiceDomainWithList = Effect.fn(function* (
 ) {
   const listed =
     prelisted ??
-    (input.domainId === null
+    (input.domainId === null && input.adoptDomain === undefined
       ? []
       : yield* listServiceDomains(input.projectId, input.environmentId, input.serviceId));
-  let current: CloudDomain | undefined = pickListed(listed, input.domainId);
+  const sameAdoptDomain =
+    typeof input.adoptDomain === "string" &&
+    typeof input.previousAdoptDomain === "string" &&
+    normalizeDomainName(input.adoptDomain) === normalizeDomainName(input.previousAdoptDomain);
+  let current: CloudDomain | undefined =
+    typeof input.adoptDomain === "string" && !sameAdoptDomain
+      ? undefined
+      : pickListed(listed, input.domainId);
+  if (current === undefined && input.adoptDomain !== undefined) {
+    if (typeof input.adoptDomain === "string") {
+      const target = normalizeDomainName(input.adoptDomain);
+      current = listed.find((domain) => domain.domain.toLowerCase() === target);
+      if (current === undefined) {
+        return yield* new AdoptedServiceDomainNotFound({
+          serviceId: input.serviceId,
+          environmentId: input.environmentId,
+          domain: target,
+        });
+      }
+    } else {
+      current = listed[0];
+    }
+  }
 
   let createdDomain: CloudDomain | undefined = undefined;
   return yield* Effect.gen(function* () {
@@ -536,10 +593,24 @@ export const ensureServiceDomain = (input: {
   environmentId: string;
   serviceId: string;
   domainId?: string | null;
+  adoptDomain?: string | true;
+  previousAdoptDomain?: string | true;
   /** DNS label claimed via `serviceDomainUpdate`, Terraform-style. */
   subdomain?: string;
   targetPort?: number;
 }) => ensureServiceDomainWithList(input);
+
+export const syncServiceDomainTargetPort = (domain: ServiceDomainRecord, targetPort: number) =>
+  domain.targetPort === targetPort
+    ? Effect.succeed(domain)
+    : updateServiceDomainRetrying({
+        projectId: domain.projectId,
+        environmentId: domain.environmentId,
+        serviceDomainId: domain.id,
+        serviceId: domain.serviceId,
+        domain: domain.domain,
+        targetPort,
+      }).pipe(Effect.as({ ...domain, targetPort }));
 
 /** The Service a generated domain is on: a `Railway.Service`, or its ids. */
 export type ServiceDomainService = {

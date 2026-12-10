@@ -1,69 +1,71 @@
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as Railway from "@alchemy.run/railway";
+import { collect, DeleteNeedsAdmin, projectServices } from "@alchemy.run/railway/GraphQL";
 import { serviceCheckSuites } from "@alchemy.run/railway/ServiceChecks";
 import { serviceImageUpdates } from "@alchemy.run/railway/ServiceImageUpdates";
 import { serviceIpv6Egress } from "@alchemy.run/railway/ServiceIpv6Egress";
 import { serviceLimitsOf } from "@alchemy.run/railway/ServiceLimits";
 import { activeReplicaRegions, serviceRegionPlacement } from "@alchemy.run/railway/ServiceRegion";
 import { withEnvironmentConfigLock } from "@alchemy.run/railway/transient";
-import { expect } from "@alchemy.run/test";
+import { assert, describe, expect } from "@alchemy.run/test";
 import * as Test from "@alchemy.run/test/Alchemy";
+import * as TestCore from "@alchemy.run/test/Core";
 import { Query } from "@distilled.cloud/core/query";
+import type { EnvironmentConfig } from "@distilled.cloud/railway";
 import { Railway as RailwayApi } from "@distilled.cloud/railway";
-import { adopt } from "alchemy/AdoptPolicy";
+import { adopt, OwnedBySomeoneElse } from "alchemy/AdoptPolicy";
+import { DestroyError } from "alchemy/Apply";
 import * as Drift from "alchemy/Drift";
 import * as Provider from "alchemy/Provider";
+import * as RemovalPolicy from "alchemy/RemovalPolicy";
+import { sha256 } from "alchemy/Util/sha256";
+import * as Cause from "effect/Cause";
+import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as HttpClient from "effect/http/HttpClient";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Redacted from "effect/Redacted";
 import { MinimumLogLevel } from "effect/References";
 import * as Result from "effect/Result";
 import * as Schedule from "effect/Schedule";
 import * as Stream from "effect/Stream";
-import * as pathe from "pathe";
+import { testName } from "../names.ts";
 import { doWork, OtelCollector, waitForWorkSpan, withCollectorUrl } from "../Utils/Telemetry.ts";
+import RedactedRuntimeApi, { RuntimeSecret } from "./fixtures/redacted-runtime.ts";
+import { Partition, Site } from "./fixtures/suite-env.ts";
 import TracedApi from "./fixtures/traced-api.ts";
+import { fixtureEnvironment } from "./interruptedCreate.ts";
 import { railwayApi } from "./limit.ts";
-import { suitePartition } from "./suiteProject.ts";
+import { NotServing } from "./notServing.ts";
+import { environmentCreate, makeRailwayPartitionTest } from "./railwayTest.ts";
+import { placedRegions, placedReplicas } from "./regionPlacement.ts";
+import {
+  deleteService,
+  environmentDeployments,
+  readPrivateDomain,
+  readService,
+  readServiceInstance,
+  readServiceVariables,
+  waitUntilGone,
+  waitUntilInstanceGone,
+} from "./serviceQueries.ts";
+import { suitePartition, suiteProject } from "./suiteProject.ts";
+import { providersWith, railwayWith } from "./tokenProviders.ts";
+import { waitUntilVolumeGone } from "./waitUntilVolumeGone.ts";
 
-const { test } = Test.make({
-  limit: railwayApi,
-  providers: Layer.mergeAll(Railway.providers(), Cloudflare.providers()),
-});
+const {
+  test,
+  partition: sharedPartition,
+  inPartition,
+} = makeRailwayPartitionTest(
+  { providers: Layer.mergeAll(Railway.providers(), Cloudflare.providers()) },
+  "Service",
+);
 
 const logLevel = Effect.provideService(MinimumLogLevel, process.env.DEBUG ? "Debug" : "Info");
-
-const readServiceDeletedAt = Query.fn((id: string) => ({
-  deletedAt: RailwayApi.service({ id }).deletedAt,
-}));
-
-const readService = Query.fn((id: string) => {
-  const service = RailwayApi.service({ id });
-  return {
-    id: service.id,
-    name: service.name,
-    projectId: service.projectId,
-    deletedAt: service.deletedAt,
-  };
-});
-
-const readServiceInstance = Query.fn((environmentId: string, serviceId: string) => {
-  const instance = RailwayApi.serviceInstance({ environmentId, serviceId });
-  return {
-    serviceId: instance.serviceId,
-    environmentId: instance.environmentId,
-    source: instance.source.pipe(
-      Query.map((source) => ({ image: source.image, repo: source.repo })),
-    ),
-    healthcheckPath: instance.healthcheckPath,
-    preDeployCommand: instance.preDeployCommand,
-    startCommand: instance.startCommand,
-    numReplicas: instance.numReplicas,
-    dockerfilePath: instance.dockerfilePath,
-  };
-});
 
 const readServiceDomains = Query.fn(
   (input: { projectId: string; environmentId: string; serviceId: string }) => ({
@@ -83,7 +85,7 @@ const environmentPatchCommit = Query.fn(
   (args: {
     environmentId: string;
     commitMessage: string;
-    patch: Parameters<typeof RailwayApi.environmentPatchCommit>[0]["patch"];
+    patch: EnvironmentConfig;
     skipDeploys?: boolean;
   }) => RailwayApi.environmentPatchCommit(args),
 );
@@ -98,26 +100,18 @@ const readAutoDeploy = Query.fn(
   }),
 );
 
-const readGithubRepos = Query.fn(() =>
-  RailwayApi.githubRepos().pipe(
-    Query.map((repo) => ({ fullName: repo.fullName, defaultBranch: repo.defaultBranch })),
-  ),
-);
-
 const readEnvironmentConfig = Query.fn((id: string, projectId: string) => ({
   config: RailwayApi.environment({ id, projectId }).config,
 }));
 
-const waitUntilGone = (serviceId: string) =>
-  readServiceDeletedAt(serviceId).pipe(
-    Effect.map((service) => (service.deletedAt != null ? ("gone" as const) : ("found" as const))),
-    Effect.catchTag("RailwayNotFound", () => Effect.succeed("gone" as const)),
-    Effect.repeat({
-      schedule: Schedule.spaced("1 second"),
-      until: (status) => status === "gone",
-      times: 10,
-    }),
-  );
+const readLatestDeployment = Query.fn((environmentId: string, serviceId: string) => ({
+  latestDeployment: RailwayApi.serviceInstance({
+    environmentId,
+    serviceId,
+  }).latestDeployment.pipe(
+    Query.map((deployment) => ({ id: deployment.id, status: deployment.status })),
+  ),
+}));
 
 const waitUntilNoServiceDomains = (input: {
   projectId: string;
@@ -142,7 +136,7 @@ const waitUntilNoServiceDomains = (input: {
     }),
   );
 
-test.provider(
+inPartition.skipIf(!!process.env.FAST)(
   "create, serve, list, update, and delete an image service",
   (stack) =>
     Effect.gen(function* () {
@@ -150,11 +144,11 @@ test.provider(
 
       const created = yield* stack.deploy(
         Effect.gen(function* () {
-          const { project, environment } = yield* suitePartition;
+          const { project, environment } = yield* sharedPartition;
           const api = yield* Railway.Service("Api", {
             project,
             environment,
-            image: "nginx:alpine",
+            image: "ubuntu/nginx:latest",
             port: 80,
             healthcheckPath: "/",
             preDeploy: { command: "echo predeploy" },
@@ -188,7 +182,7 @@ test.provider(
       const instance = yield* readServiceInstance(created.api.environmentId, created.api.serviceId);
       expect(instance.serviceId).toEqual(created.api.serviceId);
       expect(instance.environmentId).toEqual(created.api.environmentId);
-      expect(instance.source?.image).toEqual(expect.stringContaining("nginx:alpine"));
+      expect(instance.source?.image).toEqual("ubuntu/nginx:latest");
       expect(instance.healthcheckPath).toEqual("/");
       expect(
         instance.preDeployCommand === "echo predeploy" ||
@@ -220,12 +214,17 @@ test.provider(
       expect(found).toBeDefined();
       expect(found?.name).toEqual(created.api.name);
       expect(found?.projectId).toEqual(created.api.projectId);
+      expect(created.api.deploymentId).toEqual(expect.any(String));
+      expect(found?.environmentId).toEqual(created.api.environmentId);
+      expect(found?.deploymentId).toEqual(created.api.deploymentId);
 
       const client = yield* HttpClient.HttpClient;
       const body = yield* client.get(created.api.url!).pipe(
-        Effect.flatMap((res) =>
-          res.status === 200 ? res.text : Effect.fail(new Error(`api returned ${res.status}`)),
+        Effect.filterOrFail(
+          (res) => res.status === 200,
+          (res) => new NotServing({ status: res.status, body: "" }),
         ),
+        Effect.flatMap((res) => res.text),
         Effect.retry({ schedule: Schedule.spaced("4 seconds"), times: 10 }),
       );
       expect(typeof body).toEqual("string");
@@ -235,11 +234,11 @@ test.provider(
 
       const updated = yield* stack.deploy(
         Effect.gen(function* () {
-          const { project, environment } = yield* suitePartition;
+          const { project, environment } = yield* sharedPartition;
           const api = yield* Railway.Service("Api", {
             project,
             environment,
-            image: "nginx:alpine",
+            image: "nginx:latest",
             port: 80,
             name: nextName,
             healthcheckPath: "/",
@@ -259,6 +258,7 @@ test.provider(
         updated.api.environmentId,
         updated.api.serviceId,
       );
+      expect(updatedInstance.source?.image).toEqual("nginx:latest");
       expect(updatedInstance.healthcheckPath).toEqual("/");
       expect(
         updatedInstance.preDeployCommand == null ||
@@ -276,7 +276,7 @@ test.provider(
 
       const privateUpdate = yield* stack.deploy(
         Effect.gen(function* () {
-          const { project, environment } = yield* suitePartition;
+          const { project, environment } = yield* sharedPartition;
           const api = yield* Railway.Service("Api", {
             project,
             environment,
@@ -291,7 +291,15 @@ test.provider(
       );
 
       expect(privateUpdate.api.serviceId).toEqual(created.api.serviceId);
-      expect(privateUpdate.api.dnsName).toEqual(`${nextName}.railway.internal`);
+      // Railway pins the private endpoint to the old name across a rename.
+      expect(privateUpdate.api.dnsName).toEqual(`${created.api.name}.railway.internal`);
+      expect(privateUpdate.api.dnsName).toEqual(
+        yield* readPrivateDomain(
+          privateUpdate.api.projectId,
+          privateUpdate.api.environmentId,
+          privateUpdate.api.serviceId,
+        ),
+      );
       expect(privateUpdate.api.url).toBeUndefined();
       expect(privateUpdate.api.domain).toBeUndefined();
       expect(privateUpdate.api.domainId).toBeUndefined();
@@ -305,7 +313,7 @@ test.provider(
 
       const publicUpdate = yield* stack.deploy(
         Effect.gen(function* () {
-          const { project, environment } = yield* suitePartition;
+          const { project, environment } = yield* sharedPartition;
           const api = yield* Railway.Service("Api", {
             project,
             environment,
@@ -322,7 +330,7 @@ test.provider(
       expect(publicUpdate.api.serviceId).toEqual(created.api.serviceId);
       expect(publicUpdate.api.domainId).toEqual(expect.any(String));
       expect(publicUpdate.api.url).toEqual(`https://${publicUpdate.api.domain}`);
-      expect(publicUpdate.api.dnsName).toEqual(`${nextName}.railway.internal`);
+      expect(publicUpdate.api.dnsName).toEqual(`${created.api.name}.railway.internal`);
 
       // Add a foreign generated domain. The config map key may not equal
       // the GraphQL id, and list order is not ownership — wait for a new
@@ -357,7 +365,7 @@ test.provider(
             services: {
               [publicUpdate.api.serviceId]: {
                 networking: {
-                  serviceDomains: { [foreignPatchId]: {}, [publicUpdate.api.domainId!]: {} },
+                  serviceDomains: { [foreignPatchId]: {} },
                 },
               },
             },
@@ -371,7 +379,7 @@ test.provider(
       }).pipe(
         Effect.map(liveDomainIds),
         Effect.repeat({
-          schedule: Schedule.spaced("1 second"),
+          schedule: Schedule.spaced("3 seconds"),
           until: (ids) =>
             ids.includes(publicUpdate.api.domainId!) &&
             (ids.includes(foreignPatchId) || ids.some((id) => !beforeForeign.has(id))),
@@ -381,16 +389,16 @@ test.provider(
       const foreignDomainId =
         orderedIds.find((id) => id === foreignPatchId) ??
         orderedIds.find((id) => !beforeForeign.has(id));
-      expect(foreignDomainId).toBeDefined();
-      if (foreignDomainId === undefined) {
-        return;
-      }
+      assert(
+        foreignDomainId !== undefined,
+        `foreign service domain did not appear within 30s (observed: ${orderedIds.join(", ")})`,
+      );
       expect(foreignDomainId).not.toEqual(publicUpdate.api.domainId);
       expect(orderedIds).toContain(publicUpdate.api.domainId);
 
       const publicWithForeignDomain = yield* stack.deploy(
         Effect.gen(function* () {
-          const { project, environment } = yield* suitePartition;
+          const { project, environment } = yield* sharedPartition;
           const api = yield* Railway.Service("Api", {
             project,
             environment,
@@ -407,7 +415,7 @@ test.provider(
 
       const privateWithForeignDomain = yield* stack.deploy(
         Effect.gen(function* () {
-          const { project, environment } = yield* suitePartition;
+          const { project, environment } = yield* sharedPartition;
           const api = yield* Railway.Service("Api", {
             project,
             environment,
@@ -446,30 +454,30 @@ test.provider(
       "live",
     ],
     // Multiple deployment cycles plus deletion need their own lifecycle budget.
-    // Leave 30 seconds before the 240-second process cap for failure cleanup.
-    timeout: 210_000,
+    timeout: 330_000,
   },
 );
 
-test.provider(
+inPartition(
   "create, read, and delete a private image service",
   (stack) =>
     Effect.gen(function* () {
       yield* stack.destroy();
 
-      const created = yield* stack.deploy(
+      const program = (cronSchedule: string | undefined) =>
         Effect.gen(function* () {
-          const { project, environment } = yield* suitePartition;
+          const { project, environment } = yield* sharedPartition;
           const worker = yield* Railway.Service("Worker", {
             project,
             environment,
             image: "hashicorp/http-echo",
             port: 5678,
             publicDomain: false,
+            cronSchedule,
           });
           return { worker };
-        }),
-      );
+        });
+      const created = yield* stack.deploy(program("0 0 1 1 *"));
 
       expect(created.worker.serviceId).toEqual(expect.any(String));
       expect(created.worker.dnsName).toEqual(`${created.worker.name}.railway.internal`);
@@ -484,22 +492,23 @@ test.provider(
         }),
       ).toEqual("gone");
 
-      // A second deploy exercises refresh/read without claiming or creating a
+      const token = created.worker.rpcToken;
+      expect(Redacted.isRedacted(token)).toBe(true);
+      expect(Redacted.value(token)).toEqual("");
+
+      expect(
+        (yield* readServiceInstance(created.worker.environmentId, created.worker.serviceId))
+          .cronSchedule,
+      ).toEqual("0 0 1 1 *");
+
+      // A second deploy removes the schedule without claiming or creating a
       // generated domain.
-      const refreshed = yield* stack.deploy(
-        Effect.gen(function* () {
-          const { project, environment } = yield* suitePartition;
-          const worker = yield* Railway.Service("Worker", {
-            project,
-            environment,
-            image: "hashicorp/http-echo",
-            port: 5678,
-            publicDomain: false,
-          });
-          return { worker };
-        }),
-      );
+      const refreshed = yield* stack.deploy(program(undefined));
       expect(refreshed.worker.serviceId).toEqual(created.worker.serviceId);
+      expect(
+        (yield* readServiceInstance(created.worker.environmentId, created.worker.serviceId))
+          .cronSchedule,
+      ).toBeNull();
       expect(refreshed.worker.dnsName).toEqual(created.worker.dnsName);
       expect(refreshed.worker.url).toBeUndefined();
       expect(refreshed.worker.domain).toBeUndefined();
@@ -520,231 +529,124 @@ test.provider(
   },
 );
 
-test.provider(
-  "deleting one environment's service keeps its instances in other environments",
-  (stack) =>
-    Effect.gen(function* () {
-      yield* stack.destroy();
-
-      // Railway keeps one service per project with an instance per
-      // environment. A second Service with the same name attaches to it.
-      const created = yield* stack.deploy(
-        Effect.gen(function* () {
-          const { project, environment } = yield* suitePartition;
-          const staging = yield* Railway.Environment("Staging", { project });
-          const prod = yield* Railway.Service("WebProd", {
-            project,
-            environment,
-            image: "hashicorp/http-echo",
-            port: 5678,
-            publicDomain: false,
-          });
-          const stage = yield* Railway.Service("WebStaging", {
-            project,
-            environment: staging,
-            name: prod.name,
-            image: "hashicorp/http-echo",
-            port: 5678,
-            publicDomain: false,
-          });
-          return { prod, stage };
-        }),
-      );
-      expect(created.stage.serviceId).toEqual(created.prod.serviceId);
-      expect(created.stage.environmentId).not.toEqual(created.prod.environmentId);
-      // The instance added to the fresh environment exists once deploy returns.
-      const stagingInstance = yield* readServiceInstance(
-        created.stage.environmentId,
-        created.stage.serviceId,
-      );
-      expect(stagingInstance.serviceId).toEqual(created.stage.serviceId);
-
-      // Dropping the staging Service must only delete its instance.
-      yield* stack.deploy(
-        Effect.gen(function* () {
-          const { project, environment } = yield* suitePartition;
-          yield* Railway.Environment("Staging", { project });
-          const prod = yield* Railway.Service("WebProd", {
-            project,
-            environment,
-            image: "hashicorp/http-echo",
-            port: 5678,
-            publicDomain: false,
-          });
-          return { prod };
-        }),
-      );
-
-      const service = yield* readService(created.prod.serviceId);
-      expect(service.deletedAt).toBeNull();
-      const prodInstance = yield* readServiceInstance(
-        created.prod.environmentId,
-        created.prod.serviceId,
-      );
-      expect(prodInstance.serviceId).toEqual(created.prod.serviceId);
-
-      yield* stack.destroy();
-      expect(yield* waitUntilGone(created.prod.serviceId)).toEqual("gone");
-    }).pipe(logLevel),
-  {
-    tags: [
-      "provider:railway",
-      "provider:railway:project",
-      "provider:railway:projectenvironment",
-      "provider:railway:service",
-      "live",
-    ],
-    timeout: 240_000,
-  },
+const upsertHandMadeVariable = Query.fn(
+  (input: {
+    projectId: string;
+    environmentId: string;
+    serviceId: string;
+    name: string;
+    value: string;
+  }) =>
+    RailwayApi.variableUpsert({
+      input: { ...input, value: Redacted.make(input.value), skipDeploys: true },
+    }),
 );
 
-const localContextDir = `${import.meta.dirname}/fixtures/local-context`;
-
-test.provider(
-  "create, serve, switch to image, and delete a local Docker context service",
+test.provider.skipIf(!!process.env.FAST)(
+  "create a service with a volume in a region, then move it, drop a removed env key, and protect it",
   (stack) =>
     Effect.gen(function* () {
       yield* stack.destroy();
 
-      const created = yield* stack.deploy(
+      // With `moved`, the Service goes to an environment the same deploy creates, so its
+      // environment id is still unknown when the plan is made.
+      const program = (props: {
+        env: Record<string, string | number | boolean>;
+        region?: string;
+        volume?: boolean;
+        protect?: boolean;
+        moved?: boolean;
+      }) =>
         Effect.gen(function* () {
           const { project, environment } = yield* suitePartition;
-          const api = yield* Railway.Service("Ctx", {
+          const target = props.moved
+            ? yield* Railway.Environment("Target", { project })
+            : environment;
+          const api = yield* Railway.Service("Region", {
             project,
-            environment,
-            context: localContextDir,
-            port: 80,
-            healthcheckPath: "/",
-          });
-          return { api };
-        }),
-      );
+            environment: target,
+            image: "hashicorp/http-echo",
+            port: 5678,
+            publicDomain: false,
+            env: props.env,
+            ...(props.region !== undefined ? { region: props.region } : {}),
+          }).pipe(RemovalPolicy.protect(props.protect ?? false));
+          const data = props.volume
+            ? yield* Railway.Volume("ReplicaData", {
+                project,
+                environment: target,
+                mountPath: "/data",
+                service: api,
+              })
+            : undefined;
+          return { api, data };
+        });
 
-      expect(created.api.serviceId).toEqual(expect.any(String));
-      expect(created.api.domain).toContain("up.railway.app");
-      expect(created.api.url).toEqual(`https://${created.api.domain}`);
+      const region = "europe-west4-drams3a";
+      const initialEnv = { KEEP_ME: "1", DROP_ME: "2", WORKERS: 4, VERBOSE: true };
+      const created = yield* stack.deploy(program({ region, env: initialEnv, volume: true }));
 
-      const fromContext = yield* readServiceInstance(
-        created.api.environmentId,
-        created.api.serviceId,
-      );
-      expect(fromContext.dockerfilePath).toEqual("Dockerfile");
+      expect(created.api.region).toEqual(region);
+      expect(yield* placedRegions(created.api)).toEqual([region]);
+      const { projectId, environmentId, serviceId } = created.api;
+      const where = { environmentId, projectId, serviceId };
+      expect(yield* placedReplicas(where)).toEqual({ [region]: 1 });
+      const before = yield* readServiceVariables(projectId, environmentId, serviceId);
+      expect({
+        WORKERS: before.WORKERS,
+        VERBOSE: before.VERBOSE,
+      }).toEqual({ WORKERS: "4", VERBOSE: "true" });
+      // A variable made outside Alchemy is not Alchemy's to delete.
+      yield* upsertHandMadeVariable({
+        projectId,
+        environmentId,
+        serviceId,
+        name: "HAND_MADE",
+        value: "3",
+      });
 
-      const client = yield* HttpClient.HttpClient;
-      const body = yield* client.get(created.api.url!).pipe(
-        Effect.flatMap((res) =>
-          res.status === 200 ? res.text : Effect.fail(new Error(`api returned ${res.status}`)),
-        ),
-        Effect.retry({ schedule: Schedule.spaced("4 seconds"), times: 10 }),
-      );
-      expect(typeof body).toEqual("string");
-      expect(body.length).toBeGreaterThan(0);
+      yield* stack.deploy(program({ region, env: initialEnv }));
 
-      const updated = yield* stack.deploy(
-        Effect.gen(function* () {
-          const { project, environment } = yield* suitePartition;
-          const api = yield* Railway.Service("Ctx", {
-            project,
-            environment,
-            image: "nginx:alpine",
-            port: 80,
-            healthcheckPath: "/",
-          });
-          return { api };
-        }),
-      );
+      const moved = "us-west2";
+      const env = { KEEP_ME: "1" };
+      const updated = yield* stack.deploy(program({ region: moved, env }));
+
       expect(updated.api.serviceId).toEqual(created.api.serviceId);
+      expect(updated.api.region).toEqual(moved);
+      expect(yield* placedRegions(updated.api)).toEqual([moved]);
+      const after = yield* readServiceVariables(projectId, environmentId, serviceId);
+      expect({
+        KEEP_ME: after.KEEP_ME,
+        DROP_ME: after.DROP_ME,
+        HAND_MADE: after.HAND_MADE,
+      }).toEqual({ KEEP_ME: "1", DROP_ME: undefined, HAND_MADE: "3" });
 
-      const fromImage = yield* readServiceInstance(
-        updated.api.environmentId,
-        updated.api.serviceId,
-      );
-      expect(fromImage.source?.image).toEqual(expect.stringContaining("nginx:alpine"));
-
-      const afterImage = yield* client.get(updated.api.url!).pipe(
-        Effect.flatMap((res) =>
-          res.status === 200 ? res.text : Effect.fail(new Error(`api returned ${res.status}`)),
-        ),
-        Effect.retry({ schedule: Schedule.spaced("4 seconds"), times: 10 }),
-      );
-      expect(typeof afterImage).toEqual("string");
-      expect(afterImage.length).toBeGreaterThan(0);
-
-      yield* stack.destroy();
-      expect(yield* waitUntilGone(created.api.serviceId)).toEqual("gone");
-    }).pipe(logLevel),
-  {
-    tags: [
-      "provider:railway",
-      "provider:railway:project",
-      "provider:railway:projectenvironment",
-      "provider:railway:service",
-      "live",
-    ],
-    timeout: 120_000,
-  },
-);
-
-// GitHub repo source requires a GitHub App connection on the Railway
-// account. The probe always runs and pins the typed gate tag. The
-// lifecycle is opt-in via RAILWAY_TEST_GITHUB=1.
-const githubEntitled = !!process.env.RAILWAY_TEST_GITHUB;
-
-test.provider(
-  "unconnected GitHub surfaces a typed entitlement error",
-  (stack) =>
-    Effect.gen(function* () {
-      yield* stack.destroy();
-
-      const result = yield* Effect.result(readGithubRepos());
-      if (Result.isSuccess(result)) {
-        yield* Effect.logInfo(
-          `GitHub is connected (${result.success.length} repos); probe is a no-op`,
+      let cleaned = false;
+      yield* Effect.gen(function* () {
+        yield* stack.deploy(program({ env, protect: true }));
+        const outcome = yield* stack.plan(program({ env, protect: true, moved: true })).pipe(
+          Effect.map((plan) => ({ planned: plan.resources.Region?.action })),
+          Effect.catchIf(
+            (error): error is RemovalPolicy.ProtectedResource =>
+              error instanceof RemovalPolicy.ProtectedResource,
+            (error) => Effect.succeed({ refused: error.resources }),
+          ),
         );
+        expect(outcome).toEqual({ refused: [{ fqn: "Region", action: "replace" }] });
+        yield* stack.deploy(program({ env, protect: false }));
         yield* stack.destroy();
-        return;
-      }
-
-      // GitHub App is not connected for this token: GraphQL `Not Authorized`
-      // is already the typed `RailwayForbidden` tag (never UnknownRailwayError).
-      expect(result.failure._tag === "RailwayForbidden").toBe(true);
-
-      yield* stack.destroy();
-    }).pipe(logLevel),
-  { tags: ["provider:railway", "provider:railway:service", "live"], timeout: 120_000 },
-);
-
-test.provider.skipIf(!githubEntitled)(
-  "create a github repo service",
-  (stack) =>
-    Effect.gen(function* () {
-      yield* stack.destroy();
-
-      const repos = yield* readGithubRepos();
-      const repo = repos[0];
-      expect(repo).toBeDefined();
-      expect(repo!.fullName.length).toBeGreaterThan(0);
-
-      const created = yield* stack.deploy(
-        Effect.gen(function* () {
-          const { project, environment } = yield* suitePartition;
-          const api = yield* Railway.Service("Api", {
-            project,
-            environment,
-            repo: repo!.fullName,
-            branch: repo!.defaultBranch,
-          });
-          return { project, environment, api };
-        }),
+        cleaned = true;
+      }).pipe(
+        Effect.ensuring(
+          Effect.suspend(() =>
+            cleaned
+              ? Effect.void
+              : stack
+                  .deploy(program({ env, protect: false }))
+                  .pipe(Effect.ignore, Effect.andThen(stack.destroy().pipe(Effect.ignore))),
+          ),
+        ),
       );
-
-      expect(created.api.serviceId).toEqual(expect.any(String));
-      expect(created.api.repo).toEqual(repo!.fullName);
-
-      const instance = yield* readServiceInstance(created.api.environmentId, created.api.serviceId);
-      expect(instance.source?.repo).toEqual(repo!.fullName);
-
-      yield* stack.destroy();
 
       const gone = yield* waitUntilGone(created.api.serviceId);
       expect(gone).toEqual("gone");
@@ -755,9 +657,10 @@ test.provider.skipIf(!githubEntitled)(
       "provider:railway:project",
       "provider:railway:projectenvironment",
       "provider:railway:service",
+      "provider:railway:volume",
       "live",
     ],
-    timeout: 120_000,
+    timeout: 480_000,
   },
 );
 
@@ -798,7 +701,7 @@ test.provider.skipIf(checksRepo === undefined)(
       expect((yield* stack.plan(enabled)).resources.Checks?.action).toEqual("noop");
 
       // `read` agrees with what reconcile returned. Compare only this
-      // setting: `deploymentStatus` moves on while the GitHub build runs.
+      // setting: `deploymentId` moves on while the GitHub build runs.
       const target = { name: stack.name, stage: stack.stage };
       const detectWaitForChecks = Drift.detect(target).pipe(
         Effect.map((result) => result.resources.Checks?.attr?.waitForChecks),
@@ -853,10 +756,8 @@ test.provider.skipIf(checksRepo === undefined)(
   },
 );
 
-const placedRegions = (config: unknown, serviceId: string) =>
-  activeReplicaRegions(serviceRegionPlacement(config, serviceId)).map((row) => row.region);
-
-test.provider(
+// Stand-in for the multi-region case above when `--fast` skips it.
+inPartition.skipIf(!process.env.FAST)(
   "pin a service to a region and move it",
   (stack) =>
     Effect.gen(function* () {
@@ -865,7 +766,7 @@ test.provider(
       const region = "europe-west4-drams3a";
       const created = yield* stack.deploy(
         Effect.gen(function* () {
-          const { project, environment } = yield* suitePartition;
+          const { project, environment } = yield* sharedPartition;
           const api = yield* Railway.Service("Region", {
             project,
             environment,
@@ -879,16 +780,13 @@ test.provider(
       );
 
       expect(created.api.region).toEqual(region);
-      const createdConfig = yield* readEnvironmentConfig(
-        created.api.environmentId,
-        created.api.projectId,
-      );
-      expect(placedRegions(createdConfig.config, created.api.serviceId)).toEqual([region]);
+      const createdRegions = yield* placedRegions(created.api);
+      expect(createdRegions).toEqual([region]);
 
       const moved = "us-west2";
       const updated = yield* stack.deploy(
         Effect.gen(function* () {
-          const { project, environment } = yield* suitePartition;
+          const { project, environment } = yield* sharedPartition;
           const api = yield* Railway.Service("Region", {
             project,
             environment,
@@ -903,11 +801,8 @@ test.provider(
 
       expect(updated.api.serviceId).toEqual(created.api.serviceId);
       expect(updated.api.region).toEqual(moved);
-      const updatedConfig = yield* readEnvironmentConfig(
-        updated.api.environmentId,
-        updated.api.projectId,
-      );
-      expect(placedRegions(updatedConfig.config, updated.api.serviceId)).toEqual([moved]);
+      const updatedRegions = yield* placedRegions(updated.api);
+      expect(updatedRegions).toEqual([moved]);
 
       yield* stack.destroy();
 
@@ -923,6 +818,1804 @@ test.provider(
       "live",
     ],
     timeout: 180_000,
+  },
+);
+
+const readVolumeMount = Query.fn((id: string) => {
+  const instance = RailwayApi.volumeInstance({ id });
+  return { serviceId: instance.serviceId, deletedAt: instance.deletedAt };
+});
+
+const readCustomDomainDeleted = Query.fn((id: string, projectId: string) => ({
+  deletedAt: RailwayApi.customDomain({ id, projectId }).deletedAt,
+}));
+
+const liveTcpProxyIds = (environmentId: string, serviceId: string) =>
+  Query.fn(() =>
+    RailwayApi.tcpProxies({ environmentId, serviceId }).pipe(
+      Query.map((proxy) => ({ id: proxy.id, deletedAt: proxy.deletedAt })),
+    ),
+  )().pipe(
+    Effect.map((proxies) =>
+      proxies.filter((proxy) => proxy.deletedAt == null).map((proxy) => proxy.id),
+    ),
+    Effect.catchTag("RailwayNotFound", () => Effect.succeed([] as string[])),
+  );
+
+inPartition(
+  "children of a Service deleted outside alchemy redeploy onto a new one and destroy",
+  (stack) =>
+    Effect.gen(function* () {
+      yield* stack.destroy();
+
+      const { environment } = yield* sharedPartition;
+      const hostname = `${testName("parent")}.alchemy-test-2.us`;
+      const program = Effect.gen(function* () {
+        const { project, environment } = yield* sharedPartition;
+        const api = yield* Railway.Service("Api", {
+          project,
+          environment,
+          image: "hashicorp/http-echo",
+          port: 5678,
+          publicDomain: false,
+        });
+        const tcp = yield* Railway.TcpProxy("Tcp", {
+          service: api,
+          environment,
+          applicationPort: 5678,
+        });
+        const domain = yield* Railway.CustomDomain("Www", {
+          service: api,
+          environment,
+          domain: hostname,
+          targetPort: 5678,
+        });
+        const variable = yield* Railway.Variable("Greeting", {
+          project,
+          environment,
+          service: api,
+          name: "GREETING",
+          value: "hello",
+        });
+        const data = yield* Railway.Volume("Data", {
+          project,
+          environment,
+          service: api,
+          mountPath: "/data",
+        });
+        return { api, tcp, domain, variable, data };
+      });
+
+      const before = yield* stack.deploy(program);
+      const oldServiceId = before.api.serviceId;
+      expect({
+        tcp: before.tcp.serviceId,
+        domain: before.domain.serviceId,
+        variable: before.variable.serviceId,
+      }).toEqual({ tcp: oldServiceId, domain: oldServiceId, variable: oldServiceId });
+
+      yield* deleteService(oldServiceId);
+      expect(yield* waitUntilGone(oldServiceId)).toEqual("gone");
+
+      const after = yield* stack.deploy(program, { force: true });
+      const newServiceId = after.api.serviceId;
+      expect(newServiceId).not.toEqual(oldServiceId);
+      const mount = yield* readVolumeMount(after.data.volumeInstanceId);
+      expect({
+        tcp: after.tcp.serviceId,
+        domain: after.domain.serviceId,
+        variable: after.variable.serviceId,
+        volume: mount.serviceId,
+        volumeDeleted: mount.deletedAt != null,
+      }).toEqual({
+        tcp: newServiceId,
+        domain: newServiceId,
+        variable: newServiceId,
+        volume: newServiceId,
+        volumeDeleted: false,
+      });
+
+      yield* stack.destroy();
+      expect(yield* waitUntilGone(newServiceId)).toEqual("gone");
+      expect(yield* liveTcpProxyIds(environment.environmentId, newServiceId)).toEqual([]);
+      expect(yield* waitUntilVolumeGone(after.data.volumeInstanceId)).toEqual("gone");
+      expect(
+        yield* readCustomDomainDeleted(after.domain.customDomainId, after.domain.projectId).pipe(
+          Effect.map((domain) => domain.deletedAt != null),
+          Effect.catchTag("RailwayNotFound", () => Effect.succeed(true)),
+        ),
+      ).toBe(true);
+    }).pipe(logLevel),
+  {
+    tags: [
+      "provider:railway",
+      "provider:railway:customdomain",
+      "provider:railway:projectenvironment",
+      "provider:railway:service",
+      "provider:railway:tcpproxy",
+      "provider:railway:variable",
+      "provider:railway:volume",
+      "live",
+    ],
+    timeout: 240_000,
+  },
+);
+
+inPartition(
+  "destroy deletes a Service whose delete Railway is still running",
+  (stack) =>
+    Effect.gen(function* () {
+      yield* stack.destroy();
+
+      const created = yield* stack.deploy(
+        Effect.gen(function* () {
+          const { project, environment } = yield* sharedPartition;
+          const api = yield* Railway.Service("Api", {
+            project,
+            environment,
+            image: "hashicorp/http-echo",
+            port: 5678,
+            publicDomain: false,
+          });
+          return { api };
+        }),
+      );
+      const { serviceId, environmentId } = created.api;
+
+      // Both deletion orders (destroy first or out-of-band delete first) must settle to "gone".
+      yield* Effect.all([stack.destroy(), Effect.result(deleteService(serviceId, environmentId))], {
+        concurrency: 2,
+      });
+
+      expect(yield* waitUntilInstanceGone(environmentId, serviceId)).toEqual("gone");
+    }).pipe(logLevel),
+  {
+    tags: ["provider:railway", "provider:railway:service", "live"],
+    timeout: 120_000,
+  },
+);
+
+// Slow, so left out under FAST: the pre-deploy timeout steps each redeploy nginx.
+const fast = !!process.env.FAST;
+
+inPartition.skipIf(fast)(
+  "set, change, keep, and clear the pre-deploy timeout",
+  (stack) =>
+    Effect.gen(function* () {
+      yield* stack.destroy();
+
+      const program = (props: { timeoutSeconds?: number | null } = {}) =>
+        Effect.gen(function* () {
+          const { project, environment } = yield* sharedPartition;
+          // http-echo has no shell for the pre-deploy command.
+          const api = yield* Railway.Service("PreDeploy", {
+            project,
+            environment,
+            image: "nginx:alpine",
+            port: 80,
+            healthcheckPath: "/",
+            preDeploy:
+              props.timeoutSeconds === undefined
+                ? { command: "echo predeploy" }
+                : { command: "echo predeploy", timeoutSeconds: props.timeoutSeconds },
+          });
+          return { api };
+        });
+      // Railway returns the command as a string or a one-element list.
+      const readPreDeploy = (environmentId: string, serviceId: string) =>
+        readServiceInstance(environmentId, serviceId).pipe(
+          Effect.map((instance) => ({
+            command: [instance.preDeployCommand].flat(),
+            timeoutSeconds: instance.preDeployTimeoutSeconds,
+          })),
+        );
+      const command = ["echo predeploy"];
+
+      const set = yield* stack.deploy(program({ timeoutSeconds: 120 }));
+      const { environmentId, serviceId } = set.api;
+      expect(yield* readPreDeploy(environmentId, serviceId)).toEqual({
+        command,
+        timeoutSeconds: 120,
+      });
+
+      yield* stack.deploy(program({ timeoutSeconds: 600 }));
+      expect(yield* readPreDeploy(environmentId, serviceId)).toEqual({
+        command,
+        timeoutSeconds: 600,
+      });
+
+      yield* stack.deploy(program());
+      expect(yield* readPreDeploy(environmentId, serviceId)).toEqual({
+        command,
+        timeoutSeconds: 600,
+      });
+
+      const invalid = yield* Effect.flip(stack.deploy(program({ timeoutSeconds: 3601 })));
+      assert(invalid instanceof Railway.ServicePreDeployTimeoutInvalid);
+      expect(invalid.timeoutSeconds).toEqual(3601);
+      expect(yield* readPreDeploy(environmentId, serviceId)).toEqual({
+        command,
+        timeoutSeconds: 600,
+      });
+
+      yield* stack.deploy(program({ timeoutSeconds: null }));
+      expect(yield* readPreDeploy(environmentId, serviceId)).toEqual({
+        command,
+        timeoutSeconds: null,
+      });
+
+      yield* stack.destroy();
+      expect(yield* waitUntilGone(serviceId)).toEqual("gone");
+    }).pipe(logLevel),
+  {
+    tags: [
+      "provider:railway",
+      "provider:railway:projectenvironment",
+      "provider:railway:service",
+      "live",
+    ],
+    timeout: 300_000,
+  },
+);
+
+test.provider(
+  "a second Service declared with an existing Service's name is refused without adopt",
+  (stack) =>
+    Effect.gen(function* () {
+      yield* stack.destroy();
+      const NAME = testName("dup-named");
+      const project = yield* stack.deploy(suiteProject);
+      const environment = yield* fixtureEnvironment(project.projectId, "dup", stack.stage);
+      const declare = (logicalId: string) =>
+        Railway.Service(logicalId, {
+          project,
+          environment: { environmentId: environment.id },
+          name: NAME,
+          image: "nginx:alpine",
+        });
+
+      const created = yield* stack.deploy(
+        Effect.gen(function* () {
+          return { first: yield* declare("First") };
+        }),
+      );
+
+      const refused = yield* stack
+        .deploy(
+          Effect.gen(function* () {
+            return { first: yield* declare("First"), second: yield* declare("Second") };
+          }),
+        )
+        .pipe(Effect.flip);
+      expect(refused).toBeInstanceOf(OwnedBySomeoneElse);
+      expect(refused).toMatchObject({ resourceType: "Railway.Service", logicalId: "Second" });
+
+      yield* stack.destroy();
+      expect(yield* waitUntilGone(created.first.serviceId)).toEqual("gone");
+    }).pipe(Effect.scoped, logLevel),
+  {
+    tags: ["provider:railway", "provider:railway:service", "live"],
+    timeout: 240_000,
+  },
+);
+
+// Railway refuses the second of two creates of one name with RailwayNameTaken or a bare "Problem
+// processing request", and may list the first's service only a moment later.
+test.provider(
+  "two stacks creating a service with one user-given name at once leave one service, and the other fails with OwnedBySomeoneElse",
+  (stack) => {
+    const rival = TestCore.scratchStack(
+      { providers: Railway.providers(), stage: stack.stage },
+      "RailwayServiceNameRace",
+      "test/Railway/Service.test.ts",
+    );
+    const NAME = testName("race");
+    return Effect.gen(function* () {
+      yield* stack.destroy();
+      yield* rival.destroy();
+      const project = yield* stack.deploy(suiteProject);
+      const environment = yield* fixtureEnvironment(project.projectId, "race", stack.stage);
+      const racer = Railway.Service("Racer", {
+        project,
+        environment: { environmentId: environment.id },
+        name: NAME,
+        image: "nginx:alpine",
+      });
+
+      const results = yield* Effect.all(
+        [stack.deploy(racer).pipe(Effect.result), rival.deploy(racer).pipe(Effect.result)],
+        { concurrency: 2 },
+      );
+      expect(
+        results
+          .map((result) =>
+            Result.isSuccess(result)
+              ? "created"
+              : result.failure instanceof OwnedBySomeoneElse
+                ? "refused"
+                : String(result.failure),
+          )
+          .sort(),
+      ).toEqual(["created", "refused"]);
+      const [ours, theirs] = results;
+      const winner = Result.isSuccess(ours)
+        ? ours.success
+        : Result.isSuccess(theirs)
+          ? theirs.success
+          : undefined;
+      assert(winner !== undefined);
+      const services = yield* projectServices(project.projectId, (row) => ({
+        id: row.id,
+        name: row.name,
+        deletedAt: row.deletedAt,
+      }));
+      expect(
+        services.filter((row) => row.name === NAME && row.deletedAt == null).map((row) => row.id),
+      ).toEqual([winner.serviceId]);
+
+      const winnerStack = Result.isSuccess(ours) ? stack : rival;
+      const loser = Result.isSuccess(ours) ? rival : stack;
+      const adopted = yield* loser.deploy(racer.pipe(adopt(true)));
+      expect(adopted.serviceId).toEqual(winner.serviceId);
+
+      yield* loser.destroy();
+      yield* winnerStack.destroy();
+      expect(yield* waitUntilGone(winner.serviceId)).toEqual("gone");
+    }).pipe(
+      // A cleanup retry destroys both; a second pass destroys whichever held ownership first.
+      Effect.ensuring(
+        Effect.all(
+          [
+            rival.destroy().pipe(Effect.ignore),
+            stack.destroy().pipe(Effect.ignore),
+            rival.destroy().pipe(Effect.ignore),
+          ],
+          { concurrency: 1 },
+        ),
+      ),
+      Effect.scoped,
+      logLevel,
+    );
+  },
+  {
+    tags: [
+      "provider:railway",
+      "provider:railway:projectenvironment",
+      "provider:railway:service",
+      "live",
+    ],
+    timeout: 240_000,
+  },
+);
+
+describe("deployments", () => {
+  const failingBuildDir = `${import.meta.dirname}/fixtures/failing-build`;
+
+  inPartition(
+    "a failed build surfaces the build log",
+    (stack) =>
+      Effect.gen(function* () {
+        yield* stack.destroy();
+
+        const error = yield* Effect.flip(
+          stack.deploy(
+            Effect.gen(function* () {
+              const { project, environment } = yield* sharedPartition;
+              return yield* Railway.Service("Broken", {
+                project,
+                environment,
+                context: failingBuildDir,
+                port: 80,
+                publicDomain: false,
+              });
+            }),
+          ),
+        );
+
+        assert(error instanceof Railway.ServiceDeployFailed);
+        // Railway drops the last seconds of a failing step's stdout and can deliver "Build Failed" later,
+        // so the case asserts the lines Railway always keeps.
+        expect(error.message).toMatch(/\[info\] filler line \d+/);
+        expect(error.message).not.toContain("[info] filler line 1\n");
+
+        yield* stack.destroy();
+        expect(yield* waitUntilGone(error.serviceId)).toEqual("gone");
+      }).pipe(logLevel),
+    {
+      tags: [
+        "provider:railway",
+        "provider:railway:project",
+        "provider:railway:projectenvironment",
+        "provider:railway:service",
+        "live",
+      ],
+      timeout: 180_000,
+    },
+  );
+
+  inPartition(
+    "a redeploy that fails is reported, not the deployment it replaced",
+    (stack) =>
+      Effect.gen(function* () {
+        yield* stack.destroy();
+
+        const program = (image: string) =>
+          Effect.gen(function* () {
+            const { project, environment } = yield* sharedPartition;
+            return yield* Railway.Service("Redeploy", {
+              project,
+              environment,
+              image,
+              port: 5678,
+              publicDomain: false,
+            });
+          });
+        const created = yield* stack.deploy(program("hashicorp/http-echo"));
+
+        // Reading `latestDeployment` straight after the deploy call still shows the previous SUCCESS.
+        const error = yield* Effect.flip(
+          stack.deploy(program("ghcr.io/alchemy-run/alchemy-railway-missing-image:0")),
+        );
+        assert(error instanceof Railway.ServiceDeployFailed);
+        expect(error.serviceId).toEqual(created.serviceId);
+
+        yield* stack.destroy();
+        expect(yield* waitUntilGone(created.serviceId)).toEqual("gone");
+      }).pipe(logLevel),
+    {
+      tags: [
+        "provider:railway",
+        "provider:railway:project",
+        "provider:railway:projectenvironment",
+        "provider:railway:service",
+        "live",
+      ],
+      timeout: 180_000,
+    },
+  );
+
+  test.provider(
+    "a service create Railway refuses fails with Railway's reason",
+    (stack) =>
+      Effect.gen(function* () {
+        yield* stack.destroy();
+        const refusedName = testName("refused-service").padEnd(300, "s");
+
+        const refused = yield* stack
+          .deploy(
+            Effect.gen(function* () {
+              const project = yield* suiteProject;
+              return yield* Railway.Service("Refused", {
+                project,
+                image: "redis:7-alpine",
+                name: refusedName,
+              });
+            }),
+          )
+          .pipe(Effect.flip);
+        expect(refused.message).toContain("Invalid service name");
+
+        yield* stack.destroy();
+      }).pipe(logLevel),
+    {
+      tags: ["provider:railway", "provider:railway:project", "provider:railway:service", "live"],
+      timeout: 120_000,
+    },
+  );
+
+  const setServiceImage = Query.fn((environmentId: string, serviceId: string, image: string) =>
+    RailwayApi.serviceInstanceUpdate({ environmentId, serviceId, input: { source: { image } } }),
+  );
+
+  const redeployServiceInstance = Query.fn((environmentId: string, serviceId: string) =>
+    RailwayApi.serviceInstanceDeployV2({ environmentId, serviceId }),
+  );
+
+  // A refresh keeps the recorded deployment through Railway's own rollouts, but a newer failed one must show.
+  inPartition(
+    "a refresh reports a newer deployment that failed",
+    (stack) =>
+      Effect.gen(function* () {
+        yield* stack.destroy();
+
+        const created = yield* stack.deploy(
+          Effect.gen(function* () {
+            const { project, environment } = yield* sharedPartition;
+            return yield* Railway.Service("Rollout", {
+              project,
+              environment,
+              image: "hashicorp/http-echo",
+              port: 5678,
+              publicDomain: false,
+            });
+          }),
+        );
+        expect(created.deploymentId).toEqual(expect.any(String));
+        expect(
+          (yield* readLatestDeployment(created.environmentId, created.serviceId)).latestDeployment
+            ?.status,
+        ).toEqual("SUCCESS");
+
+        yield* setServiceImage(
+          created.environmentId,
+          created.serviceId,
+          "ghcr.io/alchemy-run/alchemy-railway-missing-image:0",
+        );
+        yield* redeployServiceInstance(created.environmentId, created.serviceId);
+        const latest = yield* readLatestDeployment(created.environmentId, created.serviceId).pipe(
+          Effect.repeat({
+            schedule: Schedule.spaced("10 seconds"),
+            until: ({ latestDeployment }) =>
+              latestDeployment != null &&
+              latestDeployment.id !== created.deploymentId &&
+              latestDeployment.status === "FAILED",
+            times: 9,
+          }),
+        );
+        const failed = latest.latestDeployment;
+        assert(failed != null);
+        expect(failed.id).not.toEqual(created.deploymentId);
+        // An image Railway cannot pull fails the deployment; it never starts, so it cannot crash.
+        expect(failed.status).toEqual("FAILED");
+
+        const detected = yield* Drift.detect(stack).pipe(Effect.provide(stack.state));
+        const rollout = detected.resources.Rollout;
+        expect({
+          action: rollout?.action,
+          deploymentId: rollout?.attr?.deploymentId,
+        }).toEqual({
+          action: "drifted",
+          deploymentId: failed.id,
+        });
+
+        yield* stack.destroy();
+        expect(yield* waitUntilGone(created.serviceId)).toEqual("gone");
+      }).pipe(logLevel),
+    {
+      tags: [
+        "provider:railway",
+        "provider:railway:project",
+        "provider:railway:projectenvironment",
+        "provider:railway:service",
+        "live",
+      ],
+      timeout: 300_000,
+    },
+  );
+
+  // Railway commits a new service's staged patch 6-35 s later with a deployment of its own, and stops
+  // ours (REMOVED) when that lands after reconcile started.
+  inPartition.skipIf(!!process.env.FAST)(
+    "fresh services and databases deployed together settle on the deployment that serves",
+    (stack) =>
+      Effect.gen(function* () {
+        yield* stack.destroy();
+
+        const created = yield* stack.deploy(
+          Effect.gen(function* () {
+            const { project, environment } = yield* sharedPartition;
+            const service = yield* Railway.Service("FreshA", {
+              project,
+              environment,
+              image: "hashicorp/http-echo",
+              port: 5678,
+              publicDomain: false,
+            });
+            const pg = yield* Railway.Postgres("FreshPg", { project, environment, public: false });
+            const redis = yield* Railway.Redis("FreshRedis", { project, environment });
+            return [service, pg, redis].map((resource) => ({
+              serviceId: resource.serviceId,
+              environmentId: resource.environmentId,
+              deploymentId: resource.deploymentId,
+            }));
+          }),
+        );
+
+        for (const resource of created) {
+          // Railway's own deployment may land after the deploy returned, so read until it settles.
+          const { latestDeployment } = yield* readLatestDeployment(
+            resource.environmentId,
+            resource.serviceId,
+          ).pipe(
+            Effect.repeat({
+              schedule: Schedule.spaced("10 seconds"),
+              until: ({ latestDeployment }) => latestDeployment?.status === "SUCCESS",
+              times: 9,
+            }),
+          );
+          expect(latestDeployment?.status).toEqual("SUCCESS");
+        }
+
+        yield* stack.destroy();
+        for (const resource of created) {
+          expect(yield* waitUntilGone(resource.serviceId)).toEqual("gone");
+        }
+      }).pipe(logLevel),
+    {
+      tags: [
+        "provider:railway",
+        "provider:railway:project",
+        "provider:railway:projectenvironment",
+        "provider:railway:service",
+        "provider:railway:postgres",
+        "provider:railway:redis",
+        "live",
+      ],
+      timeout: 240_000,
+    },
+  );
+});
+
+describe("environments", () => {
+  test.provider(
+    "deleting one environment's service keeps its instances in other environments, and destroying it with a fork of its environment deletes it",
+    (stack) =>
+      Effect.gen(function* () {
+        yield* stack.destroy();
+
+        // Railway keeps one service per project with an instance per environment.
+        const created = yield* stack.deploy(
+          Effect.gen(function* () {
+            const { project, environment } = yield* suitePartition;
+            const staging = yield* Railway.Environment("Staging", { project });
+            const prod = yield* Railway.Service("WebProd", {
+              project,
+              environment,
+              image: "hashicorp/http-echo",
+              port: 5678,
+              publicDomain: false,
+            });
+            const stage = yield* Railway.Service("WebStaging", {
+              project,
+              environment: staging,
+              name: prod.name,
+              image: "hashicorp/http-echo",
+              port: 5678,
+              publicDomain: false,
+            });
+            const fork = yield* Railway.Environment("Fork", {
+              project,
+              sourceEnvironmentId: environment.environmentId,
+            });
+            return { prod, stage, fork };
+          }),
+        );
+        expect(created.stage.serviceId).toEqual(created.prod.serviceId);
+        expect(created.stage.environmentId).not.toEqual(created.prod.environmentId);
+        // The instance added to the fresh environment exists once deploy returns.
+        const stagingInstance = yield* readServiceInstance(
+          created.stage.environmentId,
+          created.stage.serviceId,
+        );
+        expect(stagingInstance.serviceId).toEqual(created.stage.serviceId);
+        const forkInstance = yield* readServiceInstance(
+          created.fork.environmentId,
+          created.prod.serviceId,
+        );
+        expect(forkInstance.serviceId).toEqual(created.prod.serviceId);
+
+        const stagingRuns = yield* environmentDeployments({
+          projectId: created.stage.projectId,
+          environmentId: created.stage.environmentId,
+        });
+        expect(stagingRuns.map((run) => run.id)).toEqual([created.stage.deploymentId]);
+
+        yield* deleteService(created.stage.serviceId, created.stage.environmentId);
+        expect(
+          yield* waitUntilInstanceGone(created.stage.environmentId, created.stage.serviceId),
+        ).toEqual("gone");
+
+        const detected = yield* Drift.detect(stack).pipe(Effect.provide(stack.state));
+        expect({
+          stage: detected.resources.WebStaging?.action,
+          prod: detected.resources.WebProd?.action,
+        }).toEqual({ stage: "missing", prod: "unchanged" });
+
+        yield* stack.deploy(
+          Effect.gen(function* () {
+            const { project, environment } = yield* suitePartition;
+            yield* Railway.Environment("Staging", { project });
+            const prod = yield* Railway.Service("WebProd", {
+              project,
+              environment,
+              image: "hashicorp/http-echo",
+              port: 5678,
+              publicDomain: false,
+            });
+            yield* Railway.Environment("Fork", {
+              project,
+              sourceEnvironmentId: environment.environmentId,
+            });
+            return { prod };
+          }),
+        );
+
+        const service = yield* readService(created.prod.serviceId);
+        expect(service.deletedAt).toBeNull();
+        const prodInstance = yield* readServiceInstance(
+          created.prod.environmentId,
+          created.prod.serviceId,
+        );
+        expect(prodInstance.serviceId).toEqual(created.prod.serviceId);
+
+        // WebProd and Fork destroy concurrently; wait for Railway's ~5s async orphan cleanup.
+        yield* stack.destroy();
+        expect(yield* waitUntilGone(created.prod.serviceId)).toEqual("gone");
+      }).pipe(logLevel),
+    {
+      tags: [
+        "provider:railway",
+        "provider:railway:project",
+        "provider:railway:projectenvironment",
+        "provider:railway:service",
+        "live",
+      ],
+      timeout: 300_000,
+    },
+  );
+
+  // `created` goes to an environment the same deploy creates. `keepMoved` keeps that environment
+  // declared while the Service is replaced out of it.
+  const environmentProgram = (
+    environment: "omitted" | "partition" | "primary" | "created",
+    keepMoved = false,
+  ) =>
+    Effect.gen(function* () {
+      const { project, environment: partition } = yield* sharedPartition;
+      const created =
+        environment === "created" || keepMoved
+          ? yield* Railway.Environment("Moved", { project })
+          : undefined;
+      const api = yield* Railway.Service("Api", {
+        project,
+        ...(environment === "partition"
+          ? { environment: partition }
+          : environment === "primary"
+            ? { environment: project }
+            : environment === "created" && created !== undefined
+              ? { environment: created }
+              : {}),
+        image: "hashicorp/http-echo",
+        port: 5678,
+        publicDomain: false,
+      });
+      return { project, partition, created, api };
+    });
+
+  inPartition(
+    "a Service moved to an environment created in the same deploy is replaced there, and one with no environment plans by its project's primary environment",
+    (stack) =>
+      Effect.gen(function* () {
+        yield* stack.destroy();
+
+        const staged = yield* stack.deploy(environmentProgram("partition"));
+        expect(staged.api.environmentId).toEqual(staged.partition.environmentId);
+
+        const explicit = yield* stack.plan(environmentProgram("primary"));
+        const fallback = yield* stack.plan(environmentProgram("omitted"));
+        const plan = yield* stack.plan(environmentProgram("created"));
+        expect({
+          explicit: explicit.resources.Api?.action,
+          fallback: fallback.resources.Api?.action,
+          created: plan.resources.Api?.action,
+        }).toEqual({ explicit: "replace", fallback: "replace", created: "replace" });
+
+        const moved = yield* stack.deploy(environmentProgram("created"));
+        expect(moved.created?.environmentId).toEqual(expect.any(String));
+        expect(moved.api.environmentId).toEqual(moved.created?.environmentId);
+        expect(moved.api.serviceId).not.toEqual(staged.api.serviceId);
+        const movedInstance = yield* readServiceInstance(
+          moved.api.environmentId,
+          moved.api.serviceId,
+        );
+        expect(movedInstance.environmentId).toEqual(moved.created?.environmentId);
+        expect(yield* waitUntilGone(staged.api.serviceId)).toEqual("gone");
+
+        const primary = yield* stack.deploy(environmentProgram("primary", true));
+        expect(primary.api.environmentId).toEqual(primary.project.environmentId);
+        expect(primary.api.serviceId).not.toEqual(moved.api.serviceId);
+        const primaryInstance = yield* readServiceInstance(
+          primary.api.environmentId,
+          primary.api.serviceId,
+        );
+        expect(primaryInstance.environmentId).toEqual(primary.project.environmentId);
+        expect(yield* waitUntilGone(moved.api.serviceId)).toEqual("gone");
+
+        yield* stack.destroy();
+        expect(yield* waitUntilGone(primary.api.serviceId)).toEqual("gone");
+      }).pipe(logLevel),
+    {
+      tags: [
+        "provider:railway",
+        "provider:railway:projectenvironment",
+        "provider:railway:service",
+        "live",
+      ],
+      timeout: 300_000,
+      exclusive: [environmentCreate, "railway:suite-primary"],
+    },
+  );
+
+  inPartition(
+    "creating a service in a secondary environment creates no instance in production",
+    (stack) =>
+      Effect.gen(function* () {
+        yield* stack.destroy();
+
+        const readInstanceOrUndefined = (environmentId: string, serviceId: string) =>
+          readServiceInstance(environmentId, serviceId).pipe(
+            Effect.catchTag("RailwayNotFound", () => Effect.undefined),
+          );
+
+        const created = yield* stack.deploy(
+          Effect.gen(function* () {
+            const { project, environment: sibling } = yield* sharedPartition;
+            const staging = yield* Railway.Environment("ScopedStaging", { project });
+            const api = yield* Railway.Service("ScopedOnlyInStaging", {
+              project,
+              environment: staging,
+              image: "hashicorp/http-echo",
+              port: 5678,
+              publicDomain: false,
+            });
+            return { project, sibling, staging, api };
+          }),
+        );
+
+        const stagingInstance = yield* readInstanceOrUndefined(
+          created.staging.environmentId,
+          created.api.serviceId,
+        );
+        expect(stagingInstance?.serviceId).toEqual(created.api.serviceId);
+
+        const productionInstance = yield* readInstanceOrUndefined(
+          created.project.environmentId,
+          created.api.serviceId,
+        );
+        expect(productionInstance).toBeUndefined();
+
+        const siblingInstance = yield* readInstanceOrUndefined(
+          created.sibling.environmentId,
+          created.api.serviceId,
+        );
+        expect(siblingInstance).toBeUndefined();
+
+        yield* stack.destroy();
+        expect(yield* waitUntilGone(created.api.serviceId)).toEqual("gone");
+      }).pipe(Effect.ensuring(stack.destroy().pipe(Effect.ignore)), logLevel),
+    {
+      tags: [
+        "provider:railway",
+        "provider:railway:project",
+        "provider:railway:projectenvironment",
+        "provider:railway:service",
+        "live",
+      ],
+      timeout: 240_000,
+      exclusive: environmentCreate,
+    },
+  );
+});
+
+describe("restart policy", () => {
+  inPartition(
+    "a healthy Service updated to exit 1 under restart NEVER fails the deploy",
+    (stack) =>
+      Effect.gen(function* () {
+        yield* stack.destroy();
+
+        const program = (props: { image: string; startCommand?: string; port?: number }) =>
+          Effect.gen(function* () {
+            const { project, environment } = yield* sharedPartition;
+            const job = yield* Railway.Service("CrashUpdate", {
+              project,
+              environment,
+              ...props,
+              restartPolicyType: "NEVER",
+              publicDomain: false,
+            });
+            return { job };
+          });
+        const healthy = yield* stack.deploy(program({ image: "hashicorp/http-echo", port: 5678 }));
+
+        const outcome = yield* stack
+          .deploy(program({ image: "alpine:3.20", startCommand: "sh -c 'echo crash; exit 1'" }))
+          .pipe(
+            Effect.match({
+              onSuccess: (deployed) => ({
+                tag: "deployed",
+                newDeployment: deployed.job.deploymentId !== healthy.job.deploymentId,
+              }),
+              onFailure: (error) => ({
+                tag: error._tag,
+                status: error instanceof Railway.ServiceDeployFailed ? error.status : undefined,
+                newDeployment:
+                  error instanceof Railway.ServiceDeployFailed &&
+                  error.deploymentId !== healthy.job.deploymentId,
+              }),
+            }),
+          );
+        expect(outcome).toEqual({
+          tag: "Railway.ServiceDeployFailed",
+          status: expect.stringMatching(/^(CRASHED|FAILED)$/),
+          newDeployment: true,
+        });
+
+        yield* stack.destroy();
+        expect(yield* waitUntilGone(healthy.job.serviceId)).toEqual("gone");
+      }).pipe(logLevel),
+    {
+      tags: [
+        "provider:railway",
+        "provider:railway:project",
+        "provider:railway:projectenvironment",
+        "provider:railway:service",
+        "live",
+      ],
+      timeout: 180_000,
+    },
+  );
+});
+
+describe("sources", () => {
+  const readGithubRepos = Query.fn(() =>
+    RailwayApi.githubRepos().pipe(
+      Query.map((repo) => ({ fullName: repo.fullName, defaultBranch: repo.defaultBranch })),
+    ),
+  );
+
+  const localContextDir = `${import.meta.dirname}/fixtures/local-context`;
+
+  inPartition(
+    "create, serve, switch to image, and delete a local Docker context service",
+    (stack) =>
+      Effect.gen(function* () {
+        yield* stack.destroy();
+
+        const created = yield* stack.deploy(
+          Effect.gen(function* () {
+            const { project, environment } = yield* sharedPartition;
+            const api = yield* Railway.Service("Ctx", {
+              project,
+              environment,
+              context: localContextDir,
+              port: 80,
+              healthcheckPath: "/",
+            });
+            return { api };
+          }),
+        );
+
+        expect(created.api.serviceId).toEqual(expect.any(String));
+        expect(created.api.domain).toContain("up.railway.app");
+        expect(created.api.url).toEqual(`https://${created.api.domain}`);
+
+        const fromContext = yield* readServiceInstance(
+          created.api.environmentId,
+          created.api.serviceId,
+        );
+        expect(fromContext.dockerfilePath).toEqual("Dockerfile");
+
+        const client = yield* HttpClient.HttpClient;
+        const body = yield* client.get(created.api.url!).pipe(
+          Effect.filterOrFail(
+            (res) => res.status === 200,
+            (res) => new NotServing({ status: res.status, body: "" }),
+          ),
+          Effect.flatMap((res) => res.text),
+          Effect.retry({ schedule: Schedule.spaced("4 seconds"), times: 10 }),
+        );
+        expect(typeof body).toEqual("string");
+        expect(body.length).toBeGreaterThan(0);
+
+        const updated = yield* stack.deploy(
+          Effect.gen(function* () {
+            const { project, environment } = yield* sharedPartition;
+            const api = yield* Railway.Service("Ctx", {
+              project,
+              environment,
+              image: "nginx:alpine",
+              port: 80,
+              healthcheckPath: "/",
+            });
+            return { api };
+          }),
+        );
+        expect(updated.api.serviceId).toEqual(created.api.serviceId);
+
+        const fromImage = yield* readServiceInstance(
+          updated.api.environmentId,
+          updated.api.serviceId,
+        );
+        expect(fromImage.source?.image).toEqual(expect.stringContaining("nginx:alpine"));
+
+        const afterImage = yield* client.get(updated.api.url!).pipe(
+          Effect.filterOrFail(
+            (res) => res.status === 200,
+            (res) => new NotServing({ status: res.status, body: "" }),
+          ),
+          Effect.flatMap((res) => res.text),
+          Effect.retry({ schedule: Schedule.spaced("4 seconds"), times: 10 }),
+        );
+        expect(typeof afterImage).toEqual("string");
+        expect(afterImage.length).toBeGreaterThan(0);
+
+        yield* stack.destroy();
+        expect(yield* waitUntilGone(created.api.serviceId)).toEqual("gone");
+      }).pipe(logLevel),
+    {
+      tags: [
+        "provider:railway",
+        "provider:railway:project",
+        "provider:railway:projectenvironment",
+        "provider:railway:service",
+        "live",
+      ],
+      timeout: 180_000,
+    },
+  );
+
+  const expectServes = (url: string, expected: string) =>
+    Effect.gen(function* () {
+      const client = yield* HttpClient.HttpClient;
+      return yield* client.get(url).pipe(
+        Effect.timeout("10 seconds"),
+        Effect.flatMap((res) =>
+          res.text.pipe(
+            Effect.flatMap((body) =>
+              res.status === 200 && body === expected
+                ? Effect.succeed(body)
+                : Effect.fail(new NotServing({ status: res.status, body })),
+            ),
+          ),
+        ),
+        Effect.retry({ schedule: Schedule.spaced("6 seconds"), times: 10 }),
+      );
+    });
+
+  const suiteEnvPath = `${import.meta.dirname}/fixtures/suite-env.ts`;
+
+  class FixtureImportFailed extends Data.TaggedError("FixtureImportFailed")<{
+    readonly path: string;
+    readonly cause: unknown;
+  }> {}
+
+  const importFixture = <M>(path: string) =>
+    Effect.tryPromise({
+      try: () => import(path) as Promise<M>,
+      catch: (cause) => new FixtureImportFailed({ path, cause }),
+    });
+
+  const editedServiceSource = (
+    body: string,
+  ) => `import { Service } from "@alchemy.run/railway/Service";
+import * as Effect from "effect/Effect";
+import * as HttpServerResponse from "effect/http/HttpServerResponse";
+import { Partition, Site } from ${JSON.stringify(suiteEnvPath)};
+
+export default class Edited extends Service<Edited>()(
+  "Edited",
+  { project: Site, environment: Partition, main: import.meta.url },
+  Effect.gen(function* () {
+    return { fetch: Effect.succeed(HttpServerResponse.text(${JSON.stringify(body)})) };
+  }),
+) {}
+`;
+
+  test.provider(
+    "an edit to a main Service's code redeploys it, and switching it to an image drops the /health check",
+    (stack) =>
+      Effect.gen(function* () {
+        yield* stack.destroy();
+
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        yield* fs.makeDirectory(path.resolve(".tmp"), { recursive: true });
+        const directory = yield* fs.makeTempDirectoryScoped({
+          directory: path.resolve(".tmp"),
+          prefix: "railway-edited-service-",
+        });
+        const main = path.join(directory, "edited.ts");
+        yield* fs.writeFileString(main, editedServiceSource("before"));
+        const { default: Edited } = yield* importFixture<{ default: typeof TracedApi }>(main);
+        const hosted = Effect.gen(function* () {
+          const api = yield* Edited;
+          return { api };
+        });
+
+        const created = yield* stack.deploy(hosted);
+        expect(yield* expectServes(created.api.url!, "before")).toEqual("before");
+
+        yield* fs.writeFileString(main, editedServiceSource("after"));
+        const edited = yield* stack.plan(hosted);
+        expect(edited.resources.Edited?.action).toEqual("update");
+        const redeployed = yield* stack.deploy(hosted);
+        expect(redeployed.api.serviceId).toEqual(created.api.serviceId);
+        expect(redeployed.api.code.hash).not.toEqual(created.api.code.hash);
+        expect(yield* expectServes(redeployed.api.url!, "after")).toEqual("after");
+        const replanned = yield* stack.plan(hosted);
+        expect(replanned.resources.Edited?.action).toEqual("noop");
+
+        const fromMain = yield* readServiceInstance(
+          created.api.environmentId,
+          created.api.serviceId,
+        );
+        expect(fromMain.healthcheckPath).toEqual("/health");
+
+        // nginx answers 404 on /health, so a check left behind fails the deploy.
+        const switched = yield* stack.deploy(
+          Effect.gen(function* () {
+            const api = yield* Railway.Service("Edited", {
+              project: Site,
+              environment: Partition,
+              image: "nginx:alpine",
+              port: 80,
+            });
+            return { api };
+          }),
+        );
+        expect(switched.api.serviceId).toEqual(created.api.serviceId);
+        const fromImage = yield* readServiceInstance(
+          switched.api.environmentId,
+          switched.api.serviceId,
+        );
+        expect({
+          // Railway may read a cleared path back as "".
+          healthcheckPath: fromImage.healthcheckPath || null,
+          image: fromImage.source?.image,
+        }).toEqual({ healthcheckPath: null, image: expect.stringContaining("nginx:alpine") });
+
+        yield* stack.destroy();
+        expect(yield* waitUntilGone(created.api.serviceId)).toEqual("gone");
+      }).pipe(Effect.scoped, logLevel),
+    {
+      tags: [
+        "provider:railway",
+        "provider:railway:projectenvironment",
+        "provider:railway:service",
+        "live",
+      ],
+      timeout: 300_000,
+    },
+  );
+
+  // Railway builds a context Dockerfile's cache mounts only when their ids start with the Service id.
+  const cacheMountContextDir = `${import.meta.dirname}/fixtures/cache-mount`;
+
+  inPartition(
+    "a context Dockerfile with cache mounts builds on Railway",
+    (stack) =>
+      Effect.gen(function* () {
+        yield* stack.destroy();
+
+        const deployed = yield* stack.deploy(
+          Effect.gen(function* () {
+            const { project, environment } = yield* sharedPartition;
+            const cached = yield* Railway.Service("CacheMount", {
+              project,
+              environment,
+              context: cacheMountContextDir,
+              publicDomain: false,
+            });
+            return { cached };
+          }),
+        );
+        expect(deployed.cached.deploymentId).toEqual(expect.any(String));
+        expect(
+          (yield* readLatestDeployment(deployed.cached.environmentId, deployed.cached.serviceId))
+            .latestDeployment?.status,
+        ).toEqual("SUCCESS");
+
+        yield* stack.destroy();
+        expect(yield* waitUntilGone(deployed.cached.serviceId)).toEqual("gone");
+      }).pipe(logLevel),
+    {
+      tags: [
+        "provider:railway",
+        "provider:railway:projectenvironment",
+        "provider:railway:service",
+        "live",
+      ],
+      timeout: 240_000,
+    },
+  );
+
+  // GitHub repo source requires a GitHub App connection on the Railway
+  // account. The probe always runs and pins the typed gate tag. The
+  // lifecycle is opt-in via RAILWAY_TEST_GITHUB=1.
+  const githubEntitled = !!process.env.RAILWAY_TEST_GITHUB;
+
+  test.provider.skipIf(githubEntitled)(
+    "unconnected GitHub surfaces a typed entitlement error",
+    (stack) =>
+      Effect.gen(function* () {
+        yield* stack.destroy();
+
+        // Railway answers an unconnected GitHub App with the same `Not Authorized` as any other auth failure.
+        const result = yield* Effect.result(readGithubRepos());
+        assert(Result.isFailure(result));
+        expect(result.failure._tag).toEqual("RailwayForbidden");
+
+        yield* stack.destroy();
+      }).pipe(logLevel),
+    { tags: ["provider:railway", "provider:railway:service", "live"], timeout: 120_000 },
+  );
+
+  test.provider.skipIf(!githubEntitled)(
+    "create a github repo service",
+    (stack) =>
+      Effect.gen(function* () {
+        yield* stack.destroy();
+
+        const repos = yield* readGithubRepos();
+        const repo = repos[0];
+        expect(repo).toBeDefined();
+        expect(repo!.fullName.length).toBeGreaterThan(0);
+
+        const created = yield* stack.deploy(
+          Effect.gen(function* () {
+            const { project, environment } = yield* suitePartition;
+            const api = yield* Railway.Service("Api", {
+              project,
+              environment,
+              repo: repo!.fullName,
+              branch: repo!.defaultBranch,
+            });
+            return { project, environment, api };
+          }),
+        );
+
+        expect(created.api.serviceId).toEqual(expect.any(String));
+        expect(created.api.repo).toEqual(repo!.fullName);
+
+        const instance = yield* readServiceInstance(
+          created.api.environmentId,
+          created.api.serviceId,
+        );
+        expect(instance.source?.repo).toEqual(repo!.fullName);
+
+        yield* stack.destroy();
+
+        const gone = yield* waitUntilGone(created.api.serviceId);
+        expect(gone).toEqual("gone");
+      }).pipe(logLevel),
+    {
+      tags: [
+        "provider:railway",
+        "provider:railway:project",
+        "provider:railway:projectenvironment",
+        "provider:railway:service",
+        "live",
+      ],
+      timeout: 240_000,
+    },
+  );
+
+  // Fixture repo: its default branch has no Dockerfile, so a deployment
+  // Railway starts from it (with Railpack) fails. Only `fixtureBranch` has
+  // `fixtureDockerfile`, an http-echo image answering `fixtureBody`.
+  const fixtureRepo = "alchemy-run/railway-test-fixture";
+  const fixtureBranch = "dockerfile";
+  const fixtureDockerfile = "docker/echo.Dockerfile";
+  const fixtureBody = "alchemy railway dockerfile branch";
+
+  const readServiceDeployments = (environmentId: string, serviceId: string) =>
+    collect(
+      RailwayApi.deployments({ first: 20, input: { environmentId, serviceId } }).pipe(
+        Query.map((deployment) => ({
+          id: deployment.id,
+          createdAt: deployment.createdAt,
+          status: deployment.status,
+          meta: deployment.meta,
+        })),
+      ),
+    );
+
+  test.provider.skipIf(!githubEntitled)(
+    "a new repo service first deploys its branch and Dockerfile",
+    (stack) =>
+      Effect.gen(function* () {
+        yield* stack.destroy();
+
+        const created = yield* stack.deploy(
+          Effect.gen(function* () {
+            const { project, environment } = yield* suitePartition;
+            const api = yield* Railway.Service("Branch", {
+              project,
+              environment,
+              repo: fixtureRepo,
+              branch: fixtureBranch,
+              dockerfilePath: fixtureDockerfile,
+              port: 5678,
+            });
+            return { api };
+          }),
+        );
+
+        const instance = yield* readServiceInstance(
+          created.api.environmentId,
+          created.api.serviceId,
+        );
+        expect(instance.source?.repo).toEqual(fixtureRepo);
+        expect(instance.dockerfilePath).toEqual(fixtureDockerfile);
+
+        // Before the fix, serviceCreate attached the repo first and Railway
+        // deployed the default branch with Railpack before the branch and
+        // Dockerfile were set. Every deployment must come from the branch.
+        const deployments = yield* readServiceDeployments(
+          created.api.environmentId,
+          created.api.serviceId,
+        );
+        expect(deployments.length).toBeGreaterThan(0);
+        const first = deployments.toSorted((a, b) => a.createdAt.localeCompare(b.createdAt))[0]!;
+        expect(first.meta).toMatchObject({ branch: fixtureBranch });
+        for (const deployment of deployments) {
+          expect(deployment.meta).toMatchObject({ branch: fixtureBranch });
+        }
+
+        const client = yield* HttpClient.HttpClient;
+        const body = yield* client.get(created.api.url!).pipe(
+          Effect.filterOrFail(
+            (res) => res.status === 200,
+            (res) => new NotServing({ status: res.status, body: "" }),
+          ),
+          Effect.flatMap((res) => res.text),
+          Effect.retry({ schedule: Schedule.spaced("5 seconds"), times: 12 }),
+        );
+        expect(body.trim()).toEqual(fixtureBody);
+
+        yield* stack.destroy();
+
+        const gone = yield* waitUntilGone(created.api.serviceId);
+        expect(gone).toEqual("gone");
+      }).pipe(Effect.ensuring(stack.destroy().pipe(Effect.ignore)), logLevel),
+    {
+      tags: [
+        "provider:railway",
+        "provider:railway:project",
+        "provider:railway:projectenvironment",
+        "provider:railway:service",
+        "live",
+      ],
+      timeout: 300_000,
+    },
+  );
+});
+
+describe("variables", () => {
+  test.provider(
+    "a Redacted value read through the runtime context is Redacted at runtime",
+    (stack) =>
+      Effect.gen(function* () {
+        yield* stack.destroy();
+
+        const created = yield* stack.deploy(
+          Effect.gen(function* () {
+            const secret = yield* RuntimeSecret;
+            const api = yield* RedactedRuntimeApi;
+            return { secret, api };
+          }),
+        );
+
+        const token = created.api.rpcToken;
+        expect(Redacted.isRedacted(token)).toBe(true);
+        expect(Redacted.value(token).length).toBeGreaterThanOrEqual(32);
+        expect(JSON.stringify(created)).not.toContain(Redacted.value(token));
+
+        const client = yield* HttpClient.HttpClient;
+        const body = yield* client.get(created.api.url!).pipe(
+          Effect.flatMap((res) =>
+            res.status === 200
+              ? res.json
+              : res.text.pipe(
+                  Effect.flatMap((body) =>
+                    Effect.fail(new NotServing({ status: res.status, body })),
+                  ),
+                ),
+          ),
+          Effect.retry({
+            while: (error) =>
+              error._tag === "NotServing" ||
+              (error._tag === "HttpClientError" && error.reason._tag === "TransportError"),
+            schedule: Schedule.spaced("5 seconds"),
+            times: 12,
+          }),
+        );
+        expect(body).toEqual({
+          isRedacted: true,
+          sha256: yield* sha256(Redacted.value(created.secret.text)),
+          plainText: "plain-text",
+          plainSecret: "plain-secret",
+        });
+
+        yield* stack.destroy();
+        expect(yield* waitUntilGone(created.api.serviceId)).toEqual("gone");
+      }).pipe(logLevel),
+    {
+      tags: [
+        "provider:railway",
+        "provider:railway:project",
+        "provider:railway:projectenvironment",
+        "provider:railway:service",
+        "live",
+      ],
+      timeout: 240_000,
+    },
+  );
+});
+
+// Needs `RAILWAY_TEST_PROJECT_TOKEN`, a project token for an empty project kept for this test. It is
+// read here, never from `RAILWAY_TOKEN`, so the rest of the suite keeps the account token.
+const projectToken = process.env.RAILWAY_TEST_PROJECT_TOKEN;
+const projectRailway = railwayWith(projectToken ?? "", "project");
+const projectScoped = Test.make({ limit: railwayApi, providers: providersWith(projectRailway) });
+
+const myEmail = Query.fn(() => ({ email: RailwayApi.me().email }));
+
+const projectTokenScope = Query.fn(() => {
+  const token = RailwayApi.projectToken();
+  return {
+    projectId: token.projectId,
+    environmentId: token.environmentId,
+    projectName: token.project.name,
+    environmentName: token.environment.name,
+  };
+});
+
+const placed = (ref: Railway.ProjectRef) =>
+  Effect.gen(function* () {
+    const api = yield* Railway.Service("Api", {
+      project: ref,
+      image: "hashicorp/http-echo",
+      port: 5678,
+      publicDomain: false,
+    });
+    const greeting = yield* Railway.Variable("Greeting", {
+      project: ref,
+      service: api,
+      name: "GREETING",
+      value: "hello",
+    });
+    return { api, greeting };
+  });
+
+projectScoped.test.provider.skipIf(!projectToken)(
+  "a project token deploys into its own project and refuses a new one",
+  (stack) =>
+    Effect.gen(function* () {
+      yield* stack.destroy();
+      const me = yield* myEmail().pipe(Effect.provide(projectRailway), Effect.flip);
+      expect(me._tag).toEqual("RailwayForbidden");
+      const scope = yield* projectTokenScope().pipe(Effect.provide(projectRailway));
+      const ref = { projectId: scope.projectId, environmentId: scope.environmentId };
+
+      const { api } = yield* stack.deploy(placed(ref));
+      expect(api.projectId).toEqual(scope.projectId);
+      expect(api.environmentId).toEqual(scope.environmentId);
+      const service = yield* readService(api.serviceId).pipe(Effect.provide(projectRailway));
+      expect(service.projectId).toEqual(scope.projectId);
+      const variables = yield* readServiceVariables(
+        scope.projectId,
+        scope.environmentId,
+        api.serviceId,
+      ).pipe(Effect.provide(projectRailway));
+      expect(variables.GREETING).toEqual("hello");
+
+      const refused = yield* stack
+        .deploy(
+          Effect.gen(function* () {
+            yield* placed(ref);
+            return { site: yield* Railway.Project("Site", {}) };
+          }),
+        )
+        .pipe(Effect.flip);
+      expect(refused).toMatchObject({ _tag: "Railway.WorkspaceScopeRequired" });
+
+      yield* stack.destroy();
+      const gone = yield* waitUntilGone(api.serviceId).pipe(Effect.provide(projectRailway));
+      expect(gone).toEqual("gone");
+    }).pipe(Effect.ensuring(stack.destroy().pipe(Effect.ignore)), logLevel),
+  {
+    tags: [
+      "provider:railway",
+      "provider:railway:project",
+      "provider:railway:service",
+      "provider:railway:variable",
+      "live",
+    ],
+    timeout: 120_000,
+  },
+);
+
+// A project token can't answer `me`, so the stack works only if no lookup asks for the workspace.
+projectScoped.test.provider.skipIf(!projectToken)(
+  "a project token deploys into the project and environment it looks up",
+  (stack) =>
+    Effect.gen(function* () {
+      yield* stack.destroy();
+      const me = yield* myEmail().pipe(Effect.provide(projectRailway), Effect.flip);
+      expect(me._tag).toEqual("RailwayForbidden");
+      const scope = yield* projectTokenScope().pipe(Effect.provide(projectRailway));
+      const { projectId, environmentId } = scope;
+
+      const deployed = yield* stack.deploy(
+        Effect.gen(function* () {
+          const project = Railway.Project.lookup({ projectId });
+          const environment = Railway.Environment.lookup({ projectId, environmentId });
+          const api = yield* Railway.Service("Api", {
+            project,
+            environment,
+            image: "hashicorp/http-echo",
+            port: 5678,
+            publicDomain: false,
+          });
+          yield* Railway.Variable("Greeting", {
+            project,
+            environment,
+            service: api,
+            name: "GREETING",
+            value: "hello",
+          });
+          return { project, environment, api };
+        }),
+      );
+      expect({
+        project: deployed.project.projectId,
+        projectName: deployed.project.name,
+        environment: deployed.environment.environmentId,
+        environmentName: deployed.environment.name,
+        serviceEnvironment: deployed.api.environmentId,
+      }).toEqual({
+        project: projectId,
+        projectName: scope.projectName,
+        environment: environmentId,
+        environmentName: scope.environmentName,
+        serviceEnvironment: environmentId,
+      });
+      const service = yield* readService(deployed.api.serviceId).pipe(
+        Effect.provide(projectRailway),
+      );
+      expect(service.projectId).toEqual(projectId);
+      const variables = yield* readServiceVariables(
+        projectId,
+        environmentId,
+        deployed.api.serviceId,
+      ).pipe(Effect.provide(projectRailway));
+      expect(variables.GREETING).toEqual("hello");
+
+      yield* stack.destroy();
+      const gone = yield* waitUntilGone(deployed.api.serviceId).pipe(
+        Effect.provide(projectRailway),
+      );
+      expect(gone).toEqual("gone");
+    }).pipe(Effect.ensuring(stack.destroy().pipe(Effect.ignore)), logLevel),
+  {
+    tags: [
+      "provider:railway",
+      "provider:railway:project",
+      "provider:railway:projectenvironment",
+      "provider:railway:service",
+      "provider:railway:variable",
+      "live",
+    ],
+    timeout: 120_000,
+  },
+);
+
+// Needs `RAILWAY_TEST_MEMBER_TOKEN`, an account token of a MEMBER (not ADMIN) of a project kept for
+// this test, and `RAILWAY_TEST_MEMBER_ENVIRONMENT`, that project's `<projectId>/<environmentId>`.
+const memberToken = process.env.RAILWAY_TEST_MEMBER_TOKEN;
+const [memberProjectId = "", memberEnvironmentId = ""] = (
+  process.env.RAILWAY_TEST_MEMBER_ENVIRONMENT ?? ""
+).split("/");
+const memberRailway = railwayWith(memberToken ?? "", "account");
+const member = Test.make({ limit: railwayApi, providers: providersWith(memberRailway) });
+
+// Railway lets only a project Admin delete a service, so the admin token finishes the member's destroy.
+const MEMBER_CASE =
+  "a destroy by a non-admin member fails on the service delete with DeleteNeedsAdmin";
+member.test.provider.skipIf(!memberToken || memberEnvironmentId.length === 0)(
+  MEMBER_CASE,
+  (stack) => {
+    const admin = TestCore.scratchStack(
+      { providers: Railway.providers(), stage: stack.stage },
+      MEMBER_CASE,
+      "test/Railway/Service.test.ts",
+    );
+    return Effect.gen(function* () {
+      expect(admin.name).toEqual(stack.name);
+      yield* admin.destroy();
+      const ref = { projectId: memberProjectId, environmentId: memberEnvironmentId };
+
+      const { api } = yield* stack.deploy(placed(ref));
+      const refused = yield* stack.destroy().pipe(Effect.flip);
+      const kept = yield* readService(api.serviceId).pipe(Effect.provide(memberRailway));
+
+      assert(refused instanceof DestroyError);
+      expect(refused.failures.map((failure) => failure.logicalId)).toEqual(["Api"]);
+      expect(refused.blocked.map((blocked) => blocked.logicalId)).toEqual([]);
+      const deleteCause = Cause.findError(refused.failures[0]!.cause);
+      assert(Result.isSuccess(deleteCause));
+      assert(deleteCause.success instanceof DeleteNeedsAdmin);
+      expect(deleteCause.success).toMatchObject({
+        resourceType: "Service",
+        resourceName: api.name,
+        serviceId: api.serviceId,
+        projectId: memberProjectId,
+      });
+      expect(kept.deletedAt ?? null).toBeNull();
+
+      yield* admin.destroy();
+      const gone = yield* waitUntilGone(api.serviceId).pipe(Effect.provide(memberRailway));
+      expect(gone).toEqual("gone");
+    }).pipe(Effect.ensuring(admin.destroy().pipe(Effect.ignore)), logLevel);
+  },
+  {
+    tags: ["provider:railway", "provider:railway:service", "live"],
+    timeout: 120_000,
+  },
+);
+
+inPartition(
+  "adopting a service with publicDomain adopt takes over its existing generated domain",
+  (stack) =>
+    Effect.gen(function* () {
+      yield* stack.destroy();
+
+      const createService = Query.fn(
+        (input: { projectId: string; environmentId: string; name: string }) => ({
+          id: RailwayApi.serviceCreate({
+            input: {
+              projectId: input.projectId,
+              environmentId: input.environmentId,
+              name: input.name,
+              source: { image: "hashicorp/http-echo" },
+            },
+          }).id,
+        }),
+      );
+      const createServiceDomain = (environmentId: string, serviceId: string) =>
+        withEnvironmentConfigLock(
+          environmentId,
+          Query.fn(() => {
+            const created = RailwayApi.serviceDomainCreate({
+              input: { environmentId, serviceId },
+            });
+            return { id: created.id, domain: created.domain };
+          })(),
+        ).pipe(
+          Effect.retry({
+            while: (error) => error._tag === "RailwayServiceDomainCreateFailed",
+            schedule: Schedule.spaced("2 seconds"),
+            times: 5,
+          }),
+        );
+
+      const { project, environment } = yield* sharedPartition;
+      const serviceName = testName("ext-dom");
+      const existingService = yield* createService({
+        projectId: project.projectId,
+        environmentId: environment.environmentId,
+        name: serviceName,
+      });
+
+      yield* Effect.gen(function* () {
+        const instance = yield* readServiceInstance(
+          environment.environmentId,
+          existingService.id,
+        ).pipe(
+          Effect.catchTag("RailwayNotFound", () => Effect.undefined),
+          Effect.repeat({
+            schedule: Schedule.spaced("2 seconds"),
+            until: (row) => row !== undefined,
+            times: 10,
+          }),
+        );
+        expect(instance).toBeDefined();
+        const existingDomain = yield* createServiceDomain(
+          environment.environmentId,
+          existingService.id,
+        );
+
+        const missingDomain = yield* stack
+          .deploy(
+            Effect.gen(function* () {
+              const { project: p, environment: e } = yield* sharedPartition;
+              return yield* Railway.Service("AdoptedDomainService", {
+                project: p,
+                environment: e,
+                name: serviceName,
+                image: "hashicorp/http-echo",
+                port: 5678,
+                publicDomain: { adopt: "nonexistent-adopt-target.up.railway.app" },
+              }).pipe(adopt(true));
+            }),
+          )
+          .pipe(Effect.flip);
+        expect(missingDomain).toMatchObject({
+          _tag: "Railway.AdoptedServiceDomainNotFound",
+          serviceId: existingService.id,
+          domain: "nonexistent-adopt-target.up.railway.app",
+        });
+
+        const adopted = yield* stack.deploy(
+          Effect.gen(function* () {
+            const { project: p, environment: e } = yield* sharedPartition;
+            const api = yield* Railway.Service("AdoptedDomainService", {
+              project: p,
+              environment: e,
+              name: serviceName,
+              image: "hashicorp/http-echo",
+              port: 5678,
+              publicDomain: { adopt: existingDomain.domain },
+            }).pipe(adopt(true));
+            return { api };
+          }),
+        );
+
+        expect(adopted.api.serviceId).toEqual(existingService.id);
+        expect(adopted.api.domainId).toEqual(existingDomain.id);
+        expect(adopted.api.domain).toEqual(existingDomain.domain);
+        expect(adopted.api.url).toEqual(`https://${existingDomain.domain}`);
+
+        const liveDomains = (yield* readServiceDomains({
+          projectId: project.projectId,
+          environmentId: environment.environmentId,
+          serviceId: existingService.id,
+        })).serviceDomains.filter((row) => row.deletedAt == null && row.syncStatus !== "DELETED");
+        expect(liveDomains.map((row) => row.id)).toEqual([existingDomain.id]);
+        expect(liveDomains[0]?.targetPort).toEqual(5678);
+
+        const detected = yield* Drift.detect(stack).pipe(Effect.provide(stack.state));
+        expect(detected.resources.AdoptedDomainService?.action).toEqual("unchanged");
+
+        const kept = yield* stack.deploy(
+          Effect.gen(function* () {
+            const { project: p, environment: e } = yield* sharedPartition;
+            const api = yield* Railway.Service("AdoptedDomainService", {
+              project: p,
+              environment: e,
+              name: serviceName,
+              image: "hashicorp/http-echo",
+              port: 5678,
+              publicDomain: true,
+            }).pipe(adopt(true));
+            return { api };
+          }),
+        );
+        expect(kept.api.serviceId).toEqual(existingService.id);
+        expect(kept.api.domainId).toEqual(existingDomain.id);
+        expect(kept.api.domain).toEqual(existingDomain.domain);
+        const liveAfterKeep = (yield* readServiceDomains({
+          projectId: project.projectId,
+          environmentId: environment.environmentId,
+          serviceId: existingService.id,
+        })).serviceDomains.filter((row) => row.deletedAt == null && row.syncStatus !== "DELETED");
+        expect(liveAfterKeep.map((row) => row.id)).toEqual([existingDomain.id]);
+
+        yield* stack.destroy();
+        expect(yield* waitUntilGone(existingService.id)).toEqual("gone");
+      }).pipe(
+        Effect.ensuring(
+          Effect.all(
+            [
+              stack.destroy().pipe(Effect.ignore),
+              deleteService(existingService.id, environment.environmentId).pipe(Effect.ignore),
+            ],
+            { concurrency: 1 },
+          ),
+        ),
+      );
+    }).pipe(logLevel),
+  {
+    tags: [
+      "provider:railway",
+      "provider:railway:project",
+      "provider:railway:projectenvironment",
+      "provider:railway:service",
+      "live",
+    ],
+    timeout: 240_000,
   },
 );
 
@@ -1226,19 +2919,21 @@ test.provider(
       "provider:cloudflare:worker",
       "live",
     ],
+    optInTags: ["provider:cloudflare"],
     timeout: 600_000,
   },
 );
 
-test.provider(
+inPartition(
   "a service switched from an image to main drops the image source",
   (stack) =>
     Effect.gen(function* () {
       yield* stack.destroy();
+      const path = yield* Path.Path;
 
       const image = yield* stack.deploy(
         Effect.gen(function* () {
-          const { project, environment } = yield* suitePartition;
+          const { project, environment } = yield* sharedPartition;
           return yield* Railway.Service("Switched", {
             project,
             environment,
@@ -1252,11 +2947,11 @@ test.provider(
 
       const hosted = yield* stack.deploy(
         Effect.gen(function* () {
-          const { project, environment } = yield* suitePartition;
+          const { project, environment } = yield* sharedPartition;
           return yield* Railway.Service("Switched", {
             project,
             environment,
-            main: pathe.resolve(import.meta.dirname, "fixtures", "async-ping.ts"),
+            main: path.resolve(import.meta.dirname, "fixtures", "async-ping.ts"),
             // What runs is checked through its source, not by serving.
             healthcheckPath: null,
           });
@@ -1270,6 +2965,7 @@ test.provider(
       expect(after.source?.repo ?? null).toBeNull();
 
       yield* stack.destroy();
+      expect(yield* waitUntilGone(hosted.serviceId)).toEqual("gone");
     }).pipe(logLevel),
   {
     tags: ["provider:railway", "provider:railway:service", "live"],
@@ -1289,10 +2985,9 @@ const readDeploymentTriggers = (projectId: string, environmentId: string, servic
 
 // Creating a service with a branch makes Railway create its deployment
 // trigger, which it lists only after a while. Needs a repo the token's
-// GitHub connection can deploy: RAILWAY_TEST_GITHUB_REPO=owner/name, with
-// RAILWAY_TEST_GITHUB_BRANCH (default `main`).
+// GitHub connection can deploy: RAILWAY_TEST_GITHUB_REPO=owner/name.
 const triggerRepo = process.env.RAILWAY_TEST_GITHUB_REPO;
-const triggerBranch = process.env.RAILWAY_TEST_GITHUB_BRANCH ?? "main";
+const triggerBranch = "main";
 
 test.provider.skipIf(triggerRepo === undefined)(
   "a github repo service created with a branch keeps one deployment trigger",
@@ -1342,18 +3037,14 @@ const createForeignService = Query.fn(
   }),
 );
 
-const readVariableNames = Query.fn((projectId: string, environmentId: string, serviceId: string) =>
-  RailwayApi.variables({ projectId, environmentId, serviceId, unrendered: true }),
-);
-
-test.provider(
+inPartition(
   "adopts an existing image service without minting an RPC token",
   (stack) =>
     Effect.gen(function* () {
       yield* stack.destroy();
 
-      const { environment } = yield* stack.deploy(suitePartition);
-      const name = `adopt-${environment.environmentId.slice(0, 8)}`;
+      const { environment } = yield* sharedPartition;
+      const name = testName("adopt-img");
       const foreign = yield* createForeignService({
         projectId: environment.projectId,
         environmentId: environment.environmentId,
@@ -1361,31 +3052,40 @@ test.provider(
         image: "hashicorp/http-echo",
       });
 
-      const adopted = yield* stack.deploy(
-        Effect.gen(function* () {
-          const { project, environment } = yield* suitePartition;
-          return yield* Railway.Service("Adopted", {
-            project,
-            environment,
-            name,
-            image: "hashicorp/http-echo",
-            publicDomain: false,
-          }).pipe(adopt(true));
-        }),
-      );
+      let destroyed = false;
+      yield* Effect.gen(function* () {
+        const adopted = yield* stack.deploy(
+          Effect.gen(function* () {
+            const { project, environment } = yield* sharedPartition;
+            return yield* Railway.Service("Adopted", {
+              project,
+              environment,
+              name,
+              image: "hashicorp/http-echo",
+              publicDomain: false,
+            }).pipe(adopt(true));
+          }),
+        );
 
-      expect(adopted.serviceId).toEqual(foreign.id);
-      expect(adopted.rpcToken).toEqual("");
-      const variables = yield* readVariableNames(
-        adopted.projectId,
-        adopted.environmentId,
-        adopted.serviceId,
-      );
-      expect(Object.keys(Redacted.value(variables) as Record<string, unknown>)).not.toContain(
-        "ALCHEMY_RPC_TOKEN",
-      );
+        expect(adopted.serviceId).toEqual(foreign.id);
+        expect(Redacted.value(adopted.rpcToken)).toEqual("");
+        const variables = yield* readServiceVariables(
+          adopted.projectId,
+          adopted.environmentId,
+          adopted.serviceId,
+        );
+        expect(Object.keys(variables)).not.toContain("ALCHEMY_RPC_TOKEN");
 
-      yield* stack.destroy();
+        yield* stack.destroy();
+        destroyed = true;
+        expect(yield* waitUntilGone(adopted.serviceId)).toEqual("gone");
+      }).pipe(
+        Effect.ensuring(
+          Effect.suspend(() =>
+            destroyed ? Effect.void : deleteService(foreign.id).pipe(Effect.ignore),
+          ),
+        ),
+      );
     }).pipe(logLevel),
   {
     tags: ["provider:railway", "provider:railway:service", "live"],

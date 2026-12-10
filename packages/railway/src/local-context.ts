@@ -42,20 +42,36 @@ export class ServiceContextPathInvalid extends Data.TaggedError(
 
 export class ServiceDockerfileOutsideContext extends Data.TaggedError(
   "Railway.ServiceDockerfileOutsideContext",
-)<{ context: string; dockerfile: string }> {}
+)<{ context: string; dockerfile: string }> {
+  override get message(): string {
+    return `Dockerfile ${this.dockerfile} is outside the Railway.Service build context ${this.context}.`;
+  }
+}
 
 export class ServiceContextSymlinkUnsupported extends Data.TaggedError(
   "Railway.ServiceContextSymlinkUnsupported",
-)<{ path: string }> {}
+)<{ path: string }> {
+  override get message(): string {
+    return `Railway.Service build context path ${this.path} is a symlink, which is not supported.`;
+  }
+}
 
 export class ServiceContextPathUnsupported extends Data.TaggedError(
   "Railway.ServiceContextPathUnsupported",
-)<{ path: string }> {}
+)<{ path: string }> {
+  override get message(): string {
+    return `Railway.Service build context path ${this.path} has characters outside printable ASCII, which is not supported.`;
+  }
+}
 
 export class ServiceContextTooLarge extends Data.TaggedError("Railway.ServiceContextTooLarge")<{
   limit: number;
   size: number;
-}> {}
+}> {
+  override get message(): string {
+    return `Railway.Service build context is ${this.size} bytes, and the upload limit is ${this.limit} bytes or ${MAX_CONTEXT_ENTRIES} entries.`;
+  }
+}
 
 export type RailwayServiceSource =
   | { readonly mode: "main"; readonly main: string }
@@ -136,7 +152,8 @@ const resolveBuild = Effect.fn(function* (source: RailwayLocalContextSource) {
       expected: "directory",
     });
   }
-  if (Result.isSuccess(yield* Effect.result(fs.readLink(context)))) {
+  const contextLink = yield* Effect.result(fs.readLink(context));
+  if (Result.isSuccess(contextLink)) {
     return yield* new ServiceContextSymlinkUnsupported({ path: context });
   }
   const contextInfo = yield* fs.stat(context);
@@ -164,7 +181,8 @@ const resolveBuild = Effect.fn(function* (source: RailwayLocalContextSource) {
   let current = context;
   for (const part of parts) {
     current = path.join(current, part);
-    if (Result.isSuccess(yield* Effect.result(fs.readLink(current)))) {
+    const currentLink = yield* Effect.result(fs.readLink(current));
+    if (Result.isSuccess(currentLink)) {
       return yield* new ServiceContextSymlinkUnsupported({ path: current });
     }
   }
@@ -315,7 +333,46 @@ export const prepareRailwayLocalContext = Effect.fn(function* (source: RailwayLo
     }
   }
   const dockerfilePath = selected.dockerfilePath!;
+  // Hash the Dockerfile as written: the service id is not known yet, and
+  // the rewrite below must never plan an update.
   const hash = yield* codeHash({ context: snapshot, dockerfilePath });
-  const tarball = yield* tarGzipDirectory(snapshot, { preserveMode: true });
-  return { codeHash: hash, dockerfilePath, tarball };
+  const pack = Effect.fn(function* (serviceId: string) {
+    const dockerfile = path.join(snapshot, dockerfilePath);
+    const written = yield* fs.readFileString(dockerfile);
+    const prefixed = prefixRailwayCacheMounts(written, serviceId);
+    if (prefixed !== written) {
+      const info = yield* fs.stat(dockerfile);
+      const originalMode = info.mode & 0o7777;
+      const wasReadOnly = (originalMode & 0o200) === 0;
+      if (wasReadOnly) yield* fs.chmod(dockerfile, originalMode | 0o200);
+      yield* fs.writeFileString(dockerfile, prefixed);
+      if (wasReadOnly) yield* fs.chmod(dockerfile, originalMode);
+    }
+    return yield* tarGzipDirectory(snapshot, { preserveMode: true });
+  });
+  return { codeHash: hash, dockerfilePath, pack };
 });
+
+/**
+ * Railway accepts a BuildKit cache mount only when its id starts with
+ * `s/<service id>-`, and variables can't be used in the id. Prefix each
+ * cache mount's id, or key one without an id by its target as BuildKit
+ * does. Ids that already start with `s/` and other mount types are kept.
+ */
+const prefixRailwayCacheMounts = (dockerfile: string, serviceId: string): string =>
+  dockerfile.replaceAll(/--mount=([^\s\\]+)/g, (flag, spec: string) => {
+    const fields = spec.split(",");
+    const value = (key: string) =>
+      fields.find((field) => field.startsWith(`${key}=`))?.slice(key.length + 1);
+    if (value("type") !== "cache") return flag;
+    const id = value("id");
+    if (id !== undefined) {
+      if (id.startsWith("s/")) return flag;
+      const prefixed = fields.map((field) =>
+        field.startsWith("id=") ? `id=s/${serviceId}-${id}` : field,
+      );
+      return `--mount=${prefixed.join(",")}`;
+    }
+    const target = value("target") ?? value("dst") ?? value("destination");
+    return target === undefined ? flag : `--mount=${spec},id=s/${serviceId}-${target}`;
+  });

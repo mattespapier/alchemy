@@ -1,14 +1,12 @@
 import * as Railway from "@alchemy.run/railway";
 import { expect } from "@alchemy.run/test";
-import * as Test from "@alchemy.run/test/Alchemy";
 import * as Alchemy from "alchemy";
 import * as Effect from "effect/Effect";
 import { expectedBound, expectedEnv, getJson } from "../EnvValues.ts";
 import EnvValuesApi from "./fixtures/env-values.ts";
-import { railwayApi } from "./limit.ts";
+import { makeRailwayTest } from "./railwayTest.ts";
 
-const { test, beforeAll, afterAll, deploy, destroy } = Test.make({
-  limit: railwayApi,
+const { test, beforeAll, afterAll, deploy, destroy } = makeRailwayTest({
   providers: Railway.providers(),
 });
 

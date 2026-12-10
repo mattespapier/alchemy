@@ -1,8 +1,10 @@
+import * as Railway from "@alchemy.run/railway";
 import { RAILWAY_AUTH_PROVIDER_NAME, RailwayAuth } from "@alchemy.run/railway/AuthProvider";
 import type {
   RailwayAuthConfig,
   RailwayResolvedCredentials,
 } from "@alchemy.run/railway/AuthProvider";
+import { createRailwayHostedSupport } from "@alchemy.run/railway/hosted";
 import {
   matchesAlchemyEnvironmentName,
   matchesAlchemyPhysicalName,
@@ -12,11 +14,16 @@ import { describe, expect, it } from "@alchemy.run/test";
 import { ConfigError } from "@distilled.cloud/core/errors";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { AuthProviders, getAuthProvider } from "alchemy/Auth/AuthProvider";
+import * as Bundle from "alchemy/Bundle";
 import * as Interaction from "alchemy/Interaction";
+import * as Stack from "alchemy/Stack";
+import { Stage } from "alchemy/Stage";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as Redacted from "effect/Redacted";
 
 const unitTags = ["unit", "provider:railway", "local"];
@@ -130,4 +137,59 @@ describe("Railway /up upload helpers", { tags: unitTags }, () => {
     ).toBeUndefined();
     expect(queuedUploadOf(undefined, message)).toBeUndefined();
   });
+});
+
+describe("Railway hosted build errors", { tags: unitTags }, () => {
+  it.effect("fails with ExtraFileMissing when writeContext cannot find a declared extraFile", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const virtualEntryPlugin = yield* Bundle.virtualEntryPlugin;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "alchemy-railway-extra-file-" });
+      const entry = path.join(root, "server.mjs");
+      const missing = path.join(root, "does-not-exist.txt");
+      yield* fs.writeFileString(entry, "export default () => new Response('ok');\n");
+
+      const hosted = createRailwayHostedSupport({
+        stackName: "railway-unit",
+        stage: "unit",
+        virtualEntryPlugin,
+        dotAlchemy: path.join(root, ".alchemy"),
+      });
+
+      const error = yield* hosted
+        .writeContext({
+          id: "Api",
+          props: {
+            main: entry,
+            isExternal: true,
+            extraFiles: [{ source: missing, dest: "assets/missing.txt" }],
+          },
+          hashed: {
+            bundled: { files: [] },
+            dockerfile: "FROM scratch\n",
+            packageJson: undefined,
+          },
+        })
+        .pipe(Effect.flip);
+
+      expect(error).toBeInstanceOf(Railway.ExtraFileMissing);
+      expect(error).toMatchObject({
+        _tag: "Railway.ExtraFileMissing",
+        source: missing,
+        dest: "assets/missing.txt",
+      });
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(NodeServices.layer),
+      Effect.provideService(Stage, "unit"),
+      Effect.provideService(Stack.Stack, {
+        name: "railway-unit",
+        stage: "unit",
+        resources: {},
+        bindings: {},
+        actions: {},
+      }),
+    ),
+  );
 });

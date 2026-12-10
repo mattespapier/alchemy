@@ -70,7 +70,8 @@ layer(BunServices.layer)("Railway local context", (test) => {
         yield* fs.writeFileString(path.join(root, "cache", "sub", "data"), "ignored");
 
         const prepared = yield* prepareRailwayLocalContext({ context: root });
-        const tar = yield* Effect.sync(() => gunzipSync(prepared.tarball).toString("latin1"));
+        const tarball = yield* prepared.pack("test-service");
+        const tar = yield* Effect.sync(() => gunzipSync(tarball).toString("latin1"));
         expect(tar).toContain("cache/\0");
         expect(tar).not.toContain("cache/sub");
       }).pipe(Effect.scoped),

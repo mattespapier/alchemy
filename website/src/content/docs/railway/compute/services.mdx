@@ -155,7 +155,26 @@ export default Alchemy.Stack(
 ```
 
 There is no IpAssignment resource. Railway's edge terminates TLS on
-443 and forwards to `port`.
+443 and forwards to `port`. Set `publicDomain: false` for a private-only
+service reachable on `{name}.railway.internal`, or pass
+`publicDomain: { adopt: "existing.up.railway.app" }` to attach an
+existing generated domain.
+
+```typescript
+const worker = yield* Railway.Service("Worker", {
+  project: site,
+  image: "hashicorp/http-echo",
+  port: 5678,
+  publicDomain: false,
+});
+
+const api = yield* Railway.Service("Api", {
+  project: site,
+  image: "hashicorp/http-echo",
+  port: 5678,
+  publicDomain: { adopt: "existing.up.railway.app" },
+});
+```
 
 ## Healthcheck
 
@@ -178,7 +197,8 @@ const api = yield* Railway.Service("Api", {
 `repo` is the third source, next to `image` and `main`. Requires a
 GitHub connection on the Railway account. `buildCommand` /
 `startCommand` are Railway's build/start (distinct from hosted
-`build.install`). `cronSchedule` runs the service on a cron
+`build.install`); pass `startCommand: null` to clear an existing start
+command back to the image's default. `cronSchedule` runs the service on a cron
 expression.
 
 ```typescript
@@ -190,6 +210,17 @@ const api = yield* Railway.Service("Api", {
   buildCommand: "pnpm build",
   startCommand: "pnpm start",
   healthcheck: "/health",
+});
+```
+
+Clear a previously set start command:
+
+```typescript
+const api = yield* Railway.Service("Api", {
+  project: site,
+  image: "ghcr.io/acme/api:1.4.0",
+  port: 3000,
+  startCommand: null,
 });
 ```
 

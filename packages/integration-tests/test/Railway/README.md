@@ -13,6 +13,8 @@ pnpm test:integration test/Railway/RailwayUnit.local.test.ts   # offline suites 
 The `testing` profile (or the environment) holds a Railway token:
 
 - `RAILWAY_API_TOKEN`: an account or workspace token. Every live suite needs one. Leave `RAILWAY_TOKEN` unset when exporting `RAILWAY_API_TOKEN`, because `RAILWAY_TOKEN` takes precedence as a project token over `RAILWAY_API_TOKEN`.
+- `RAILWAY_TEST_PROJECT_TOKEN`: a project token for an existing project. The project-token case in `Service.test.ts` skips without it.
+- `RAILWAY_TEST_MEMBER_TOKEN` and `RAILWAY_TEST_MEMBER_ENVIRONMENT`: an account token of a user who is a MEMBER but not an ADMIN of a project kept for the test, and that project's `<projectId>/<environmentId>`. The non-admin destroy case in `Service.test.ts` skips without them. It cleans up with `RAILWAY_API_TOKEN`, whose account must be an Admin of that project.
 
 ## Optional gates
 

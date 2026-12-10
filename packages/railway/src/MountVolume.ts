@@ -1,4 +1,5 @@
 import * as Binding from "alchemy/Binding";
+import type { Input } from "alchemy/Input";
 import type { Resource } from "alchemy/Resource";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
@@ -61,6 +62,11 @@ export interface ServiceBinding {
   env?: Record<string, any>;
   /** Volumes to attach to the host. Railway allows one per service. */
   mounts?: MountSpec[];
+  /**
+   * DNS prefix a `PrivateNetworkEndpoint` gives the host; `null` keeps the
+   * service name.
+   */
+  privateEndpoint?: Input<string | undefined> | null;
 }
 
 /**

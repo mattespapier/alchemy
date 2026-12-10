@@ -208,10 +208,17 @@ const LOOKUP_PROJECT = testName("lookup-app");
 const LOOKUP_ENVIRONMENT = testName("lookup-env");
 const LOOKUP_SERVICE = testName("lookup-api");
 const LOOKUP_VARIABLE = "LOOKUP_PROBE";
+const LOOKUP_PORT = 5678;
 
 const createServiceIn = Query.fn((projectId: string, environmentId: string, name: string) => ({
   id: RailwaySdk.serviceCreate({ input: { projectId, environmentId, name } }).id,
 }));
+
+const createServiceDomain = Query.fn(
+  (environmentId: string, serviceId: string, targetPort: number) => ({
+    id: RailwaySdk.serviceDomainCreate({ input: { environmentId, serviceId, targetPort } }).id,
+  }),
+);
 
 const readEnvironmentDeletedAt = Query.fn((id: string, projectId: string) => ({
   deletedAt: RailwaySdk.environment({ id, projectId }).deletedAt,
@@ -247,14 +254,20 @@ test.provider(
         )?.id;
         assert(environmentId !== undefined);
         const { id: serviceId } = yield* createServiceIn(projectId, environmentId, LOOKUP_SERVICE);
+        yield* createServiceDomain(environmentId, serviceId, LOOKUP_PORT);
 
         const program = Effect.gen(function* () {
           const project = Railway.Project.lookup({ projectId });
           const environment = Railway.Environment.lookup({ projectId, name: LOOKUP_ENVIRONMENT });
+          const service = Railway.Service.lookup({
+            projectId,
+            environmentId,
+            name: LOOKUP_SERVICE,
+          });
           const variable = yield* Railway.Variable("Probe", {
             project,
             environment,
-            service: { serviceId },
+            service,
             name: LOOKUP_VARIABLE,
             value: "from-lookup",
           });
@@ -263,6 +276,8 @@ test.provider(
             byName: Railway.Project.lookup({ name: LOOKUP_PROJECT }),
             environment,
             environmentById: Railway.Environment.lookup({ environmentId }),
+            service,
+            serviceById: Railway.Service.lookup({ serviceId, environmentId }),
             variable,
           };
         });
@@ -275,6 +290,11 @@ test.provider(
           environment: deployed.environment.environmentId,
           environmentById: deployed.environmentById.environmentId,
           environmentName: deployed.environment.name,
+          service: deployed.service.serviceId,
+          serviceById: deployed.serviceById.serviceId,
+          serviceName: deployed.service.name,
+          serviceEnvironment: deployed.service.environmentId,
+          servicePort: deployed.service.port,
           variable: {
             projectId: deployed.variable.projectId,
             environmentId: deployed.variable.environmentId,
@@ -287,6 +307,11 @@ test.provider(
           environment: environmentId,
           environmentById: environmentId,
           environmentName: LOOKUP_ENVIRONMENT,
+          service: serviceId,
+          serviceById: serviceId,
+          serviceName: LOOKUP_SERVICE,
+          serviceEnvironment: environmentId,
+          servicePort: LOOKUP_PORT,
           variable: { projectId, environmentId, serviceId },
         });
         const written = yield* readServiceVariables(projectId, environmentId, serviceId);

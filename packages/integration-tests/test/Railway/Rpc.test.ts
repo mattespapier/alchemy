@@ -6,6 +6,7 @@ import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
+import * as Redacted from "effect/Redacted";
 import { MinimumLogLevel } from "effect/References";
 import * as Schedule from "effect/Schedule";
 import { Api, ApiLive } from "./fixtures/rpc-api.ts";
@@ -136,7 +137,7 @@ test.provider.skip(
       const serviceRpc = yield* client.execute(
         HttpClientRequest.post(`${created.api.url}${RPC_PATH_PREFIX}ping`).pipe(
           HttpClientRequest.bodyText("[]", "application/json"),
-          HttpClientRequest.setHeader(RPC_TOKEN_HEADER, created.api.rpcToken),
+          HttpClientRequest.setHeader(RPC_TOKEN_HEADER, Redacted.value(created.api.rpcToken)),
         ),
       );
       expect(serviceRpc.status).toEqual(401);

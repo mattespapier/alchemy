@@ -2,37 +2,73 @@ import { Query, type UnwrapPlan } from "@distilled.cloud/core/query";
 import {
   Railway,
   type Builder,
+  type Deployment as RailwayDeployment,
   type DeploymentTriggerCreateInput,
   type DeploymentTriggerUpdateInput,
+  type EnvironmentConfig,
   type RestartPolicyType,
-  type Service as RailwayService,
-  type ServiceCreateInput,
   type ServiceInstance as RailwayServiceInstance,
   type ServiceInstanceAutoDeployUpdateInput,
   type ServiceInstanceUpdateInput,
-  type VariableUpsertInput,
 } from "@distilled.cloud/railway";
-import { Unowned } from "alchemy/AdoptPolicy";
+import { Unowned, Unresolved } from "alchemy/AdoptPolicy";
 import { AlchemyContext } from "alchemy/AlchemyContext";
 import * as Bundle from "alchemy/Bundle/Bundle";
 import { deepEqual, isResolved, stripEffects } from "alchemy/Diff";
+import * as Output from "alchemy/Output";
 import * as Provider from "alchemy/Provider";
 import { Stack } from "alchemy/Stack";
 import { tarGzipDirectory } from "alchemy/Util/tarGzip";
 import * as Data from "effect/Data";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import * as Schedule from "effect/Schedule";
 import * as Stream from "effect/Stream";
 import type * as Types from "effect/Types";
-import { environmentPatchCommit, waitUntilDeleted, projectServices } from "./GraphQL.ts";
+import {
+  collect,
+  deleteServiceInEnvironment,
+  fetchDeployLogs,
+  isNoResponse,
+  readEnvironmentConfig,
+  serviceInstancesIn,
+  placementChanged,
+  keepRecordedDeployment,
+  environmentIdOf,
+  projectIdOf,
+} from "./GraphQL.ts";
 import {
   collectBindingState,
   createRailwayHostedSupport,
   DEFAULT_PORT,
   plainEnvValue,
   toEnvRecord,
+  toEnvVariables,
 } from "./hosted.ts";
+import { DeploymentListTimedOut, watchDeployment } from "./internal/deploymentWait.ts";
+import { resolveRacedCreate } from "./internal/racedCreate.ts";
+import {
+  addServiceInstance,
+  deployAwaitingApproval,
+  deployFailed,
+  deployReady,
+  resolveName,
+  sameImage,
+  syncEnv,
+  syncMounts,
+} from "./internal/serviceInstance.ts";
+import {
+  type CloudService,
+  getById,
+  isGoneService,
+  listLiveProjectServices,
+  serviceCreate,
+  serviceFields,
+  serviceInstanceDeploy,
+  serviceUpdate,
+} from "./internal/serviceQueries.ts";
 import {
   hashRailwayLocalContext,
   prepareRailwayLocalContext,
@@ -40,30 +76,39 @@ import {
   ServiceSourceInvalid,
   type RailwayLocalContextSource,
 } from "./local-context.ts";
-import { createRailwayName, matchesAlchemyPhysicalName } from "./Metadata.ts";
-import { assertHostDisk, type MountSpec } from "./MountVolume.ts";
-import { ownedProjects } from "./Project.ts";
+import { matchesAlchemyPhysicalName } from "./Metadata.ts";
+import { assertHostDisk } from "./MountVolume.ts";
+import { observePrivateHost } from "./PrivateNetwork.ts";
+import { listInOwnedProjects, lookupProjectById } from "./Project.ts";
 import { RPC_TOKEN_ENV } from "./rpc-token.ts";
-import { Service } from "./Service.ts";
-import { readServiceCheckSuites, syncCheckSuites } from "./ServiceChecks.ts";
+import { Service, type ServiceLookup } from "./Service.ts";
+import { serviceCheckSuites, syncCheckSuites } from "./ServiceChecks.ts";
 import {
   deleteOwnedServiceDomain,
   ensureServiceDomain,
+  findServiceDomainByHostname,
   findServiceDomainById,
+  listServiceDomains,
+  syncServiceDomainTargetPort,
   type ServiceDomainRecord,
 } from "./ServiceDomain.ts";
 import {
-  readServiceImageUpdates,
+  serviceImageUpdates,
   syncServiceImageUpdates,
   validateImageUpdates,
   type ObservedImageUpdates,
 } from "./ServiceImageUpdates.ts";
-import { readServiceIpv6Egress, syncServiceIpv6Egress } from "./ServiceIpv6Egress.ts";
-import { readServiceLimits, syncServiceLimits, type ServiceLimits } from "./ServiceLimits.ts";
-import { readServicePlacement, syncServicePlacement } from "./ServiceRegion.ts";
-import { withEnvironmentConfigLock } from "./transient.ts";
-import { uploadDeployTarball } from "./Up.ts";
-import { attachVolumeToService, listServiceVolumes } from "./Volume.ts";
+import { serviceIpv6Egress, syncServiceIpv6Egress } from "./ServiceIpv6Egress.ts";
+import { serviceLimitsOf, syncServiceLimits, type ServiceLimits } from "./ServiceLimits.ts";
+import {
+  readServicePlacement,
+  serviceRegionPlacement,
+  summarizePlacement,
+  syncServicePlacement,
+} from "./ServiceRegion.ts";
+import { retryDeleteOnShortRateLimit, withEnvironmentConfigLock } from "./transient.ts";
+import { queuedUploadOf, uploadDeployTarball, uploadMessage } from "./Up.ts";
+import { listServiceVolumes } from "./Volume.ts";
 
 export { ServiceWaitForChecksNotApplied } from "./ServiceChecks.ts";
 export {
@@ -78,12 +123,13 @@ export {
   ServiceReplicasNotApplied,
 } from "./ServiceRegion.ts";
 
-const serviceFields = <E>(service: Query<RailwayService, E>) => ({
-  id: service.id,
-  name: service.name,
-  deletedAt: service.deletedAt,
+// Under restart `NEVER` Railway keeps a crashed deployment `SUCCESS`; only its
+// instance reads `CRASHED`.
+const deploymentFields = <E>(deployment: Query<RailwayDeployment, E>) => ({
+  id: deployment.id,
+  status: deployment.status,
+  instances: deployment.instances.pipe(Query.map((row) => ({ status: row.status }))),
 });
-type CloudService = UnwrapPlan<ReturnType<typeof serviceFields>>;
 
 const instanceFields = <E>(instance: Query<RailwayServiceInstance, E>) => ({
   deletedAt: instance.deletedAt,
@@ -91,11 +137,9 @@ const instanceFields = <E>(instance: Query<RailwayServiceInstance, E>) => ({
   region: instance.region,
   sleepApplication: instance.sleepApplication,
   latestDeployment: instance.latestDeployment.pipe(
-    Query.map((deployment) => ({ id: deployment.id, status: deployment.status })),
+    Query.map((deployment) => ({ ...deploymentFields(deployment), meta: deployment.meta })),
   ),
-  activeDeployments: instance.activeDeployments.pipe(
-    Query.map((deployment) => ({ id: deployment.id, status: deployment.status })),
-  ),
+  activeDeployments: instance.activeDeployments.pipe(Query.map(deploymentFields)),
   buildCommand: instance.buildCommand,
   builder: instance.builder,
   cronSchedule: instance.cronSchedule,
@@ -106,6 +150,7 @@ const instanceFields = <E>(instance: Query<RailwayServiceInstance, E>) => ({
   numReplicas: instance.numReplicas,
   overlapSeconds: instance.overlapSeconds,
   preDeployCommand: instance.preDeployCommand,
+  preDeployTimeoutSeconds: instance.preDeployTimeoutSeconds,
   restartPolicyMaxRetries: instance.restartPolicyMaxRetries,
   restartPolicyType: instance.restartPolicyType,
   rootDirectory: instance.rootDirectory,
@@ -131,12 +176,21 @@ export {
 export class ServiceNotCreated extends Data.TaggedError("Railway.ServiceNotCreated")<{
   resourceName: string;
   projectId: string;
-}> {}
+}> {
+  override get message(): string {
+    return `Railway did not return a service named "${this.resourceName}" in project ${this.projectId} after creating it.`;
+  }
+}
 
 export class ServiceProjectRequired extends Data.TaggedError("Railway.ServiceProjectRequired")<{
   message: string;
 }> {}
 
+/**
+ * A Service deploy ended without running: Railway reported it `FAILED`,
+ * `CRASHED`, `REMOVED` or `SKIPPED`. Railway skips a deployment when Wait for CI
+ * sees a GitHub Actions workflow fail or not finish within two hours.
+ */
 export class ServiceDeployFailed extends Data.TaggedError("Railway.ServiceDeployFailed")<{
   serviceId: string;
   status: string;
@@ -150,62 +204,78 @@ export class ServiceDeployFailed extends Data.TaggedError("Railway.ServiceDeploy
   }
 }
 
-class ServicePending extends Data.TaggedError("Railway.ServicePending")<{
+/**
+ * A Service deployment is waiting for approval (`NEEDS_APPROVAL`). Approve it in
+ * the Railway dashboard; Alchemy never approves it.
+ */
+export class ServiceDeployAwaitingApproval extends Data.TaggedError(
+  "Railway.ServiceDeployAwaitingApproval",
+)<{
+  /** The Railway service the deployment belongs to. */
   serviceId: string;
-  status: string;
+  /** The deployment that awaits approval. */
+  deploymentId: string | undefined;
 }> {
   override get message() {
+    return `Railway deployment ${this.deploymentId ?? "(unknown)"} of service ${this.serviceId} awaits approval.`;
+  }
+}
+
+/**
+ * `preDeploy.timeoutSeconds` is not a whole number from 1 to 3600. Nothing was
+ * changed on Railway.
+ */
+export class ServicePreDeployTimeoutInvalid extends Data.TaggedError(
+  "Railway.ServicePreDeployTimeoutInvalid",
+)<{
+  /** The value given. */
+  timeoutSeconds: number;
+}> {
+  override get message() {
+    return `preDeploy.timeoutSeconds must be a whole number from 1 to 3600, got ${this.timeoutSeconds}.`;
+  }
+}
+
+/**
+ * Railway has not created an instance of the service in the target
+ * environment yet.
+ */
+export class ServicePending extends Data.TaggedError("Railway.ServicePending")<{
+  /** The Railway service whose instance is missing. */
+  serviceId: string;
+  /** The last observed state (for example `"creating"`). */
+  status: string;
+}> {
+  override get message(): string {
     return `Railway has no instance of service ${this.serviceId} in this environment yet (${this.status})`;
   }
 }
 
-class ServiceDeployPending extends Data.TaggedError("Railway.ServiceDeployPending")<{
+/**
+ * A Service deploy did not settle in time. The deployment keeps running on
+ * Railway.
+ */
+export class ServiceDeployPending extends Data.TaggedError("Railway.ServiceDeployPending")<{
+  /** The Railway service the deployment belongs to. */
   serviceId: string;
+  /** The last status Railway reported (e.g. `BUILDING`, `DEPLOYING`). */
   status: string;
+  /** The deployment the wait was on, when Railway had reported one. */
+  deploymentId: string | undefined;
 }> {
   override get message() {
-    return `deployment still ${this.status}`;
+    return this.deploymentId !== undefined
+      ? `deployment ${this.deploymentId} still ${this.status}`
+      : `deployment still ${this.status}`;
   }
 }
-
-const projectIdOf = (value: unknown): string | undefined => {
-  if (value === null || typeof value !== "object") return undefined;
-  const rec = value as { projectId?: unknown };
-  return typeof rec.projectId === "string" && rec.projectId.length > 0 ? rec.projectId : undefined;
-};
-
-const environmentIdOf = (value: unknown): string | undefined => {
-  if (value === null || typeof value !== "object") return undefined;
-  const rec = value as { environmentId?: unknown };
-  return typeof rec.environmentId === "string" && rec.environmentId.length > 0
-    ? rec.environmentId
-    : undefined;
-};
-
-const isGoneService = (service: CloudService | undefined) =>
-  service === undefined || service.deletedAt != null;
 
 const isGoneInstance = (instance: ServiceInstanceResponse | undefined) =>
   instance === undefined || instance.deletedAt != null;
 
-const resolveName = (id: string, name: string | undefined, existing?: string) =>
-  Effect.gen(function* () {
-    if (name !== undefined) return name;
-    if (existing !== undefined) return existing;
-    return yield* createRailwayName(id);
-  });
-
-const readService = Query.fn((id: string) => serviceFields(Railway.service({ id })));
-
 const readInstance = Query.fn((environmentId: string, serviceId: string) =>
   instanceFields(Railway.serviceInstance({ environmentId, serviceId })),
 );
-
-const getById = (serviceId: string) =>
-  readService(serviceId).pipe(
-    Effect.map((service) => (isGoneService(service) ? undefined : service)),
-    Effect.catchTag("RailwayNotFound", () => Effect.undefined),
-  );
 
 const getInstance = (environmentId: string, serviceId: string) =>
   readInstance(environmentId, serviceId).pipe(
@@ -213,30 +283,21 @@ const getInstance = (environmentId: string, serviceId: string) =>
     Effect.catchTag("RailwayNotFound", () => Effect.undefined),
   );
 
-const listProjectServices = (projectId: string) =>
-  projectServices(projectId, serviceFields).pipe(
-    Effect.map((services) => services.filter((node) => !isGoneService(node))),
-    Effect.catchTag("RailwayNotFound", () => Effect.succeed([] as CloudService[])),
-  );
-
 const findByName = (projectId: string, name: string) =>
-  listProjectServices(projectId).pipe(
+  listLiveProjectServices(projectId).pipe(
     Effect.map((services) => services.find((service) => service.name === name)),
   );
 
-const sameImage = (observed: string | null | undefined, desired: string) => {
-  if (observed == null || observed.length === 0) return false;
-  if (observed === desired) return true;
-  if (observed === `${desired}:latest` || desired === `${observed}:latest`) {
-    return true;
-  }
-  return observed.endsWith(`/${desired}`) || observed.endsWith(`/${desired}:latest`);
-};
+const readServiceWithProject = Query.fn((id: string) => {
+  const service = Railway.service({ id });
+  return { ...serviceFields(service), projectId: service.projectId };
+});
 
-const deployReady = (status: string | undefined) => status === "SUCCESS" || status === "SLEEPING";
-
-const deployFailed = (status: string | undefined) =>
-  status === "FAILED" || status === "CRASHED" || status === "REMOVED";
+const findById = (serviceId: string) =>
+  readServiceWithProject(serviceId).pipe(
+    Effect.map((service) => (isGoneService(service) ? undefined : service)),
+    Effect.catchTag("RailwayNotFound", () => Effect.undefined),
+  );
 
 const undef = <T>(value: T | null | undefined): T | undefined =>
   value == null ? undefined : value;
@@ -275,16 +336,15 @@ const instanceSettingsDelta = (input: {
   instance: ServiceInstanceResponse | undefined;
   sourceImage: string | undefined;
   sourceRepo: string | undefined;
-  registryCredentials: { username: string; password: Redacted.Redacted<string> } | undefined;
   props: {
     rootDirectory?: string;
     buildCommand?: string;
-    preDeploy?: { command: string | null };
+    preDeploy?: { command: string | null; timeoutSeconds?: number | null };
     startCommand?: string | null;
     healthcheckPath?: string | null;
-    healthcheck?: string;
-    healthcheckTimeout?: number;
-    cronSchedule?: string;
+    healthcheck?: string | null;
+    healthcheckTimeout?: number | null;
+    cronSchedule?: string | null;
     restartPolicyType?: RestartPolicyType;
     restartPolicyMaxRetries?: number;
     drainingSeconds?: number;
@@ -312,11 +372,6 @@ const instanceSettingsDelta = (input: {
     changed = true;
   }
 
-  if (input.registryCredentials !== undefined) {
-    delta.registryCredentials = input.registryCredentials;
-    changed = true;
-  }
-
   // Placement is `deploy.multiRegionConfig`, not ServiceInstance.region.
   // Writing `region` here leaves the workspace default in place.
   changed =
@@ -335,26 +390,34 @@ const instanceSettingsDelta = (input: {
     delta.preDeployCommand = preDeployCommand === null ? [] : [preDeployCommand];
     changed = true;
   }
+  const preDeployTimeout = input.props.preDeploy?.timeoutSeconds;
+  if (
+    preDeployTimeout !== undefined &&
+    undef(instance?.preDeployTimeoutSeconds) !== undef(preDeployTimeout)
+  ) {
+    delta.preDeployTimeoutSeconds = preDeployTimeout;
+    changed = true;
+  }
   const startCommand = input.props.startCommand;
   if (startCommand !== undefined && !sameStartCommand(instance?.startCommand, startCommand)) {
     // Railway treats a `null` start command as no change; `""` clears it.
     delta.startCommand = startCommand === null ? "" : startCommand;
     changed = true;
   }
-  if (input.props.healthcheckPath === null) {
-    // Railway treats a `null` path as no change; `""` turns the check off.
-    if (undef(instance?.healthcheckPath) !== undefined) {
+  const healthcheckPath =
+    input.props.healthcheckPath !== undefined
+      ? input.props.healthcheckPath
+      : input.props.healthcheck;
+  if (healthcheckPath === null) {
+    // Railway ignores a null healthcheckPath; an empty one clears it.
+    if (undef(instance?.healthcheckPath) !== undefined && instance?.healthcheckPath !== "") {
       delta.healthcheckPath = "";
       changed = true;
     }
   } else {
     changed =
-      assignIfChanged(
-        delta,
-        "healthcheckPath",
-        input.props.healthcheckPath ?? input.props.healthcheck,
-        instance?.healthcheckPath,
-      ) || changed;
+      assignIfChanged(delta, "healthcheckPath", healthcheckPath, instance?.healthcheckPath) ||
+      changed;
   }
   changed =
     assignIfChanged(
@@ -417,17 +480,17 @@ const instanceSettingsDelta = (input: {
   }
 
   // `serviceInstanceUpdate` defaults `numReplicas` to 1 when omitted.
-  // Pass through the observed count so a dashboard/CLI scale is not
-  // reset on an unrelated settings update.
-  if (changed && instance?.numReplicas != null) {
-    delta.numReplicas = instance.numReplicas;
+  // Pass the observed count so a dashboard scale is not reset.
+  const numReplicas = instance?.numReplicas;
+  if (changed && numReplicas != null) {
+    delta.numReplicas = numReplicas;
   }
 
   return changed ? delta : undefined;
 };
 
 const listDeploymentTriggers = (projectId: string, environmentId: string, serviceId: string) =>
-  Query.items(
+  collect(
     Railway.deploymentTriggers({ projectId, environmentId, serviceId, first: 50 }).pipe(
       Query.map((trigger) => ({
         id: trigger.id,
@@ -436,9 +499,6 @@ const listDeploymentTriggers = (projectId: string, environmentId: string, servic
         provider: trigger.provider,
       })),
     ),
-  ).pipe(
-    Stream.runCollect,
-    Effect.map((triggers) => Array.from(triggers)),
   );
 
 const deploymentTriggerCreate = Query.fn((input: DeploymentTriggerCreateInput) => ({
@@ -451,7 +511,9 @@ const deploymentTriggerUpdate = Query.fn(
   }),
 );
 
-const deploymentTriggerDelete = Query.fn((id: string) => Railway.deploymentTriggerDelete({ id }));
+const deploymentTriggerDelete = retryDeleteOnShortRateLimit(
+  Query.fn((id: string) => Railway.deploymentTriggerDelete({ id })),
+);
 
 class DeploymentTriggerPending extends Data.TaggedError("Railway.DeploymentTriggerPending")<{
   serviceId: string;
@@ -551,24 +613,33 @@ const syncAutoUpdates = Effect.fn(function* (input: {
   serviceId: string;
   enabled: boolean | undefined;
 }) {
-  if (input.enabled === undefined) return;
+  if (input.enabled === undefined) return false;
   const status = yield* autoDeployStatus({
     environmentId: input.environmentId,
     projectId: input.projectId,
     serviceId: input.serviceId,
   });
-  if (status.enabled === input.enabled) return;
+  if (status.enabled === input.enabled) return false;
   yield* autoDeployUpdate({
     enabled: input.enabled,
     environmentId: input.environmentId,
     projectId: input.projectId,
     serviceId: input.serviceId,
   });
+  return true;
 });
 
 /** Polls every 2 seconds, `times` more times, for the service's instance in the environment. */
 const awaitInstance = (environmentId: string, serviceId: string, times: number) =>
   getInstance(environmentId, serviceId).pipe(
+    // Railway has answered "Not Authorized" for an instance it was still
+    // creating, one read after "not found"; a lasting refusal still surfaces
+    // from the read after the last retry.
+    Effect.catchTag("RailwayForbidden", () =>
+      Effect.logWarning(
+        `Railway: service ${serviceId} in environment ${environmentId} answered Not Authorized while its instance is created; reading it again`,
+      ).pipe(Effect.as(undefined)),
+    ),
     Effect.flatMap((instance) => {
       if (instance === undefined) {
         return Effect.fail(new ServicePending({ serviceId, status: "creating" }));
@@ -582,68 +653,27 @@ const awaitInstance = (environmentId: string, serviceId: string, times: number) 
     }),
   );
 
-// serviceCreate fans the instance out to each environment asynchronously;
+// serviceCreate creates the instance in environmentId asynchronously;
 // wait a bounded interval for it to appear.
 const waitForInstance = (environmentId: string, serviceId: string) =>
   awaitInstance(environmentId, serviceId, 10).pipe(
     Effect.catchTag("Railway.ServicePending", () => getInstance(environmentId, serviceId)),
   );
 
-const deploymentLogs = Query.fn((deploymentId: string) =>
-  Railway.deploymentLogs({ deploymentId, limit: 80 }).pipe(
-    Query.map((row) => ({ message: row.message, severity: row.severity })),
-  ),
-);
-
-const fetchDeployLogs = (deploymentId: string | undefined) =>
-  deploymentId === undefined || deploymentId.length === 0
-    ? Effect.succeed("")
-    : deploymentLogs(deploymentId).pipe(
-        Effect.map((rows) =>
-          rows
-            .map((row) => (row.severity != null ? `[${row.severity}] ${row.message}` : row.message))
-            .join("\n"),
-        ),
-        Effect.orElseSucceed(() => ""),
-      );
-
-// Railway builds routinely take 60–90s, exceed 90s when its build queue is
-// busy, and a compiled image (a Rust crate) or a slow health check takes
-// minutes. Giving up early fails a deploy Railway then finishes, and the next
-// run redeploys it. Allow up to 10 minutes, bounding both the retry count and
-// time spent in API requests.
-const DEPLOY_WAIT = { times: 60, spaced: "10 seconds", budget: "10 minutes" } as const;
-const waitForDeployment = (environmentId: string, serviceId: string) =>
-  Effect.gen(function* () {
-    const instance = yield* getInstance(environmentId, serviceId);
-    const latest = instance?.latestDeployment;
-    const status = latest?.status;
-    if (status !== undefined && deployFailed(status)) {
-      const logs = yield* fetchDeployLogs(latest?.id);
-      return yield* new ServiceDeployFailed({ serviceId, status, deploymentId: latest?.id, logs });
-    }
-    if (instance !== undefined && deployReady(status)) {
-      return instance;
-    }
-    return yield* new ServiceDeployPending({ serviceId, status: status ?? "pending" });
-  }).pipe(
-    Effect.retry({
-      while: (e) => e._tag === "Railway.ServiceDeployPending",
-      times: DEPLOY_WAIT.times,
-      schedule: Schedule.spaced(DEPLOY_WAIT.spaced),
-    }),
-    Effect.timeoutOrElse({
-      duration: DEPLOY_WAIT.budget,
-      orElse: () => Effect.fail(new ServiceDeployPending({ serviceId, status: "pending" })),
-    }),
-  );
-
-type DeployRef = { id: string; status: string | undefined };
+type DeployRef = {
+  id: string;
+  status: string | undefined;
+  instances: ReadonlyArray<{ status: string }>;
+};
 
 const asDeployRef = (
-  row: { id: string; status?: string | null } | undefined,
+  row:
+    | { id: string; status?: string | null; instances?: ReadonlyArray<{ status: string }> }
+    | undefined,
 ): DeployRef | undefined =>
-  row === undefined ? undefined : { id: row.id, status: row.status ?? undefined };
+  row === undefined
+    ? undefined
+    : { id: row.id, status: row.status ?? undefined, instances: row.instances ?? [] };
 
 const matchUploadedDeployment = (
   instance: ServiceInstanceResponse | undefined,
@@ -656,193 +686,257 @@ const matchUploadedDeployment = (
   );
 };
 
-const listUploadedDeployment = (input: {
+type UploadedDeploymentInput = {
   deploymentId: string;
   serviceId: string;
   environmentId: string;
-}) =>
+};
+
+const findUploadedDeployment = (input: UploadedDeploymentInput) =>
   Query.items(
     Railway.deployments({
       first: 10,
       input: { serviceId: input.serviceId, environmentId: input.environmentId },
-    }).pipe(Query.map((deployment) => ({ id: deployment.id, status: deployment.status }))),
+    }).pipe(Query.map(deploymentFields)),
   ).pipe(
+    Stream.take(10),
     Stream.filter((row) => row.id === input.deploymentId),
     Stream.take(1),
     Stream.runCollect,
     Effect.map((chunk) => Array.from(chunk)[0]),
-    Effect.timeoutOrElse({ duration: "8 seconds", orElse: () => Effect.undefined }),
-    Effect.catchTag("RailwayNotFound", () => Effect.undefined),
   );
 
-const waitForDeploymentById = (input: {
+const readRecentDeploymentStatuses = (environmentId: string, serviceId: string) =>
+  Query.items(
+    Railway.deployments({
+      first: 5,
+      input: { serviceId, environmentId },
+    }).pipe(Query.map((row) => ({ id: row.id, status: row.status }))),
+  ).pipe(
+    Stream.take(5),
+    Stream.runCollect,
+    Effect.map((chunk) => Array.from(chunk)),
+    Effect.catchTag("RailwayNotFound", () =>
+      Effect.succeed([] as ReadonlyArray<{ id: string; status: string | null | undefined }>),
+    ),
+  );
+
+const isTerminalDeploymentStatus = (status: string | null | undefined) =>
+  status != null && (deployReady(status) || deployFailed(status) || deployAwaitingApproval(status));
+
+// A region move on a service with a mounted volume fails if any deployment of
+// the service is still deploying or removing (old containers stay REMOVING for
+// ~20-25s after a mount deploy hits SUCCESS). Wait for recent deployments to
+// settle before committing the region change.
+const waitForDeploymentsSettled = (environmentId: string, serviceId: string) =>
+  readRecentDeploymentStatuses(environmentId, serviceId).pipe(
+    Effect.repeat({
+      schedule: Schedule.spaced("2 seconds"),
+      until: (rows) => rows.every((row) => isTerminalDeploymentStatus(row.status)),
+      times: 30,
+    }),
+    Effect.flatMap((rows) => {
+      const active = rows.find((row) => !isTerminalDeploymentStatus(row.status));
+      return active === undefined
+        ? Effect.void
+        : Effect.fail(
+            new ServiceDeployPending({
+              serviceId,
+              status: active.status ?? "pending",
+              deploymentId: active.id,
+            }),
+          );
+    }),
+  );
+
+const DEPLOY_MIN_BUDGET_SECONDS = 600;
+
+const DEPLOY_BUILD_SECONDS = 240;
+
+const DEFAULT_HEALTHCHECK_TIMEOUT_SECONDS = 300;
+
+type DeployBudgetTarget = {
+  readonly healthcheckPath?: string | null;
+  readonly healthcheckTimeout?: number | null;
+};
+
+const deployBudgetSeconds = (instance: DeployBudgetTarget | undefined) =>
+  Math.max(
+    DEPLOY_MIN_BUDGET_SECONDS,
+    DEPLOY_BUILD_SECONDS +
+      (instance?.healthcheckPath
+        ? (instance.healthcheckTimeout ?? DEFAULT_HEALTHCHECK_TIMEOUT_SECONDS)
+        : 0),
+  );
+
+type DeploymentWaitInput = {
   deploymentId: string;
   serviceId: string;
   environmentId: string;
-}) =>
+  /**
+   * False for an upload: a newer deployment of the service's source would not
+   * carry the uploaded code.
+   */
+  follow: boolean;
+};
+
+const waitForDeploymentById = (
+  input: DeploymentWaitInput & { observed: DeployBudgetTarget | undefined },
+) => pollDeployment(input, deployBudgetSeconds(input.observed));
+
+// Poll the instance: distilled's `deployment(id)` query 404s or times out for
+// `/up` ids.
+const observeDeployment = (input: DeploymentWaitInput) =>
   Effect.gen(function* () {
-    // Poll the instance, not `deployment(id)`. Distilled's deployment
-    // query is a huge nested selection that 404s/times out for /up ids;
-    // `serviceInstance.latestDeployment` is the same record the rest of
-    // reconcile already uses. The placeholder `hashicorp/http-echo`
-    // deploy often FAILED (wrong port / no `/health`) before `railway up`
-    // replaces it — do not inherit that FAILED onto this wait.
     const instance = yield* getInstance(input.environmentId, input.serviceId);
-    const match =
-      matchUploadedDeployment(instance, input.deploymentId) ??
-      asDeployRef(yield* listUploadedDeployment(input));
-    if (match === undefined) {
-      return yield* new ServiceDeployPending({ serviceId: input.serviceId, status: "pending" });
-    }
-    const status = match.status;
+    const watched = yield* watchDeployment({
+      resource: "Railway.Service",
+      environmentId: input.environmentId,
+      serviceId: input.serviceId,
+      deploymentId: input.deploymentId,
+      latest: instance?.latestDeployment,
+      follow: input.follow,
+      own: matchUploadedDeployment(instance, input.deploymentId),
+    });
+    return { instance, watched };
+  });
+
+// One observation of the deployment: ready, failed, awaiting approval, or
+// pending with `pendingStatus` when Railway reports no status.
+const checkDeployment = (input: DeploymentWaitInput, pendingStatus: string) =>
+  Effect.gen(function* () {
+    const { instance, watched } = yield* observeDeployment(input);
+    const status = watched.status;
     if (status !== undefined && deployFailed(status)) {
-      const logs = yield* fetchDeployLogs(match.id);
+      const logs = yield* fetchDeployLogs(watched.id);
       return yield* new ServiceDeployFailed({
         serviceId: input.serviceId,
         status,
-        deploymentId: match.id,
+        deploymentId: watched.id,
         logs,
       });
     }
+    if (deployAwaitingApproval(status)) {
+      return yield* new ServiceDeployAwaitingApproval({
+        serviceId: input.serviceId,
+        deploymentId: watched.id,
+      });
+    }
     if (instance !== undefined && deployReady(status)) {
-      return instance;
+      return { instance, deploymentId: watched.id ?? input.deploymentId };
     }
     return yield* new ServiceDeployPending({
       serviceId: input.serviceId,
-      status: status ?? "pending",
+      status: status ?? pendingStatus,
+      deploymentId: watched.id ?? input.deploymentId,
     });
-  }).pipe(
+  });
+
+const deploymentPollSchedule = Schedule.min([
+  Schedule.exponential("2 seconds", 1.5),
+  Schedule.spaced("6 seconds"),
+]);
+
+const pollDeployment = (input: DeploymentWaitInput, budgetSeconds: number) =>
+  checkDeployment(input, "pending").pipe(
     Effect.retry({
       while: (e) => e._tag === "Railway.ServiceDeployPending",
-      times: DEPLOY_WAIT.times,
-      schedule: Schedule.spaced(DEPLOY_WAIT.spaced),
+      times: Math.ceil(budgetSeconds / 5) + 4,
+      schedule: deploymentPollSchedule,
     }),
     // Surface the budget as a pending deploy so the final check below still
     // reports a ready instance, or a failed deploy with its logs.
     Effect.timeoutOrElse({
-      duration: DEPLOY_WAIT.budget,
+      duration: Duration.seconds(budgetSeconds),
       orElse: () =>
-        Effect.fail(new ServiceDeployPending({ serviceId: input.serviceId, status: "pending" })),
+        Effect.fail(
+          new ServiceDeployPending({
+            serviceId: input.serviceId,
+            status: "pending",
+            deploymentId: input.deploymentId,
+          }),
+        ),
     }),
     Effect.catchTag("Railway.ServiceDeployPending", (pending) =>
-      Effect.gen(function* () {
-        const instance = yield* getInstance(input.environmentId, input.serviceId);
-        const match =
-          matchUploadedDeployment(instance, input.deploymentId) ??
-          asDeployRef(yield* listUploadedDeployment(input));
-        const status = match?.status;
-        if (match !== undefined && status !== undefined && deployFailed(status)) {
-          const logs = yield* fetchDeployLogs(match.id);
-          return yield* new ServiceDeployFailed({
-            serviceId: input.serviceId,
-            status,
-            deploymentId: match.id,
-            logs,
-          });
-        }
-        if (instance !== undefined && deployReady(status)) {
-          return instance;
-        }
-        return yield* new ServiceDeployPending({
-          serviceId: input.serviceId,
-          status: status ?? pending.status,
-        });
-      }).pipe(Effect.timeoutOrElse({ duration: "10 seconds", orElse: () => Effect.fail(pending) })),
+      checkDeployment(input, pending.status).pipe(
+        Effect.timeoutOrElse({ duration: "10 seconds", orElse: () => Effect.fail(pending) }),
+      ),
     ),
   );
 
-const variableUpsert = Query.fn((input: VariableUpsertInput) => Railway.variableUpsert({ input }));
+// Under restart `NEVER`, a crashed container deploy stays `SUCCESS` while its
+// instance reads `CRASHED`, and a VM deploy can flip from `SUCCESS` to `CRASHED`.
+const CRASH_WINDOW_READS = 3;
+const CRASH_WINDOW_SPACING = "5 seconds";
 
-const readVariables = Query.fn(
-  (args: { projectId: string; environmentId: string; serviceId: string; unrendered: boolean }) =>
-    Railway.variables(args),
-);
+const hasCrashedDeployment = (deployment: DeployRef | undefined): deployment is DeployRef =>
+  deployment !== undefined &&
+  (deployment.status === "CRASHED" ||
+    deployment.status === "FAILED" ||
+    deployment.instances.some((row) => row.status === "CRASHED"));
 
-const upsertVariable = (input: {
-  projectId: string;
-  environmentId: string;
+const failIfInstanceCrashed = (input: {
+  instance: ServiceInstanceResponse | undefined;
+  deploymentId: string | undefined;
   serviceId: string;
-  name: string;
-  value: string;
+  environmentId: string;
+  restartPolicyType: RestartPolicyType | undefined;
 }) =>
-  variableUpsert({
-    projectId: input.projectId,
-    environmentId: input.environmentId,
-    serviceId: input.serviceId,
-    name: input.name,
-    value: Redacted.make(input.value),
-    skipDeploys: true,
-  });
-
-const asVariableMap = (variables: unknown): Record<string, string> => {
-  // distilled marks the variables map sensitive, so it arrives as Redacted.
-  const value = Redacted.isRedacted(variables) ? Redacted.value(variables) : variables;
-  if (value === null || typeof value !== "object" || Array.isArray(value)) {
-    return {};
-  }
-  const out: Record<string, string> = {};
-  for (const [key, item] of Object.entries(value)) {
-    if (typeof item === "string") {
-      out[key] = item;
+  Effect.gen(function* () {
+    const deploymentId = input.deploymentId;
+    const policy = input.instance?.restartPolicyType ?? input.restartPolicyType;
+    if (
+      deploymentId === undefined ||
+      policy !== "NEVER" ||
+      (input.instance?.cronSchedule ?? undefined) !== undefined
+    ) {
+      return;
     }
-  }
-  return out;
-};
-
-const listVariableMap = (projectId: string, environmentId: string, serviceId: string) =>
-  readVariables({ projectId, environmentId, serviceId, unrendered: true }).pipe(
-    Effect.map(asVariableMap),
-    Effect.catchTag("RailwayNotFound", () => Effect.succeed({} as Record<string, string>)),
-  );
-
-const syncEnv = Effect.fn(function* (input: {
-  projectId: string;
-  environmentId: string;
-  serviceId: string;
-  desired: Record<string, string>;
-}) {
-  if (Object.keys(input.desired).length === 0) return false;
-  const observed = yield* listVariableMap(input.projectId, input.environmentId, input.serviceId);
-  let changed = false;
-  for (const [name, value] of Object.entries(input.desired)) {
-    if (observed[name] !== value) {
-      yield* upsertVariable({
-        projectId: input.projectId,
-        environmentId: input.environmentId,
+    const readDeployment = Effect.gen(function* () {
+      const instance = yield* getInstance(input.environmentId, input.serviceId);
+      const matched = matchUploadedDeployment(instance, deploymentId);
+      if (matched !== undefined) return matched;
+      // A list that times out would read as no crash, so it fails instead.
+      const uploaded = yield* findUploadedDeployment({
+        deploymentId,
         serviceId: input.serviceId,
-        name,
-        value,
-      });
-      changed = true;
-    }
-  }
-  return changed;
-});
-
-const syncMounts = Effect.fn(function* (input: {
-  environmentId: string;
-  projectId: string;
-  serviceId: string;
-  mounts: MountSpec[];
-}) {
-  for (const mount of input.mounts) {
-    yield* attachVolumeToService({
-      environmentId: input.environmentId,
-      projectId: input.projectId,
-      serviceId: input.serviceId,
-      volumeId: mount.volumeId,
-      mountPath: mount.path,
+        environmentId: input.environmentId,
+      }).pipe(
+        Effect.timeoutOrElse({
+          duration: "8 seconds",
+          orElse: () =>
+            Effect.fail(
+              new DeploymentListTimedOut({
+                serviceId: input.serviceId,
+                environmentId: input.environmentId,
+              }),
+            ),
+        }),
+        Effect.catchTag("RailwayNotFound", () => Effect.undefined),
+      );
+      return asDeployRef(uploaded);
     });
-  }
-});
-
-const serviceCreate = Query.fn((input: ServiceCreateInput) =>
-  serviceFields(Railway.serviceCreate({ input })),
-);
-
-const serviceUpdate = Query.fn((id: string, name: string) =>
-  serviceFields(Railway.serviceUpdate({ id, input: { name } })),
-);
+    const crashed = yield* readDeployment.pipe(
+      Effect.repeat({
+        schedule: Schedule.spaced(CRASH_WINDOW_SPACING),
+        until: hasCrashedDeployment,
+        times: CRASH_WINDOW_READS,
+      }),
+    );
+    if (!hasCrashedDeployment(crashed)) return;
+    const status =
+      crashed.status === "CRASHED" || crashed.status === "FAILED" ? crashed.status : "CRASHED";
+    const logs = yield* fetchDeployLogs(deploymentId);
+    return yield* new ServiceDeployFailed({
+      serviceId: input.serviceId,
+      status,
+      deploymentId,
+      logs: [
+        `instance of deployment ${deploymentId} crashed (restart policy NEVER)`,
+        ...(logs.length > 0 ? [logs] : []),
+      ].join("\n"),
+    });
+  });
 
 const serviceDisconnect = Query.fn((id: string) => ({ id: Railway.serviceDisconnect({ id }).id }));
 
@@ -851,40 +945,73 @@ const serviceInstanceUpdate = Query.fn(
     Railway.serviceInstanceUpdate(args),
 );
 
-const serviceInstanceDeploy = Query.fn((environmentId: string, serviceId: string) =>
-  Railway.serviceInstanceDeployV2({ environmentId, serviceId }),
+const serviceInstanceDeployLatestCommit = Query.fn((environmentId: string, serviceId: string) =>
+  Railway.serviceInstanceDeploy({ environmentId, serviceId, latestCommit: true }),
 );
 
-// Railway does not fan an existing service out to other environments, so a
-// Service attaching to one in a new environment adds its instance through
-// the environment config, as Railway's own IaC does.
 const ensureInstance = (input: {
   environmentId: string;
   serviceId: string;
-  source: { image: string } | { repo: string };
+  source?: { image: string } | { repo: string };
 }) =>
   Effect.gen(function* () {
     const existing = yield* getInstance(input.environmentId, input.serviceId);
     if (existing !== undefined) return existing;
-    yield* withEnvironmentConfigLock(
-      input.environmentId,
-      environmentPatchCommit({
-        environmentId: input.environmentId,
-        commitMessage: "Add service instance",
-        patch: { services: { [input.serviceId]: { source: input.source } } },
-      }),
-    );
+    yield* addServiceInstance(input);
     // A new environment materializes every added instance at once, which can
     // take minutes; without the instance, later calls fail far from the cause.
-    return yield* awaitInstance(input.environmentId, input.serviceId, 40);
+    return yield* awaitInstance(input.environmentId, input.serviceId, 40).pipe(
+      Effect.catchTag("Railway.ServicePending", (pending) =>
+        getInstance(input.environmentId, input.serviceId).pipe(
+          Effect.flatMap((instance) =>
+            instance !== undefined ? Effect.succeed(instance) : Effect.fail(pending),
+          ),
+        ),
+      ),
+    );
   });
 
-// Railway keeps one service per project with an instance per environment.
-// Scoping by `environmentId` removes only that instance; Railway drops the
-// service once no instances remain. Omitting it deletes every environment.
-const serviceDelete = Query.fn((id: string, environmentId: string | undefined) =>
-  Railway.serviceDelete({ id, environmentId }),
-);
+const sortImageUpdatesSchedule = (
+  observed: ObservedImageUpdates | undefined,
+): ObservedImageUpdates | undefined =>
+  observed?.schedule == null
+    ? observed
+    : {
+        ...observed,
+        schedule: [...observed.schedule].sort(
+          (a, b) => a.day - b.day || a.startHour - b.startHour || a.endHour - b.endHour,
+        ),
+      };
+
+const decodeServiceConfigAttrs = Effect.fn(function* (input: {
+  config: EnvironmentConfig | undefined;
+  serviceId: string;
+  hasRepo: boolean;
+}) {
+  if (input.config === undefined) {
+    return {
+      limits: undefined,
+      ipv6Egress: undefined,
+      imageUpdates: undefined,
+      waitForChecks: undefined,
+    };
+  }
+  const limits = serviceLimitsOf(input.config, input.serviceId);
+  const rawIpv6Egress = yield* serviceIpv6Egress(input.config, input.serviceId).pipe(
+    Effect.catchTag("SchemaError", () => Effect.succeedNone),
+  );
+  const ipv6Egress = Option.getOrUndefined(rawIpv6Egress);
+  const rawImageUpdates = yield* serviceImageUpdates(input.config, input.serviceId).pipe(
+    Effect.catchTag("SchemaError", () => Effect.succeed(undefined)),
+  );
+  const imageUpdates = sortImageUpdatesSchedule(rawImageUpdates);
+  const waitForChecks = input.hasRepo
+    ? yield* serviceCheckSuites(input.config, input.serviceId).pipe(
+        Effect.catchTag("SchemaError", () => Effect.succeed(undefined)),
+      )
+    : undefined;
+  return { limits, ipv6Egress, imageUpdates, waitForChecks };
+});
 
 const toAttrs = (input: {
   service: CloudService;
@@ -901,6 +1028,8 @@ const toAttrs = (input: {
   ipv6Egress: boolean | undefined;
   imageUpdates?: ObservedImageUpdates | undefined;
   waitForChecks?: boolean | undefined;
+  boundEnvKeys?: string[];
+  privateHost?: string;
 }): Service["Attributes"] => ({
   serviceId: input.service.id,
   name: input.service.name,
@@ -908,12 +1037,12 @@ const toAttrs = (input: {
   environmentId: input.environmentId,
   image: input.instance?.source?.image ?? undefined,
   repo: input.instance?.source?.repo ?? undefined,
-  healthcheckPath: input.instance?.healthcheckPath ?? undefined,
+  healthcheckPath: input.instance?.healthcheckPath || undefined,
   healthcheckTimeout: input.instance?.healthcheckTimeout ?? undefined,
   replicas: input.replicas ?? input.instance?.numReplicas ?? undefined,
   limits: input.limits,
   buildCommand: input.instance?.buildCommand ?? undefined,
-  startCommand: input.instance?.startCommand ?? undefined,
+  startCommand: input.instance?.startCommand || undefined,
   cronSchedule: input.instance?.cronSchedule ?? undefined,
   rootDirectory: input.instance?.rootDirectory ?? undefined,
   region: input.region,
@@ -923,10 +1052,11 @@ const toAttrs = (input: {
   port: input.port,
   url: input.domain?.url,
   domain: input.domain?.domain,
-  dnsName: `${input.service.name}.railway.internal`,
-  rpcToken: input.rpcToken,
+  dnsName: input.privateHost ?? `${input.service.name}.railway.internal`,
+  rpcToken: Redacted.make(input.rpcToken),
   domainId: input.domain?.id,
   deploymentId: input.instance?.latestDeployment?.id,
+  ...(input.boundEnvKeys !== undefined ? { boundEnvKeys: input.boundEnvKeys } : {}),
   code: { hash: input.codeHash },
 });
 
@@ -944,6 +1074,125 @@ export const ServiceProvider = () =>
         dotAlchemy,
       });
 
+      const read = ({
+        id,
+        olds,
+        output,
+        previous,
+      }: Parameters<NonNullable<Provider.ProviderService<Service>["read"]>>[0]) =>
+        Effect.gen(function* () {
+          const projectId =
+            output?.projectId ?? (olds !== undefined ? projectIdOf(olds.project) : undefined);
+          const environmentId =
+            output?.environmentId ??
+            (olds !== undefined
+              ? (environmentIdOf(olds.environment) ?? environmentIdOf(olds.project))
+              : undefined);
+          const name = yield* resolveName(id, olds?.name, output?.name);
+          const found =
+            output?.serviceId !== undefined && output.serviceId.length > 0
+              ? yield* getById(output.serviceId)
+              : projectId !== undefined
+                ? yield* findByName(projectId, name)
+                : undefined;
+          if (found === undefined) return undefined;
+          const resolvedProjectId = projectId ?? "";
+          const resolvedEnvId = environmentId ?? "";
+          if (
+            output === undefined &&
+            previous?.serviceId === found.id &&
+            previous.environmentId === resolvedEnvId
+          ) {
+            return undefined;
+          }
+          const instance =
+            resolvedEnvId.length > 0 ? yield* getInstance(resolvedEnvId, found.id) : undefined;
+          if (resolvedEnvId.length > 0 && instance === undefined) return undefined;
+          // A recorded domain id is the ownership boundary. Refresh an owned
+          // domain, or look up the hostname explicitly named in
+          // `publicDomain: { adopt }`, without claiming arbitrary domains.
+          const adoptDomain =
+            typeof olds?.publicDomain === "object" &&
+            olds.publicDomain !== null &&
+            typeof olds.publicDomain.adopt === "string"
+              ? olds.publicDomain.adopt
+              : undefined;
+          let domain: ServiceDomainRecord | undefined;
+          if (resolvedProjectId.length > 0 && resolvedEnvId.length > 0) {
+            if (output?.domainId !== undefined) {
+              domain = yield* findServiceDomainById({
+                projectId: resolvedProjectId,
+                environmentId: resolvedEnvId,
+                serviceId: found.id,
+                domainId: output.domainId,
+              });
+            } else if (adoptDomain !== undefined) {
+              domain = yield* findServiceDomainByHostname({
+                projectId: resolvedProjectId,
+                environmentId: resolvedEnvId,
+                serviceId: found.id,
+                domain: adoptDomain,
+              });
+            }
+          }
+          const placement =
+            resolvedEnvId.length > 0
+              ? yield* readServicePlacement({
+                  environmentId: resolvedEnvId,
+                  projectId: resolvedProjectId,
+                  serviceId: found.id,
+                  legacy: instance?.region,
+                  fallbackReplicas: instance?.numReplicas,
+                })
+              : undefined;
+          const configAttrs = yield* decodeServiceConfigAttrs({
+            config: placement?.config,
+            serviceId: found.id,
+            hasRepo: instance?.source?.repo != null,
+          });
+          const privateHost =
+            resolvedEnvId.length > 0
+              ? yield* observePrivateHost(resolvedEnvId, found.id, found.name, placement?.config, {
+                  known: placement !== undefined,
+                  projectId: resolvedProjectId,
+                })
+              : undefined;
+          const attrs = keepRecordedDeployment(
+            toAttrs({
+              service: found,
+              privateHost,
+              instance,
+              domain,
+              projectId: resolvedProjectId,
+              environmentId: resolvedEnvId,
+              port: output?.port ?? olds?.port,
+              codeHash: output?.code.hash ?? "",
+              rpcToken: plainEnvValue(output?.rpcToken) ?? "",
+              region: placement?.region,
+              replicas: placement?.replicas,
+              ...configAttrs,
+              boundEnvKeys: output?.boundEnvKeys,
+            }),
+            output,
+            instance?.latestDeployment?.status,
+            (instance?.activeDeployments ?? []).length > 0,
+          );
+          if (output?.serviceId !== undefined && output.serviceId.length > 0) {
+            // Keep only the recorded domainId so `publicDomain: false` and teardown can still find
+            // it while leaving `domain` and `url` undefined to report out-of-band domain deletion.
+            if (domain === undefined && output.domainId !== undefined) {
+              return {
+                ...attrs,
+                domainId: output.domainId,
+              };
+            }
+            return attrs;
+          }
+          return olds?.name === undefined && matchesAlchemyPhysicalName(found.name)
+            ? attrs
+            : Unowned(attrs);
+        });
+
       return Service.Provider.of({
         stables: ["serviceId", "projectId", "environmentId"],
         nuke: { dependsOn: ["Railway.Project"] },
@@ -953,15 +1202,42 @@ export const ServiceProvider = () =>
           // planning. The bundle hash covers their code; they must not prevent
           // code-only changes from reaching the hash comparison below.
           const news = stripEffects(desired);
-          if (news === undefined || !isResolved(news)) return undefined;
-          if (output === undefined) return undefined;
-          const nextProject = projectIdOf(news.project);
-          const projectChanged = nextProject !== undefined && nextProject !== output.projectId;
-          const nextEnv = environmentIdOf(news.environment);
-          const environmentChanged = nextEnv !== undefined && nextEnv !== output.environmentId;
-          if (projectChanged || environmentChanged) {
-            return { action: "replace" as const };
+          if (news === undefined || output === undefined) return undefined;
+          const preDeploy = "preDeploy" in news ? news.preDeploy : undefined;
+          if (preDeploy !== undefined && !Effect.isEffect(preDeploy) && isResolved(preDeploy)) {
+            const preDeployTimeout = preDeploy.timeoutSeconds;
+            if (
+              typeof preDeployTimeout === "number" &&
+              !(
+                Number.isInteger(preDeployTimeout) &&
+                preDeployTimeout >= 1 &&
+                preDeployTimeout <= 3600
+              )
+            ) {
+              return yield* new ServicePreDeployTimeoutInvalid({
+                timeoutSeconds: preDeployTimeout,
+              });
+            }
           }
+          // An unresolved environment or project id belongs to a resource this deploy
+          // creates or replaces, so this is a move.
+          if (placementChanged(news, output)) {
+            const project = "project" in news ? news.project : undefined;
+            const nextProject = projectIdOf(project);
+            const sameOrPendingProject =
+              nextProject === output.projectId ||
+              (nextProject === undefined && !Output.isResourceExpr(project));
+            const name = "name" in news ? news.name : undefined;
+            const sameOrPendingName =
+              name !== undefined && (!isResolved(name) || name === output.name);
+            return sameOrPendingProject && sameOrPendingName
+              ? { action: "replace" as const, deleteFirst: true }
+              : { action: "replace" as const };
+          }
+          if (output.rpcToken !== undefined && !Redacted.isRedacted(output.rpcToken)) {
+            return { action: "update" as const };
+          }
+          if (!isResolved(news)) return undefined;
           const source = yield* resolveRailwayServiceSource(news);
           if (source.mode === "main") {
             const hash = yield* hosted.hash({
@@ -986,143 +1262,171 @@ export const ServiceProvider = () =>
           return undefined;
         }),
 
-        read: Effect.fn(function* ({ id, olds, output }) {
-          const projectId =
-            output?.projectId ?? (olds !== undefined ? projectIdOf(olds.project) : undefined);
-          const environmentId =
-            output?.environmentId ??
-            (olds !== undefined
-              ? (environmentIdOf(olds.environment) ?? environmentIdOf(olds.project))
-              : undefined);
-          const name = yield* resolveName(id, olds?.name, output?.name);
-          const byId =
-            output?.serviceId !== undefined && output.serviceId.length > 0
-              ? yield* getById(output.serviceId)
-              : undefined;
-          const found =
-            byId ?? (projectId !== undefined ? yield* findByName(projectId, name) : undefined);
-          if (found === undefined) return undefined;
-          const resolvedProjectId = projectIdOf(found) ?? projectId ?? "";
-          const resolvedEnvId =
-            environmentId ?? environmentIdOf(olds?.project) ?? output?.environmentId ?? "";
-          const instance =
-            resolvedEnvId.length > 0 ? yield* getInstance(resolvedEnvId, found.id) : undefined;
-          // A recorded domain id is the ownership boundary. Refresh an owned
-          // domain, but do not claim a generated domain found during adoption.
-          const domain =
-            output?.domainId !== undefined &&
-            resolvedProjectId.length > 0 &&
-            resolvedEnvId.length > 0
-              ? yield* findServiceDomainById({
-                  projectId: resolvedProjectId,
-                  environmentId: resolvedEnvId,
-                  serviceId: found.id,
-                  domainId: output.domainId,
-                })
-              : undefined;
-          const placement =
-            resolvedEnvId.length > 0
-              ? yield* readServicePlacement({
-                  environmentId: resolvedEnvId,
-                  projectId: resolvedProjectId,
-                  serviceId: found.id,
-                  legacy: instance?.region,
-                })
-              : undefined;
-          const limits =
-            resolvedEnvId.length > 0
-              ? yield* readServiceLimits({
-                  environmentId: resolvedEnvId,
-                  projectId: resolvedProjectId,
-                  serviceId: found.id,
-                })
-              : undefined;
-          const ipv6Egress =
-            resolvedEnvId.length > 0
-              ? yield* readServiceIpv6Egress({
-                  environmentId: resolvedEnvId,
-                  projectId: resolvedProjectId,
-                  serviceId: found.id,
-                })
-              : undefined;
-          const imageUpdates = yield* readServiceImageUpdates({
-            environmentId: resolvedEnvId,
-            projectId: resolvedProjectId,
-            serviceId: found.id,
-          });
-          const waitForChecks = yield* readServiceCheckSuites({
-            environmentId: resolvedEnvId,
-            projectId: resolvedProjectId,
-            serviceId: found.id,
-          });
-          const attrs = toAttrs({
-            service: found,
-            instance,
-            domain,
-            projectId: resolvedProjectId,
-            environmentId: resolvedEnvId,
-            port: output?.port ?? olds?.port,
-            codeHash: output?.code.hash ?? "",
-            rpcToken: output?.rpcToken ?? "",
-            region: placement?.region,
-            replicas: placement?.replicas,
-            limits,
-            ipv6Egress,
-            imageUpdates,
-            waitForChecks,
-          });
-          if (output !== undefined) {
-            // Keep the recorded ownership id even if the live list lags.
-            // Wiping it makes `publicDomain: false` a no-op.
-            if (domain === undefined && output.domainId !== undefined) {
-              return {
-                ...attrs,
-                domainId: output.domainId,
-                domain: output.domain,
-                url: output.url,
-              };
-            }
-            return attrs;
+        read,
+
+        observe: Effect.fn(function* ({ id, fqn, news, instanceId, previous }) {
+          if (
+            !isResolved(news.project) ||
+            (news.environment !== undefined && !isResolved(news.environment)) ||
+            (news.name !== undefined && !isResolved(news.name))
+          ) {
+            return Unresolved;
           }
-          return matchesAlchemyPhysicalName(found.name) ? attrs : Unowned(attrs);
+          return yield* read({
+            id,
+            fqn,
+            olds: {
+              ...news,
+              port: news.port !== undefined && isResolved(news.port) ? news.port : undefined,
+            },
+            output: undefined,
+            instanceId,
+            previous,
+          });
         }),
 
-        list: Effect.fn(function* () {
-          const projects = yield* ownedProjects();
-          const rows = yield* Effect.forEach(projects, (project) =>
-            listProjectServices(project.projectId).pipe(
-              Effect.map((services) =>
-                services
-                  .filter((service) => matchesAlchemyPhysicalName(service.name))
-                  .map((service) =>
+        lookup: Effect.fn(
+          function* (props: ServiceLookup) {
+            const byId = "serviceId" in props ? yield* findById(props.serviceId) : undefined;
+            if (
+              props.projectId !== undefined &&
+              byId !== undefined &&
+              byId.projectId !== props.projectId
+            ) {
+              return undefined;
+            }
+            const projectId = "serviceId" in props ? byId?.projectId : props.projectId;
+            const found =
+              "serviceId" in props ? byId : yield* findByName(props.projectId, props.name);
+            if (found === undefined || projectId === undefined) return undefined;
+            const environmentId =
+              props.environmentId ?? (yield* lookupProjectById(projectId))?.environmentId;
+            if (environmentId === undefined || environmentId.length === 0) return undefined;
+            const instance = yield* getInstance(environmentId, found.id);
+            if (instance === undefined) return undefined;
+            const { config } = yield* readEnvironmentConfig({ id: environmentId, projectId });
+            const placement = summarizePlacement(
+              serviceRegionPlacement(config, found.id),
+              instance.region,
+              instance.numReplicas,
+            );
+            const listedDomains = yield* listServiceDomains(projectId, environmentId, found.id);
+            const first = listedDomains[0];
+            const domain: ServiceDomainRecord | undefined =
+              first === undefined
+                ? undefined
+                : {
+                    id: first.id,
+                    domain: first.domain,
+                    serviceId: first.serviceId,
+                    environmentId: first.environmentId,
+                    projectId: first.projectId ?? undefined,
+                    targetPort: first.targetPort ?? undefined,
+                    syncStatus: first.syncStatus,
+                    url: `https://${first.domain}`,
+                  };
+            const privateHost = yield* observePrivateHost(
+              environmentId,
+              found.id,
+              found.name,
+              config,
+              { known: true, projectId },
+            );
+            const configAttrs = yield* decodeServiceConfigAttrs({
+              config,
+              serviceId: found.id,
+              hasRepo: instance.source?.repo != null,
+            });
+            return toAttrs({
+              service: found,
+              privateHost,
+              instance,
+              domain,
+              projectId,
+              environmentId,
+              port: domain?.targetPort,
+              codeHash: "",
+              rpcToken: "",
+              region: placement.region,
+              replicas: placement.replicas,
+              ...configAttrs,
+            });
+          },
+          // Railway answers an id it doesn't know with Not Authorized, so that is a miss too.
+          Effect.catchTag("RailwayForbidden", () => Effect.undefined),
+        ),
+
+        list: () =>
+          listInOwnedProjects("service", ({ project, environmentIds, owns }) =>
+            Effect.gen(function* () {
+              const liveServices = yield* listLiveProjectServices(project.projectId);
+              const services = new Map(
+                liveServices
+                  .filter((service) => owns("service", service))
+                  .map((service) => [service.id, service]),
+              );
+              if (services.size === 0) return [];
+              const perEnvironment = yield* serviceInstancesIn(
+                project.projectId,
+                environmentIds,
+                (instance) => ({ ...instanceFields(instance), serviceId: instance.serviceId }),
+              );
+              const hasLiveInstance = new Set<string>();
+              const items = environmentIds.map((environmentId, index) =>
+                perEnvironment[index]!.flatMap((instance) => {
+                  if (isGoneInstance(instance)) return [];
+                  hasLiveInstance.add(instance.serviceId);
+                  const service = services.get(instance.serviceId);
+                  if (service === undefined || !owns("service", service, environmentId)) return [];
+                  return [
                     toAttrs({
                       service,
-                      instance: undefined,
+                      instance,
                       domain: undefined,
                       projectId: project.projectId,
-                      environmentId: project.environmentId,
+                      environmentId,
                       port: undefined,
                       codeHash: "",
                       rpcToken: "",
                       region: undefined,
                       ipv6Egress: undefined,
                     }),
-                  ),
-              ),
-            ),
-          );
-          return rows.flat();
-        }),
+                  ];
+                }),
+              );
+              const listed = items.flat();
+              const orphans = Array.from(services.values())
+                .filter((service) => !hasLiveInstance.has(service.id))
+                .map((service) =>
+                  toAttrs({
+                    service,
+                    instance: undefined,
+                    domain: undefined,
+                    projectId: project.projectId,
+                    environmentId: project.environmentId,
+                    port: undefined,
+                    codeHash: "",
+                    rpcToken: "",
+                    region: undefined,
+                    ipv6Egress: undefined,
+                  }),
+                );
+              return [...listed, ...orphans];
+            }),
+          ),
 
         // Circular Service↔Function RPC binds `dnsName` / `port` / `rpcToken`.
         // Those are knowable from the physical name and props; the cloud
         // service is created in reconcile (and re-synced in converge).
-        precreate: Effect.fn(function* ({ id, news }) {
+        precreate: Effect.fn(function* ({ id, news, bindings }) {
           const name = yield* resolveName(
             id,
             typeof news.name === "string" ? news.name : undefined,
           );
           const port = typeof news.port === "number" ? news.port : DEFAULT_PORT;
+          const bound = collectBindingState(bindings ?? []);
+          const dnsPrefix =
+            bound.privateEndpoint !== undefined ? (bound.privateEndpoint ?? name) : name;
           return {
             serviceId: "",
             name,
@@ -1145,15 +1449,15 @@ export const ServiceProvider = () =>
             port,
             url: undefined,
             domain: undefined,
-            dnsName: `${name}.railway.internal`,
-            rpcToken: plainEnvValue(news.rpcToken) ?? "",
+            dnsName: `${dnsPrefix}.railway.internal`,
+            rpcToken: Redacted.make(plainEnvValue(news.rpcToken) ?? ""),
             domainId: undefined,
             deploymentId: undefined,
             code: { hash: "" },
           } satisfies Service["Attributes"];
         }),
 
-        reconcile: Effect.fn(function* ({ id, news, olds, output, bindings, session }) {
+        reconcile: Effect.fn(function* ({ id, fqn, news, olds, output, bindings, session }) {
           const props = news;
           const projectId = projectIdOf(props.project) ?? output?.projectId;
           if (projectId === undefined) {
@@ -1170,6 +1474,17 @@ export const ServiceProvider = () =>
               message:
                 "Service requires a Railway environment (pass environment or a Project with environmentId)",
             });
+          }
+          const preDeployTimeout = props.preDeploy?.timeoutSeconds;
+          if (
+            typeof preDeployTimeout === "number" &&
+            !(
+              Number.isInteger(preDeployTimeout) &&
+              preDeployTimeout >= 1 &&
+              preDeployTimeout <= 3600
+            )
+          ) {
+            return yield* new ServicePreDeployTimeoutInvalid({ timeoutSeconds: preDeployTimeout });
           }
           const name = yield* resolveName(id, props.name, output?.name);
           const source = yield* resolveRailwayServiceSource(props);
@@ -1200,21 +1515,24 @@ export const ServiceProvider = () =>
           const bound = collectBindingState(bindings ?? []);
           yield* assertHostDisk({ name, mounts: bound.mounts });
           const port = hostedMain !== undefined ? (props.port ?? DEFAULT_PORT) : props.port;
-          const rpcToken = plainEnvValue(props.rpcToken) ?? output?.rpcToken ?? "";
+          const rpcToken =
+            hostedMain !== undefined
+              ? (plainEnvValue(props.rpcToken) ?? plainEnvValue(output?.rpcToken) ?? "")
+              : "";
           const env = {
             ...bound.env,
             ...(hostedMain !== undefined ? hosted.alchemyEnv : {}),
             ...(port !== undefined ? { PORT: String(port) } : {}),
-            ...toEnvRecord(props.env),
+            ...toEnvVariables(props.env),
             // Only a hosted program has a token. Setting an empty one would
             // add a variable, and a redeploy, to a service that ignores it.
-            ...(rpcToken.length > 0 ? { [RPC_TOKEN_ENV]: rpcToken } : {}),
+            ...(rpcToken.length > 0 ? { [RPC_TOKEN_ENV]: Redacted.make(rpcToken) } : {}),
           };
 
           let sourceImage: string | undefined;
           let sourceRepo: string | undefined;
           let localPrepared:
-            | { codeHash: string; dockerfilePath: string; tarball: Uint8Array }
+            | Effect.Success<ReturnType<typeof prepareRailwayLocalContext>>
             | undefined;
           let codeHash = output?.code.hash ?? "";
           let hashed:
@@ -1249,30 +1567,84 @@ export const ServiceProvider = () =>
             sourceRepo = source.repo;
           }
 
+          const resolveExisting = Effect.fnUntraced(function* (found: CloudService) {
+            let attachSibling = false;
+            if (props.name !== undefined && matchesAlchemyPhysicalName(found.name)) {
+              const existingInstance = yield* getInstance(environmentId, found.id);
+              attachSibling = existingInstance === undefined;
+            }
+            return yield* resolveRacedCreate(found, {
+              name,
+              fqn,
+              generated:
+                (props.name === undefined && matchesAlchemyPhysicalName(found.name)) ||
+                attachSibling,
+              projectId,
+              resourceType: "Railway.Service",
+              logicalId: id,
+            });
+          });
+
           let current: CloudService | undefined =
             output?.serviceId !== undefined && output.serviceId.length > 0
               ? yield* getById(output.serviceId)
               : undefined;
           if (current === undefined) {
-            current = yield* findByName(projectId, name);
+            if (!output?.serviceId) {
+              const found = yield* findByName(projectId, name);
+              if (found !== undefined) {
+                current = yield* resolveExisting(found);
+              }
+            }
           }
 
-          const initialSource =
-            sourceRepo !== undefined
-              ? { repo: sourceRepo }
-              : { image: sourceImage ?? "hashicorp/http-echo" };
+          const initialSource = sourceImage !== undefined ? { image: sourceImage } : undefined;
           const existed = current !== undefined;
+          const attachRepoAfterSettings = sourceRepo !== undefined;
           if (current === undefined) {
-            const created = yield* serviceCreate({
+            const attemptCreate = serviceCreate({
               projectId,
               environmentId,
               name,
-              source: initialSource,
-              ...(sourceRepo !== undefined && props.branch !== undefined
-                ? { branch: props.branch }
-                : {}),
-            }).pipe(Effect.catchTag("RailwayValidationError", () => Effect.undefined));
-            current = created ?? (yield* findByName(projectId, name));
+              ...(initialSource !== undefined ? { source: initialSource } : {}),
+            }).pipe(
+              // A create racing another of the same name fails with RailwayNameTaken, and the
+              // other service may be listed only later.
+              Effect.catchTag("RailwayNameTaken", (error) =>
+                findByName(projectId, name).pipe(
+                  Effect.repeat({
+                    schedule: Schedule.spaced("2 seconds"),
+                    until: (found) => found !== undefined,
+                    times: 5,
+                  }),
+                  Effect.flatMap(
+                    Effect.fnUntraced(function* (found) {
+                      if (found === undefined) return yield* error;
+                      return yield* resolveExisting(found);
+                    }),
+                  ),
+                ),
+              ),
+            );
+            current = yield* attemptCreate.pipe(
+              // Concurrent same-name creates can fail with RailwayRequestProcessingError, and a
+              // dropped connection raises RailwayNoResponse (or a statusless GraphQLTransportError);
+              // read back before retrying once.
+              Effect.catchIf(
+                (error) => error._tag === "RailwayRequestProcessingError" || isNoResponse(error),
+                Effect.fnUntraced(function* () {
+                  const found = yield* findByName(projectId, name).pipe(
+                    Effect.repeat({
+                      schedule: Schedule.spaced("1 second"),
+                      until: (found) => found !== undefined,
+                      times: 3,
+                    }),
+                  );
+                  if (found === undefined) return yield* attemptCreate;
+                  return yield* resolveExisting(found);
+                }),
+              ),
+            );
           }
 
           if (current === undefined || isGoneService(current)) {
@@ -1294,9 +1666,23 @@ export const ServiceProvider = () =>
                 serviceId: current.id,
                 source: initialSource,
               })
-            : yield* waitForInstance(environmentId, current.id);
+            : ((yield* waitForInstance(environmentId, current.id)) ??
+              (yield* ensureInstance({
+                environmentId,
+                serviceId: current.id,
+                source: initialSource,
+              })));
+          const repoPending = attachRepoAfterSettings && instance?.source?.repo == null;
 
           const publicDomain = props.publicDomain !== false;
+          const adoptDomain =
+            typeof props.publicDomain === "object" && props.publicDomain !== null
+              ? props.publicDomain.adopt
+              : undefined;
+          const previousAdoptDomain =
+            typeof olds?.publicDomain === "object" && olds.publicDomain !== null
+              ? olds.publicDomain.adopt
+              : undefined;
           let domain: ServiceDomainRecord | undefined;
           if (publicDomain) {
             // Railway's generated-domain API refuses a service that already
@@ -1310,12 +1696,29 @@ export const ServiceProvider = () =>
               environmentId,
               serviceId: current.id,
               domainId: output?.domainId ?? null,
+              adoptDomain,
+              previousAdoptDomain,
+              subdomain: props.subdomain,
             });
+            if (
+              typeof adoptDomain === "string" &&
+              previousAdoptDomain === undefined &&
+              olds?.publicDomain !== false &&
+              output?.domainId !== undefined &&
+              domain.id !== output.domainId
+            ) {
+              yield* deleteOwnedServiceDomain({
+                projectId,
+                environmentId,
+                serviceId: current.id,
+                domainId: output.domainId,
+                domain: output.domain,
+              });
+            }
           } else {
             // Only the recorded generated domain belongs to this resource.
             // Adoption does not populate domainId/domain, so a foreign
-            // domain stays. Null the environment-config key — GraphQL
-            // delete alone is not enough; Railway recreates from config.
+            // domain stays.
             yield* deleteOwnedServiceDomain({
               projectId,
               environmentId,
@@ -1325,19 +1728,23 @@ export const ServiceProvider = () =>
             });
           }
 
-          const attached = yield* listServiceVolumes(environmentId, projectId, current.id);
-          yield* assertHostDisk({
-            name,
-            mounts: [
-              ...bound.mounts,
-              ...attached.map((row) => ({ volumeId: row.volumeId, path: row.mountPath })),
-            ],
-          });
+          if (bound.mounts.length > 0) {
+            const attached = yield* listServiceVolumes(environmentId, projectId, current.id);
+            yield* assertHostDisk({
+              name,
+              mounts: [
+                ...bound.mounts,
+                ...attached
+                  .filter((row) => !bound.mounts.some((mount) => mount.volumeId === row.volumeId))
+                  .map((row) => ({ volumeId: row.volumeId, path: row.mountPath })),
+              ],
+            });
+          }
           let needsDeploy = false;
           // An uploaded program (a local context or a hosted `main`) is what
           // runs: disconnect any image or repo source the service had, or
           // Railway keeps deploying that instead of the upload.
-          const uploadSource = localContext !== undefined || hostedMain !== undefined;
+          const uploadSource = hostedMain !== undefined || localContext !== undefined;
           let localSourceChanged =
             uploadSource && (instance?.source?.repo != null || instance?.source?.image != null);
 
@@ -1348,34 +1755,45 @@ export const ServiceProvider = () =>
           }
 
           const leavingContext = olds?.context !== undefined && olds.context.length > 0;
+          const leavingMain =
+            olds?.main !== undefined && olds.main.length > 0 && hostedMain === undefined;
           const clearsDockerfilePath =
             leavingContext &&
             (source.mode === "image" ||
               (source.mode === "repo" && props.dockerfilePath === undefined));
           const dockerfilePath =
             localPrepared?.dockerfilePath ?? (clearsDockerfilePath ? null : props.dockerfilePath);
+          let knownConfig: { readonly config: EnvironmentConfig | undefined } | undefined;
+          // Effect-native images must answer HTTP before Railway
+          // stamps SUCCESS — otherwise waitForDeploymentById returns
+          // while `/up` is still building and public GET hangs.
+          // Default `/health`, not `/`: user fetch handlers often 404
+          // `/` (BucketApi) and Railway treats that as FAILED.
+          const declaredHealthcheckPath =
+            props.healthcheckPath !== undefined ? props.healthcheckPath : props.healthcheck;
+          const effectiveHealthcheckPath =
+            declaredHealthcheckPath === null
+              ? null
+              : (declaredHealthcheckPath ??
+                (hostedMain !== undefined ? "/health" : leavingMain ? null : undefined));
+          const effectiveHealthcheckTimeout =
+            props.healthcheckTimeout ??
+            (hostedMain !== undefined && declaredHealthcheckPath !== null
+              ? 300
+              : leavingMain
+                ? null
+                : undefined);
           const instanceDelta = instanceSettingsDelta({
             instance,
             sourceImage,
-            sourceRepo,
-            registryCredentials: undefined,
+            sourceRepo: repoPending ? undefined : sourceRepo,
             props: {
               ...props,
               dockerfilePath,
-              // Effect-native images must answer HTTP before Railway
-              // stamps SUCCESS — otherwise waitForDeploymentById returns
-              // while `/up` is still building and public GET hangs.
-              // Default `/health`, not `/`: user fetch handlers often 404
-              // `/` (BucketApi) and Railway treats that as FAILED.
-              healthcheckPath:
-                props.healthcheckPath === null
-                  ? null
-                  : (props.healthcheckPath ??
-                    props.healthcheck ??
-                    (hostedMain !== undefined ? "/health" : undefined)),
-              healthcheckTimeout:
-                props.healthcheckTimeout ??
-                (hostedMain !== undefined && props.healthcheckPath !== null ? 300 : undefined),
+              healthcheckPath: effectiveHealthcheckPath,
+              healthcheckTimeout: effectiveHealthcheckTimeout,
+              cronSchedule:
+                props.cronSchedule ?? (olds?.cronSchedule !== undefined ? null : undefined),
             },
           });
           if (instanceDelta !== undefined) {
@@ -1388,13 +1806,27 @@ export const ServiceProvider = () =>
               }),
             );
             needsDeploy = true;
+          }
+
+          // A region change on a service with a mounted volume fails if an earlier deploy
+          // (such as a volume mount deploy or an older container still REMOVING) is still
+          // active; let recent deployments reach terminal status first.
+          if (
+            existed &&
+            props.region !== undefined &&
+            output?.region !== undefined &&
+            props.region !== output.region
+          ) {
+            yield* waitForDeploymentsSettled(environmentId, current.id);
             instance = (yield* getInstance(environmentId, current.id)) ?? instance;
           }
 
           // Pin `deploy.multiRegionConfig` before the build, then again after,
           // in case the deploy wrote the workspace default back.
           const serviceId = current.id;
-          const placeRegion = () =>
+          const placeRegion = (currentKnownConfig?: {
+            readonly config: EnvironmentConfig | undefined;
+          }) =>
             syncServicePlacement({
               environmentId,
               projectId,
@@ -1403,15 +1835,28 @@ export const ServiceProvider = () =>
               replicas: props.replicas,
               legacy: instance?.region,
               fallbackReplicas: instance?.numReplicas,
+              knownConfig: currentKnownConfig,
             });
-          let placement = yield* placeRegion();
+          const prePlaced =
+            props.region !== undefined || props.replicas !== undefined
+              ? yield* placeRegion()
+              : undefined;
+          if (prePlaced !== undefined) {
+            knownConfig = { config: prePlaced.config };
+          }
           // A limits patch redeploys the service by itself.
-          const limits = yield* syncServiceLimits({
-            environmentId,
-            projectId,
-            serviceId,
-            limits: props.limits,
-          });
+          let limits =
+            props.limits !== undefined
+              ? yield* syncServiceLimits({
+                  environmentId,
+                  projectId,
+                  serviceId,
+                  limits: props.limits,
+                })
+              : undefined;
+          if (props.limits !== undefined) {
+            knownConfig = undefined;
+          }
           const placeIpv6Egress = () =>
             syncServiceIpv6Egress({
               environmentId,
@@ -1419,25 +1864,11 @@ export const ServiceProvider = () =>
               serviceId,
               enabled: props.ipv6Egress,
             });
-          let ipv6Egress = yield* placeIpv6Egress();
-          let waitForChecks: boolean | undefined;
-
-          if (sourceRepo !== undefined) {
-            const branchChanged = yield* syncBranch({
-              projectId,
-              environmentId,
-              serviceId: current.id,
-              repo: sourceRepo,
-              branch: props.branch,
-            });
-            if (branchChanged) needsDeploy = true;
-            waitForChecks = yield* syncCheckSuites({
-              environmentId,
-              projectId,
-              serviceId: current.id,
-              waitForChecks: props.waitForChecks,
-            });
+          let ipv6Egress = props.ipv6Egress !== undefined ? yield* placeIpv6Egress() : undefined;
+          if (props.ipv6Egress !== undefined) {
+            knownConfig = undefined;
           }
+          let waitForChecks: boolean | undefined;
 
           if (uploadSource) {
             const triggersChanged = yield* clearDeploymentTriggers({
@@ -1448,15 +1879,103 @@ export const ServiceProvider = () =>
             if (triggersChanged) {
               needsDeploy = true;
               localSourceChanged = true;
+              knownConfig = undefined;
             }
           }
 
-          yield* syncAutoUpdates({
+          const envChanged = yield* syncEnv({
             projectId,
             environmentId,
             serviceId: current.id,
-            enabled: props.autoUpdates,
+            desired: env,
+            previous: {
+              ...((plainEnvValue(output?.rpcToken) ?? "").length > 0
+                ? { [RPC_TOKEN_ENV]: "" }
+                : {}),
+              ...(olds?.port !== undefined || olds?.main !== undefined ? { PORT: "" } : {}),
+              ...(olds?.main !== undefined ? hosted.alchemyEnv : {}),
+              ...Object.fromEntries((output?.boundEnvKeys ?? []).map((name) => [name, ""])),
+              ...toEnvRecord(olds?.env),
+            },
           });
+          if (envChanged) {
+            needsDeploy = true;
+            knownConfig = undefined;
+          }
+
+          if (domain !== undefined && port !== undefined) {
+            const previousPort = domain.targetPort;
+            domain = yield* syncServiceDomainTargetPort(domain, port);
+            if (domain.targetPort !== previousPort) {
+              knownConfig = undefined;
+            }
+          }
+
+          const mountsChanged = yield* syncMounts({
+            environmentId,
+            projectId,
+            serviceId: current.id,
+            mounts: bound.mounts,
+          });
+          if (mountsChanged) knownConfig = undefined;
+
+          let deployHead = instanceDelta?.source?.repo !== undefined;
+          if (sourceRepo !== undefined) {
+            const branchChanged = yield* syncBranch({
+              projectId,
+              environmentId,
+              serviceId: current.id,
+              repo: sourceRepo,
+              branch: props.branch,
+            });
+            if (branchChanged) {
+              needsDeploy = true;
+              deployHead = true;
+              knownConfig = undefined;
+            }
+            if (repoPending) {
+              const priorDeploymentId = instance?.latestDeployment?.id;
+              const attachReplicas = instance?.numReplicas;
+              yield* withEnvironmentConfigLock(
+                environmentId,
+                serviceInstanceUpdate({
+                  environmentId,
+                  serviceId: current.id,
+                  input: {
+                    source: { repo: sourceRepo },
+                    ...(attachReplicas != null ? { numReplicas: attachReplicas } : {}),
+                  },
+                }),
+              );
+              knownConfig = undefined;
+              instance = (yield* getInstance(environmentId, current.id)) ?? instance;
+              const attachStartedDeploy =
+                instance?.latestDeployment != null &&
+                instance.latestDeployment.id !== priorDeploymentId;
+              needsDeploy = !attachStartedDeploy;
+              deployHead = !attachStartedDeploy;
+            }
+            if (props.waitForChecks !== undefined) {
+              waitForChecks = yield* syncCheckSuites({
+                environmentId,
+                projectId,
+                serviceId: current.id,
+                waitForChecks: props.waitForChecks,
+              });
+              knownConfig = undefined;
+            }
+          }
+
+          if (
+            yield* syncAutoUpdates({
+              projectId,
+              environmentId,
+              serviceId: current.id,
+              enabled: props.autoUpdates,
+            })
+          ) {
+            knownConfig = undefined;
+          }
 
           if (props.imageUpdates !== undefined) {
             yield* syncServiceImageUpdates({
@@ -1465,44 +1984,50 @@ export const ServiceProvider = () =>
               serviceId: current.id,
               desired: props.imageUpdates,
             });
+            knownConfig = undefined;
           }
 
-          const envChanged = yield* syncEnv({
-            projectId,
-            environmentId,
-            serviceId: current.id,
-            desired: env,
-          });
-          if (envChanged) needsDeploy = true;
-
-          if (publicDomain && (port !== undefined || props.subdomain !== undefined)) {
-            domain = yield* ensureServiceDomain({
-              projectId,
-              environmentId,
-              serviceId: current.id,
-              domainId: domain?.id,
-              targetPort: port,
-              subdomain: props.subdomain,
-            });
-          }
-
-          yield* syncMounts({
-            environmentId,
-            projectId,
-            serviceId: current.id,
-            mounts: bound.mounts,
-          });
-
-          const latestOk = deployReady(instance?.latestDeployment?.status);
-          const shouldUpload =
+          const latest = instance?.latestDeployment;
+          const latestOk = deployReady(latest?.status);
+          const message = uploadMessage(id, codeHash);
+          const needsUpload =
             uploadSource && (codeHash !== output?.code.hash || !latestOk || localSourceChanged);
+          const queuedUpload =
+            needsUpload && !localSourceChanged && !needsDeploy
+              ? queuedUploadOf(latest, message)
+              : undefined;
+          const shouldUpload = needsUpload && queuedUpload === undefined;
+          const note = session?.note ?? ((_message: string) => Effect.void);
+          let watchedDeploymentId: string | undefined;
+          const deployBudgetTarget = (): DeployBudgetTarget => ({
+            healthcheckPath:
+              effectiveHealthcheckPath !== undefined
+                ? effectiveHealthcheckPath
+                : instance?.healthcheckPath,
+            healthcheckTimeout:
+              effectiveHealthcheckTimeout !== undefined
+                ? effectiveHealthcheckTimeout
+                : instance?.healthcheckTimeout,
+          });
+
+          if (queuedUpload !== undefined) {
+            yield* note(`Waiting for queued Railway build ${queuedUpload}`);
+            const queued = yield* waitForDeploymentById({
+              deploymentId: queuedUpload,
+              serviceId: current.id,
+              environmentId,
+              follow: false,
+              observed: deployBudgetTarget(),
+            });
+            instance = queued.instance;
+            watchedDeploymentId = queued.deploymentId;
+          }
 
           if (shouldUpload) {
-            const note = session?.note ?? ((_message: string) => Effect.void);
             yield* note(`Preparing ${id} build context...`);
             const tarball =
               localPrepared !== undefined
-                ? localPrepared.tarball
+                ? yield* localPrepared.pack(current.id)
                 : hostedMain !== undefined && hashed !== undefined
                   ? yield* hosted
                       .writeContext({
@@ -1529,41 +2054,122 @@ export const ServiceProvider = () =>
               environmentId,
               serviceId: current.id,
               tarball,
-              message: `alchemy ${id} ${codeHash}`,
+              message,
             });
             yield* note(`Queued Railway build ${uploaded.deploymentId}`);
-            instance =
-              (yield* waitForDeploymentById({
-                deploymentId: uploaded.deploymentId,
+            const built = yield* waitForDeploymentById({
+              deploymentId: uploaded.deploymentId,
+              serviceId: current.id,
+              environmentId,
+              follow: false,
+              observed: deployBudgetTarget(),
+            });
+            instance = built.instance;
+            watchedDeploymentId = built.deploymentId;
+          } else if (
+            (!uploadSource && (needsDeploy || instance?.latestDeployment == null)) ||
+            (uploadSource && needsDeploy)
+          ) {
+            if (sourceRepo !== undefined) {
+              // Without `commitSha` the deploy rebuilds the current commit; `latestCommit`
+              // pulls the branch head.
+              if (deployHead || instance?.latestDeployment == null) {
+                yield* serviceInstanceDeployLatestCommit(environmentId, current.id);
+              } else {
+                yield* serviceInstanceDeploy(environmentId, current.id);
+              }
+              instance = (yield* getInstance(environmentId, current.id)) ?? instance;
+            } else {
+              // Right after the deploy call, `latestDeployment` can still be the previous one.
+              const deploymentId = yield* serviceInstanceDeploy(environmentId, current.id);
+              const deployed = yield* waitForDeploymentById({
+                deploymentId,
                 serviceId: current.id,
                 environmentId,
-              })) ?? instance;
-          } else if (!uploadSource && (needsDeploy || instance?.latestDeployment == null)) {
-            yield* serviceInstanceDeploy(environmentId, current.id).pipe(
-              Effect.catchTag("RailwayValidationError", () => Effect.void),
-            );
-            instance =
-              sourceRepo !== undefined
-                ? ((yield* getInstance(environmentId, current.id)) ?? instance)
-                : ((yield* waitForDeployment(environmentId, current.id)) ?? instance);
-          } else if (uploadSource && needsDeploy) {
-            yield* serviceInstanceDeploy(environmentId, current.id).pipe(
-              Effect.catchTag("RailwayValidationError", () => Effect.void),
-            );
-            instance = (yield* waitForDeployment(environmentId, current.id)) ?? instance;
+                follow: true,
+                observed: deployBudgetTarget(),
+              });
+              instance = deployed.instance;
+              watchedDeploymentId = deployed.deploymentId;
+            }
+          } else if (!uploadSource && sourceRepo === undefined && latest != null && !latestOk) {
+            const deploymentId =
+              existed && deployFailed(latest.status)
+                ? yield* serviceInstanceDeploy(environmentId, current.id)
+                : latest.id;
+            const deployed = yield* waitForDeploymentById({
+              deploymentId,
+              serviceId: current.id,
+              environmentId,
+              follow: true,
+              observed: deployBudgetTarget(),
+            });
+            instance = deployed.instance;
+            watchedDeploymentId = deployed.deploymentId;
           }
 
-          placement = yield* placeRegion();
-          ipv6Egress = yield* placeIpv6Egress();
-          const imageUpdates = yield* readServiceImageUpdates({
-            environmentId,
-            projectId,
+          if (watchedDeploymentId !== undefined || needsDeploy) {
+            knownConfig = undefined;
+          }
+
+          const placement = yield* placeRegion(knownConfig);
+          const observedConfig = yield* decodeServiceConfigAttrs({
+            config: placement.config,
             serviceId,
+            hasRepo: sourceRepo !== undefined,
           });
-          waitForChecks ??= yield* readServiceCheckSuites({ environmentId, projectId, serviceId });
+          if (props.limits === undefined) {
+            limits = observedConfig.limits;
+          }
+          ipv6Egress =
+            props.ipv6Egress !== undefined && observedConfig.ipv6Egress !== props.ipv6Egress
+              ? yield* placeIpv6Egress()
+              : observedConfig.ipv6Egress;
+          const imageUpdates = observedConfig.imageUpdates;
+          waitForChecks ??= observedConfig.waitForChecks;
+
+          const settled = yield* getInstance(environmentId, current.id);
+          const latestId = settled?.latestDeployment?.id;
+          const catchingUp =
+            sourceRepo === undefined &&
+            latestId !== undefined &&
+            latestId !== instance?.latestDeployment?.id;
+          if (catchingUp) {
+            const caughtUp = yield* waitForDeploymentById({
+              deploymentId: latestId,
+              serviceId: current.id,
+              environmentId,
+              follow: true,
+              observed: settled,
+            });
+            instance = caughtUp.instance;
+            watchedDeploymentId = caughtUp.deploymentId;
+          } else if (settled !== undefined) {
+            instance = settled;
+          }
+
+          yield* failIfInstanceCrashed({
+            instance,
+            deploymentId: watchedDeploymentId,
+            serviceId: current.id,
+            environmentId,
+            restartPolicyType: props.restartPolicyType,
+          });
+
+          const privateHost =
+            bound.privateEndpoint !== undefined
+              ? `${bound.privateEndpoint ?? current.name}.railway.internal`
+              : yield* observePrivateHost(
+                  environmentId,
+                  current.id,
+                  current.name,
+                  catchingUp ? undefined : placement.config,
+                  { known: !catchingUp, projectId },
+                );
 
           return toAttrs({
             service: current,
+            privateHost,
             instance,
             domain,
             projectId,
@@ -1577,27 +2183,20 @@ export const ServiceProvider = () =>
             ipv6Egress,
             imageUpdates,
             waitForChecks,
+            boundEnvKeys: Object.keys(bound.env),
           });
         }),
 
         delete: Effect.fn(function* ({ output }) {
           const serviceId = output.serviceId;
           if (serviceId.length === 0) return;
-          const environmentId = output.environmentId.length > 0 ? output.environmentId : undefined;
-          yield* serviceDelete(serviceId, environmentId).pipe(
-            Effect.catchTag("RailwayNotFound", () => Effect.void),
-          );
-          // Other environments may still hold instances of this service, so
-          // wait on this environment's instance rather than the service.
-          yield* waitUntilDeleted(
-            "Service",
+          yield* deleteServiceInEnvironment({
             serviceId,
-            environmentId !== undefined
-              ? getInstance(environmentId, serviceId).pipe(
-                  Effect.map((instance) => instance === undefined),
-                )
-              : getById(serviceId).pipe(Effect.map((service) => service === undefined)),
-          );
+            environmentId: output.environmentId,
+            projectId: output.projectId,
+            resourceType: "Service",
+            resourceName: output.name,
+          });
         }),
       });
     }),

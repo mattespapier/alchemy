@@ -1,7 +1,9 @@
 import * as Railway from "@alchemy.run/railway";
 import { idOf, idPending, placementChanged } from "@alchemy.run/railway/GraphQL";
+import { collectBindingState } from "@alchemy.run/railway/hosted";
 import { createRailwayName, optionalRailwayName } from "@alchemy.run/railway/Metadata";
-import { describe, expect } from "@alchemy.run/test";
+import { rpcEnvKeys } from "@alchemy.run/railway/rpc-token";
+import { assert, describe, expect } from "@alchemy.run/test";
 import * as Test from "@alchemy.run/test/Alchemy";
 import * as Apply from "alchemy/Apply";
 import * as Output from "alchemy/Output";
@@ -1275,6 +1277,297 @@ describe(
         );
         expect(unresolvedPlan.resources.Box?.action).toBe("replace");
         expect(unresolvedPlan.resources.Ckpt?.action).toBe("update");
+      }),
+    );
+
+    test(
+      "wires Output<string> PrivateNetworkEndpoint.name onto Service bindings during Plan.make",
+      Effect.gen(function* () {
+        const ref = { projectId: "proj-1", environmentId: "env-1" } as const;
+
+        yield* seedStack(TEST_STACK, {
+          Mesh: createdRow(
+            "Mesh",
+            "Railway.PrivateNetwork",
+            { environment: ref },
+            {
+              publicId: "net-1",
+              networkId: "100",
+              name: "railway",
+              dnsName: "Mesh-Alpha",
+              projectId: "proj-1",
+              environmentId: "env-1",
+              tags: [],
+              createdAt: "2026-01-01T00:00:00Z",
+            },
+          ),
+        });
+
+        const existingState = yield* State;
+        const stackSpec = yield* Effect.gen(function* () {
+          const mesh = yield* Railway.PrivateNetwork("Mesh", { environment: ref });
+          const api = yield* Railway.Service("Api", {
+            project: ref,
+            name: "api-svc",
+            image: "hashicorp/http-echo",
+            port: 5678,
+          });
+          const dynamicPrefix = Output.map(mesh.dnsName, (label) => `${label}-rpc`);
+          yield* Railway.PrivateNetworkEndpoint("ApiDns", {
+            network: mesh,
+            service: api,
+            name: dynamicPrefix,
+          });
+          const caller = yield* Railway.Service("Caller", {
+            project: ref,
+            image: "hashicorp/http-echo",
+            port: 5678,
+          });
+          const keys = rpcEnvKeys("Api");
+          yield* caller.bind`Railway.Service(Api)`({
+            env: {
+              [keys.host]: api.dnsName,
+              [keys.port]: api.port ?? 3000,
+              [keys.token]: api.rpcToken,
+            },
+          });
+          return { mesh, api, caller };
+        }).pipe(
+          Stack.make({
+            name: TEST_STACK,
+            providers: Railway.providers(),
+            state: Layer.succeed(State, existingState),
+          }),
+          Effect.provideService(Stage, TEST_STAGE),
+        );
+
+        const plan = yield* Plan.make(stackSpec).pipe(
+          Effect.provide(Railway.providers()),
+          Effect.provideService(Stack.Stack, stackSpec),
+          Effect.provideService(Stage, TEST_STAGE),
+        );
+
+        const apiNode = plan.resources.Api;
+        assert(apiNode !== undefined);
+        expect(apiNode.action).toBe("create");
+
+        const boundOnPlan = collectBindingState(apiNode.bindings);
+        expect(boundOnPlan.privateEndpoint).toBe("mesh-alpha-rpc");
+      }),
+    );
+
+    test(
+      "accepts healthcheck: null on Service and plans an in-place update when clearing it",
+      Effect.gen(function* () {
+        const ref = { projectId: "proj-1", environmentId: "env-1", workspaceId: "ws-1" };
+        yield* seedStack(TEST_STACK, {
+          Api: createdRow(
+            "Api",
+            "Railway.Service",
+            {
+              project: ref,
+              image: "hashicorp/http-echo",
+              port: 5678,
+              healthcheck: "/health",
+            },
+            {
+              serviceId: "svc-1",
+              name: "api",
+              projectId: "proj-1",
+              environmentId: "env-1",
+              image: "hashicorp/http-echo",
+              repo: undefined,
+              healthcheckPath: "/health",
+              healthcheckTimeout: 300,
+              replicas: 1,
+              buildCommand: undefined,
+              startCommand: undefined,
+              cronSchedule: undefined,
+              rootDirectory: undefined,
+              region: "us-west2",
+              limits: undefined,
+              port: 5678,
+              url: undefined,
+              domain: undefined,
+              dnsName: "api.railway.internal",
+              rpcToken: Redacted.make("tok-1"),
+              domainId: undefined,
+              deploymentId: "dep-1",
+              code: { hash: "hash-1" },
+            },
+          ),
+        });
+
+        const clearPlan = yield* runPlan(
+          TEST_STACK,
+          Railway.Service("Api", {
+            project: ref,
+            image: "hashicorp/http-echo",
+            port: 5678,
+            healthcheck: null,
+          }),
+        );
+        expect(clearPlan.resources.Api?.action).toBe("update");
+      }),
+    );
+
+    test(
+      "Service.diff plans an in-place update for plain-string persisted rpcToken and noop when Redacted",
+      Effect.gen(function* () {
+        const ref = { projectId: "proj-1", environmentId: "env-1", workspaceId: "ws-1" };
+        const baseServiceAttr = {
+          serviceId: "svc-1",
+          name: "api",
+          projectId: "proj-1",
+          environmentId: "env-1",
+          image: "hashicorp/http-echo",
+          repo: undefined,
+          healthcheckPath: undefined,
+          healthcheckTimeout: undefined,
+          replicas: 1,
+          buildCommand: undefined,
+          startCommand: undefined,
+          cronSchedule: undefined,
+          rootDirectory: undefined,
+          region: "us-west2",
+          port: 5678,
+          url: undefined,
+          domain: undefined,
+          dnsName: "api.railway.internal",
+          domainId: undefined,
+          deploymentId: "dep-1",
+          code: { hash: "" },
+        };
+        const serviceProps = {
+          project: ref,
+          environment: undefined,
+          image: "hashicorp/http-echo",
+          port: 5678,
+          isExternal: true,
+        };
+
+        yield* seedStack(TEST_STACK, {
+          Api: createdRow("Api", "Railway.Service", serviceProps, {
+            ...baseServiceAttr,
+            rpcToken: "tok-1",
+          }),
+        });
+        const legacyPlan = yield* runPlan(
+          TEST_STACK,
+          Railway.Service("Api", {
+            project: ref,
+            image: "hashicorp/http-echo",
+            port: 5678,
+          }),
+        );
+        expect(legacyPlan.resources.Api?.action).toBe("update");
+
+        yield* seedStack(OTHER_STACK, {
+          Api: createdRow("Api", "Railway.Service", serviceProps, {
+            ...baseServiceAttr,
+            rpcToken: Redacted.make(""),
+          }),
+        });
+        const redactedPlan = yield* runPlan(
+          OTHER_STACK,
+          Railway.Service("Api", {
+            project: ref,
+            image: "hashicorp/http-echo",
+            port: 5678,
+          }),
+        );
+        expect(redactedPlan.resources.Api?.action).toBe("noop");
+      }),
+    );
+
+    test(
+      "Service.diff replaces delete-first on pending placement only with matching explicit name",
+      Effect.gen(function* () {
+        const ref = { projectId: "proj-1", environmentId: "env-1", workspaceId: "ws-1" };
+        const baseAttr = {
+          serviceId: "svc-1",
+          name: "api",
+          projectId: "proj-1",
+          environmentId: "env-1",
+          image: "hashicorp/http-echo",
+          startCommand: undefined,
+          cronSchedule: undefined,
+          rootDirectory: undefined,
+          region: "us-west2",
+          port: 5678,
+          url: undefined,
+          domain: undefined,
+          dnsName: "api.railway.internal",
+          domainId: undefined,
+          deploymentId: "dep-1",
+          code: { hash: "" },
+          rpcToken: Redacted.make(""),
+        };
+        yield* seedStack(TEST_STACK, {
+          Api: createdRow(
+            "Api",
+            "Railway.Service",
+            {
+              project: ref,
+              environment: undefined,
+              name: "api",
+              image: "hashicorp/http-echo",
+              port: 5678,
+              isExternal: true,
+            },
+            baseAttr,
+          ),
+        });
+
+        const pendingNamedPlan = yield* runPlan(
+          TEST_STACK,
+          Effect.gen(function* () {
+            const freshEnv = yield* Railway.Environment("FreshEnv", { project: ref });
+            yield* Railway.Service("Api", {
+              project: ref,
+              environment: freshEnv,
+              name: "api",
+              image: "hashicorp/http-echo",
+              port: 5678,
+            });
+          }),
+        );
+        expect(pendingNamedPlan.resources.Api?.action).toBe("replace");
+        if (pendingNamedPlan.resources.Api?.action === "replace") {
+          expect(pendingNamedPlan.resources.Api.deleteFirst).toBe(true);
+        }
+
+        const pendingGeneratedPlan = yield* runPlan(
+          TEST_STACK,
+          Effect.gen(function* () {
+            const freshEnv = yield* Railway.Environment("FreshEnv", { project: ref });
+            yield* Railway.Service("Api", {
+              project: ref,
+              environment: freshEnv,
+              image: "hashicorp/http-echo",
+              port: 5678,
+            });
+          }),
+        );
+        expect(pendingGeneratedPlan.resources.Api?.action).toBe("replace");
+        if (pendingGeneratedPlan.resources.Api?.action === "replace") {
+          expect(pendingGeneratedPlan.resources.Api.deleteFirst).not.toBe(true);
+        }
+
+        const otherEnvPlan = yield* runPlan(
+          TEST_STACK,
+          Railway.Service("Api", {
+            project: ref,
+            environment: { environmentId: "env-2" },
+            name: "api",
+            image: "hashicorp/http-echo",
+            port: 5678,
+          }),
+        );
+        expect(otherEnvPlan.resources.Api?.action).toBe("replace");
+        if (otherEnvPlan.resources.Api?.action === "replace") {
+          expect(otherEnvPlan.resources.Api.deleteFirst).toBe(true);
+        }
       }),
     );
   },

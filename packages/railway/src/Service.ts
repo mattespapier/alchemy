@@ -1,7 +1,7 @@
 import type { Builder, RestartPolicyType } from "@distilled.cloud/railway";
 import type { HttpEffect } from "alchemy/Http";
 import { Platform, type Main, type MainRpc, type PlatformProps } from "alchemy/Platform";
-import type { Resource } from "alchemy/Resource";
+import type { LookupMethod, Resource } from "alchemy/Resource";
 import type { ServerHost } from "alchemy/Runtime/ServerHost";
 import * as Effect from "effect/Effect";
 import type * as Redacted from "effect/Redacted";
@@ -34,6 +34,22 @@ export type {
 } from "./ServiceImageUpdates.ts";
 
 /**
+ * Whether `Railway.Service` creates and manages a generated `*.up.railway.app`
+ * domain, or adopts an existing generated domain on the service.
+ */
+export type ServicePublicDomain =
+  | boolean
+  | {
+      /**
+       * Existing generated `*.up.railway.app` hostname to adopt (failing with
+       * `AdoptedServiceDomainNotFound` if the service does not have it), or `true` to
+       * adopt the service's current generated domain (creating a new one if it
+       * has none).
+       */
+      readonly adopt: string | true;
+    };
+
+/**
  * Environment identity a Service is deployed into. Accepts a
  * `Railway.Project` (its primary environment), a `Railway.Environment`,
  * or an `{ environmentId }` stub.
@@ -46,13 +62,24 @@ export interface ServiceProps extends PlatformProps {
   /**
    * Parent Railway Project. Accepts a `Railway.Project` or an Effect
    * that produces one. Changing the Project replaces the Service.
+   * Also accepts a {@link ProjectRef} (`{ projectId, environmentId }`) for a
+   * project made outside this stack.
    */
   project: Ref<Project | ProjectRef>;
   /**
    * Environment to deploy the service instance into. Accepts a
    * `Railway.Project` (primary environment), a `Railway.Environment`, or
-   * `{ environmentId }`. Defaults to the project's primary environment.
-   * Changing it replaces the Service.
+   * `{ environmentId }`. Defaults to the project's primary environment, or the
+   * supplied `ProjectRef.environmentId`. Creating a service creates an instance
+   * only in that environment, leaving other environments in the project
+   * untouched.
+   *
+   * :::caution[Changing environment replaces the Service]
+   * The new Service is created first, then the old instance is deleted with its
+   * deployments and variables. When an explicit `name` stays in the same
+   * Project, the old Service is deleted first because Railway service names are
+   * unique per Project.
+   * :::
    */
   environment?: Ref<ServiceEnvironment>;
   /**
@@ -66,6 +93,11 @@ export interface ServiceProps extends PlatformProps {
    * Local Docker context uploaded with Railway `up`. Paths are relative to the
    * initial working directory. Limited to a 32 MiB archive, 10,000 entries,
    * ASCII paths, and no symlinks; Docker ignore files apply.
+   *
+   * Railway accepts a BuildKit cache mount only when its id starts with
+   * `s/<service id>-`, so Alchemy prefixes each `--mount=type=cache` id in the
+   * uploaded Dockerfile. The file on disk is not changed. For a GitHub-repo
+   * source, hardcode the prefixed id.
    */
   context?: string;
   /**
@@ -81,7 +113,9 @@ export interface ServiceProps extends PlatformProps {
    * Railway places replicas with `deploy.multiRegionConfig`. Omit this
    * and the current placement is left alone (the workspace default on
    * first create). Updating it moves the replicas in place and keeps
-   * the current replica count.
+   * the replica count.
+   *
+   * @default the current placement (workspace default on first create)
    */
   region?: string;
   /**
@@ -99,17 +133,25 @@ export interface ServiceProps extends PlatformProps {
   limits?: ServiceLimits;
   /**
    * Port the process listens on. Written to `PORT` and used as the
-   * generated `*.up.railway.app` `targetPort`. Default is `3000` for
-   * Effect-native (`main`) Services. Pass `5678` for
+   * generated domain's target port. Pass `5678` for
    * `hashicorp/http-echo`.
+   *
+   * @default 3000 for a `main` Service; unset otherwise
    */
   port?: number;
   /**
    * Whether to create and manage a generated `*.up.railway.app` domain.
-   * Existing unowned generated or custom domains are not removed.
+   *
+   * Pass `{ adopt: "api-production.up.railway.app" }` to adopt a specific
+   * existing generated hostname (failing with `AdoptedServiceDomainNotFound` if
+   * absent), or `{ adopt: true }` to adopt the service's current generated
+   * domain (creating a new one if it has none). When `true` or omitted,
+   * existing unowned generated or custom domains are neither claimed nor
+   * removed.
+   *
    * @default true
    */
-  publicDomain?: boolean;
+  publicDomain?: ServicePublicDomain;
   /**
    * DNS label to claim for the generated domain, so its URL is
    * `https://{subdomain}.up.railway.app` and known before the service
@@ -122,6 +164,10 @@ export interface ServiceProps extends PlatformProps {
    * Additional environment variables. Merged after binding-injected
    * `env`. Upserted as service-scoped Railway variables with
    * `skipDeploys: true`; this Service owns the subsequent deploy.
+   *
+   * Strings (including `""`) are written verbatim, `Redacted` values are
+   * unwrapped, and other values are JSON-encoded. `undefined` and `null`
+   * values are left out, removing a previously set variable.
    */
   env?: Record<string, any>;
   /**
@@ -152,19 +198,21 @@ export interface ServiceProps extends PlatformProps {
   /**
    * Service name. Unique per Project. If omitted, a unique name is
    * generated from the stack, stage and logical ID. Changing it updates
-   * in place via `serviceUpdate`.
+   * in place and keeps the original private hostname.
    */
   name?: string;
   /**
-   * GitHub repository (`owner/repo`). Creates/syncs
-   * `serviceCreate.source.repo` / `serviceInstanceUpdate.source.repo`.
+   * GitHub repository (`owner/repo`). Syncs `serviceInstanceUpdate.source.repo`.
    * Mutually exclusive with the public-image and `main` paths. Requires a
-   * GitHub connection on the Railway account.
+   * GitHub connection on the account. On a new service, Alchemy configures
+   * settings, variables, domains, mounts, and {@link branch} before attaching
+   * `repo` so the first deployment builds with them. The build is started but
+   * not awaited, so a failed build does not fail the deploy.
    */
   repo?: string;
   /**
-   * GitHub branch for {@link repo}. Passed as `serviceCreate.branch` and
-   * synced onto the deployment trigger.
+   * GitHub branch for {@link repo}, synced onto the deployment trigger before
+   * attaching {@link repo} on a new service.
    */
   branch?: string;
   /**
@@ -186,11 +234,13 @@ export interface ServiceProps extends PlatformProps {
   waitForChecks?: boolean;
   /**
    * Monorepo subdirectory Railway builds from (`rootDirectory`).
+   * When unset, the current setting is kept.
    */
   rootDirectory?: string;
   /**
    * Build command (`pnpm build`). Distinct from hosted
-   * {@link RailwayBuildOptions} (`build.install`).
+   * {@link RailwayBuildOptions} (`build.install`). When unset, the current
+   * setting is kept.
    */
   buildCommand?: string;
   /**
@@ -207,10 +257,19 @@ export interface ServiceProps extends PlatformProps {
      * Pass `null` to clear it.
      */
     command: string | null;
+    /**
+     * Seconds the pre-deploy command may run before the deployment fails, from 1 to
+     * 3600. Without a limit a hanging command holds the deployment in progress.
+     * When unset, the current setting is kept; `null` clears it. A value out of
+     * range fails with `Railway.ServicePreDeployTimeoutInvalid`.
+     *
+     * @see https://docs.railway.com/deployments/pre-deploy-command#pre-deploy-timeout
+     */
+    timeoutSeconds?: number | null;
   };
   /**
-   * Start command (`pnpm start`). Pass `null` to clear one the service has,
-   * so it runs its image's own command.
+   * Start command (`pnpm start`). When unset, the current setting is kept.
+   * Pass `null` to clear one the service has, so it runs its image's own command.
    */
   startCommand?: string | null;
   /**
@@ -218,42 +277,63 @@ export interface ServiceProps extends PlatformProps {
    * `serviceInstanceUpdate.healthcheckPath`. Alias of {@link healthcheck}
    * (Railway IaC `healthcheck: "/health"`). Pass `null` for a service that
    * serves no HTTP, so Railway marks it live once it starts.
-   * @default "/health" for a `main` program, none otherwise
+   *
+   * Railway fails a deployment whose process never answers the healthcheck.
+   * Without one, Railway reports `SUCCESS` even when the container exits, and the
+   * crash is visible only under `NEVER` (see {@link restartPolicyType}).
+   *
+   * A `main` Service gets `/health`, which its generated server answers. Moving
+   * away from `main` clears it unless you set one.
+   *
+   * @default "/health" for a `main` Service; unset otherwise
    */
   healthcheckPath?: string | null;
   /**
    * HTTP healthcheck path. Same as {@link healthcheckPath}; matches
-   * Railway IaC `healthcheck`.
+   * Railway IaC `healthcheck`. Pass `null` to clear a healthcheck or disable
+   * the default `/health` on a `main` Service.
    */
-  healthcheck?: string;
+  healthcheck?: string | null;
   /**
-   * Healthcheck timeout in seconds.
+   * Healthcheck timeout in seconds. Cleared when a Service moves away from `main`.
+   * A deploy waits at least 600 seconds (or 240 seconds plus this timeout when
+   * larger) before it fails with `Railway.ServiceDeployPending`.
+   *
+   * @default 300 for a `main` Service; unset otherwise
    */
   healthcheckTimeout?: number;
   /**
-   * Cron expression (`cronSchedule`). Observed as `cronSchedule` /
-   * `nextCronRunAt`.
+   * Cron expression in UTC. When unset, the current schedule is kept; removing a
+   * previously declared `cronSchedule` clears it. Railway requires at least 5
+   * minutes between any two runs, also across the hour: `*\/5 * * * *` is valid,
+   * `*\/7 * * * *` is not.
    */
   cronSchedule?: string;
   /**
-   * Restart policy (`ALWAYS`, `NEVER`, `ON_FAILURE`).
+   * Restart policy (`ALWAYS`, `NEVER`, `ON_FAILURE`). When unset, the current
+   * setting is kept.
+   *
+   * Railway reports `SUCCESS` even when the container exits with an error. Under
+   * `NEVER` a crash within about 15 seconds fails the deploy; an exit 0 is fine.
+   * Under `ON_FAILURE` and `ALWAYS` Railway restarts the container, so a crash at
+   * start is invisible. Set {@link healthcheckPath} to catch it.
+   *
+   * @default "ON_FAILURE"
    */
   restartPolicyType?: RestartPolicyType;
-  /**
-   * Max retries when {@link restartPolicyType} is `ON_FAILURE`.
-   */
+  /** Max retries under `ON_FAILURE`. When unset, the current setting is kept. */
   restartPolicyMaxRetries?: number;
   /**
-   * Drain window in seconds before a replica is stopped.
+   * Seconds to drain a replica before it stops. When unset, the current setting
+   * is kept.
    */
   drainingSeconds?: number;
   /**
-   * Overlap window in seconds while a new replica starts.
+   * Seconds a new replica overlaps the old one. When unset, the current setting is
+   * kept.
    */
   overlapSeconds?: number;
-  /**
-   * Sleep the application when idle.
-   */
+  /** Sleep the application when idle. When unset, the current setting is kept. */
   sleepApplication?: boolean;
   /**
    * Whether the service may make outbound IPv6 connections. Written to
@@ -292,11 +372,13 @@ export interface ServiceProps extends PlatformProps {
    */
   dockerfilePath?: string;
   /**
-   * Builder (`RAILPACK`, `NIXPACKS`, `HEROKU`, `PAKETO`).
+   * Builder (`RAILPACK`, `NIXPACKS`, `HEROKU`, `PAKETO`). When unset, the current
+   * setting is kept.
    */
   builder?: Builder;
   /**
-   * Git watch patterns that trigger a rebuild.
+   * Git watch patterns that trigger a rebuild. When unset, the current setting is
+   * kept.
    */
   watchPatterns?: string[];
 }
@@ -362,29 +444,66 @@ export type Service = Resource<
     domain: string | undefined;
     /**
      * Internal DNS name on the default private mesh
-     * (`{name}.railway.internal`). Derived from the service name — no
-     * extra API call.
+     * (`{endpoint}.railway.internal`).
      */
     dnsName: string;
     /**
      * Shared token for private schemaless RPC. Value of the child
      * `Alchemy.Random` resource. Packed onto callers by `bindService` /
      * `bindFunction`; never send this to the public internet. Empty for a
-     * Service without `main`.
+     * Service without `main` or a looked-up service.
      */
-    rpcToken: string;
+    rpcToken: Redacted.Redacted<string>;
     /** Railway service domain id. */
     domainId: string | undefined;
-    /** Latest deployment id, if one exists. */
+    /**
+     * Id of the deployment the last deploy recorded. A newer deployment of the same
+     * configuration that Railway rolled on its own does not count as drift, unless
+     * it failed or crashed.
+     */
     deploymentId: string | undefined;
-    /** Content hash of the bundled program (empty for public images). */
+    /**
+     * Variables injected by bindings at the last deploy. A key whose binding is
+     * removed is deleted from Railway.
+     */
+    boundEnvKeys?: string[];
+    /** Content hash of the bundled program (empty for public images and lookups). */
     code: {
       hash: string;
     };
   },
   ServiceBinding,
-  Providers
+  Providers,
+  ServiceLookup
 >;
+
+/**
+ * How {@link Service.lookup} finds a service: by name in a project or by id. It
+ * returns the instance in `environmentId`.
+ */
+export type ServiceLookup =
+  | {
+      /** Railway project id the service belongs to. */
+      readonly projectId: string;
+      /** Exact service name (unique per project). */
+      readonly name: string;
+      /**
+       * Environment whose instance to return.
+       * @default the project's primary environment
+       */
+      readonly environmentId?: string;
+    }
+  | {
+      /** Railway service id. */
+      readonly serviceId: string;
+      /** Railway project id; when given, a service of another project does not match. */
+      readonly projectId?: string;
+      /**
+       * Environment whose instance to return.
+       * @default the project's primary environment
+       */
+      readonly environmentId?: string;
+    };
 
 export const isService = (value: unknown): value is Service =>
   typeof value === "object" &&
@@ -446,6 +565,8 @@ const createServiceRuntimeContext = (id: string): ServiceRuntimeContext => {
  *
  * **Example:** Class + Project + main
  * ```typescript
+ * const Site = Railway.Project("Site");
+ *
  * export default class Api extends Railway.Service<Api>()(
  *   "Api",
  *   {
@@ -503,6 +624,16 @@ const createServiceRuntimeContext = (id: string): ServiceRuntimeContext => {
  *   image: "hashicorp/http-echo",
  *   port: 5678,
  *   publicDomain: false,
+ * });
+ * ```
+ *
+ * **Example:** Adopt an existing generated domain
+ * ```typescript
+ * const api = yield* Railway.Service("Api", {
+ *   project: site,
+ *   image: "hashicorp/http-echo",
+ *   port: 5678,
+ *   publicDomain: { adopt: "existing.up.railway.app" },
  * });
  * ```
  *
@@ -592,6 +723,21 @@ const createServiceRuntimeContext = (id: string): ServiceRuntimeContext => {
  * });
  * ```
  *
+ * ### Start command
+ * `startCommand` overrides the command Railway runs when the container
+ * starts. Omit it to keep the current command, or pass `null` to clear an
+ * existing start command back to the image's own default.
+ *
+ * **Example:** Clear a start command
+ * ```typescript
+ * const api = yield* Railway.Service("Api", {
+ *   project: site,
+ *   image: "ghcr.io/acme/api:1.2.0",
+ *   port: 8080,
+ *   startCommand: null,
+ * });
+ * ```
+ *
  * ### Pre-deploy
  * Railway runs `preDeploy.command` after the image build and before
  * start — the same setting as the dashboard Pre-deploy Command.
@@ -602,6 +748,15 @@ const createServiceRuntimeContext = (id: string): ServiceRuntimeContext => {
  *   project: site,
  *   image: "hashicorp/http-echo",
  *   preDeploy: { command: "bun --cwd apps/api migrate" },
+ * });
+ * ```
+ *
+ * **Example:** Fail a pre-deploy that runs longer than 5 minutes
+ * ```typescript
+ * const api = yield* Railway.Service("Api", {
+ *   project: site,
+ *   image: "hashicorp/http-echo",
+ *   preDeploy: { command: "bun --cwd apps/api migrate", timeoutSeconds: 300 },
  * });
  * ```
  *
@@ -636,9 +791,12 @@ const createServiceRuntimeContext = (id: string): ServiceRuntimeContext => {
  *
  * **Example:** Volume
  * ```typescript
+ * const Site = Railway.Project("Site");
+ * const Data = Railway.Volume("Data", { project: Site, mountPath: "/data" });
+ *
  * export default class Api extends Railway.Service<Api>()(
  *   "Api",
- *   { project: Site, image: "hashicorp/http-echo", port: 5678 },
+ *   { project: Site, main: import.meta.url, port: 3000 },
  *   Effect.gen(function* () {
  *     const disk = yield* Railway.MountVolume(Data, { path: "/data" });
  *     return {
@@ -652,10 +810,12 @@ const createServiceRuntimeContext = (id: string): ServiceRuntimeContext => {
  * Return methods next to `fetch`. Another Service or Function binds
  * this class and calls them over `{name}.railway.internal` with a
  * shared token. Public `*.up.railway.app` requests to `/__rpc__/*`
- * get 401.
+ * that reach the service get 401.
  *
- * **Example:** Bind a Service
+ * **Example:** The Service (`query.ts`)
  * ```typescript
+ * export const Site = Railway.Project("Site");
+ *
  * export default class Query extends Railway.Service<Query>()(
  *   "Query",
  *   { project: Site, main: import.meta.url },
@@ -665,6 +825,11 @@ const createServiceRuntimeContext = (id: string): ServiceRuntimeContext => {
  *     };
  *   }),
  * ) {}
+ * ```
+ *
+ * **Example:** The caller (`api.ts`)
+ * ```typescript
+ * import Query, { Site } from "./query.ts";
  *
  * export default class Api extends Railway.Function<Api>()(
  *   "Api",
@@ -678,6 +843,26 @@ const createServiceRuntimeContext = (id: string): ServiceRuntimeContext => {
  *     };
  *   }),
  * ) {}
+ * ```
+ *
+ * ### Reference an existing Service
+ * `Railway.Service.lookup` finds a service this stack does not manage, by
+ * name in a project or by id, and its instance in an environment. Pass it
+ * wherever a Service goes, such as a Variable's `service`. Nothing is written
+ * to state, so `destroy` never touches it. The deploy fails with
+ * `LookupNotFoundError` when nothing matches.
+ *
+ * **Example:** Set a variable on a service made in the dashboard
+ * ```typescript
+ * const projectId = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+ * const project = Railway.Project.lookup({ projectId });
+ * const web = Railway.Service.lookup({ projectId, name: "web" });
+ * yield* Railway.Variable("ApiUrl", {
+ *   project,
+ *   service: web,
+ *   name: "API_URL",
+ *   value: "https://api.example.com",
+ * });
  * ```
  *
  * ### Module-scope declarations
@@ -697,30 +882,36 @@ const createServiceRuntimeContext = (id: string): ServiceRuntimeContext => {
  * });
  * ```
  *
+ * ### Destroying needs project Admin <!-- api-prose -->
+ * Only a project Admin can delete a Railway service. A "Can edit" member can
+ * deploy and update this Service, but destroy fails with
+ * `Railway.DeleteNeedsAdmin` and the Service stays in state. Destroy again with
+ * an Admin token.
+ *
  * @resource
  * @product Service
  */
-export const Service: Platform<Service, ServiceServices, ServiceShape, ServiceRuntimeContext> =
-  Platform("Railway.Service", {
-    createRuntimeContext: createServiceRuntimeContext,
-    transformProps: (id, props) =>
-      Effect.gen(function* () {
-        if (globalThis.__ALCHEMY_RUNTIME__) return props;
-        const project = Effect.isEffect(props.project)
-          ? yield* props.project as Effect.Effect<Project, never, Providers>
-          : props.project;
-        const environment =
-          props.environment === undefined
-            ? undefined
-            : Effect.isEffect(props.environment)
-              ? yield* props.environment as Effect.Effect<ServiceEnvironment, never, Providers>
-              : props.environment;
-        // Only a hosted program (`main`) serves RPC and reads the token. An
-        // image-, repo- or context-built Service gets none: minting one leaves
-        // its props unresolved at plan time, so an existing service could not
-        // be adopted.
-        if (!props.main) return { ...props, project, environment };
-        const rpcToken = yield* mintRpcToken(id);
-        return { ...props, project, environment, rpcToken };
-      }),
-  });
+export const Service: Platform<Service, ServiceServices, ServiceShape, ServiceRuntimeContext> &
+  LookupMethod<Service> = Platform("Railway.Service", {
+  createRuntimeContext: createServiceRuntimeContext,
+  transformProps: (id, props) =>
+    Effect.gen(function* () {
+      if (globalThis.__ALCHEMY_RUNTIME__) return props;
+      const project = Effect.isEffect(props.project)
+        ? yield* props.project as Effect.Effect<Project | ProjectRef, never, Providers>
+        : props.project;
+      const environment =
+        props.environment === undefined
+          ? undefined
+          : Effect.isEffect(props.environment)
+            ? yield* props.environment as Effect.Effect<ServiceEnvironment, never, Providers>
+            : props.environment;
+      // Only a hosted program (`main`) serves RPC and reads the token. An
+      // image-, repo- or context-built Service gets none: minting one leaves
+      // its props unresolved at plan time, so an existing service could not
+      // be adopted.
+      if (!props.main) return { ...props, project, environment };
+      const rpcToken = yield* mintRpcToken(id);
+      return { ...props, project, environment, rpcToken };
+    }),
+});

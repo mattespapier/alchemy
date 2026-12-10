@@ -26,9 +26,11 @@ import {
   idOf,
   projectIdOf,
 } from "./GraphQL.ts";
+import { decodeServiceConfigSlice } from "./internal/environmentPatch.ts";
 import { refuseRacedCreate, resolveAdopt } from "./internal/racedCreate.ts";
 import { listLiveProjectServices } from "./internal/serviceQueries.ts";
 import { sanitizeRailwayName } from "./Metadata.ts";
+import { isRailwayHost } from "./MountVolume.ts";
 import { listInOwnedProjects } from "./Project.ts";
 import type { Providers } from "./Providers.ts";
 import { withEnvironmentConfigLock } from "./transient.ts";
@@ -113,6 +115,36 @@ const readServiceNetworkConfig = Effect.fn(function* (environmentId: string, ser
     hasService: service !== undefined && service.isDeleted !== true,
     privateNetworkEndpoint: service?.networking?.privateNetworkEndpoint ?? null,
   };
+});
+
+/**
+ * The service's private host, from `config` when the caller already read the environment's.
+ * Pass `{ known: true }` when `config` was already fetched (even if `undefined`) so it does not
+ * refetch.
+ */
+export const observePrivateHost = Effect.fn(function* (
+  environmentId: string,
+  serviceId: string,
+  serviceName: string,
+  config?: unknown,
+  options?: { readonly known?: boolean; readonly projectId?: string },
+) {
+  const defaultHost = `${serviceName}.railway.internal`;
+  const raw =
+    config !== undefined || options?.known === true
+      ? config
+      : yield* readEnvironmentConfig({
+          id: environmentId,
+          projectId: options?.projectId,
+        }).pipe(
+          Effect.map((environment) => environment.config),
+          Effect.catchTag("RailwayNotFound", () => Effect.succeed(undefined)),
+        );
+  if (raw === undefined) return defaultHost;
+  const service = yield* decodeServiceConfigSlice(raw, serviceId, ServiceNetworkSlice).pipe(
+    Effect.catchTag("SchemaError", () => Effect.succeed(undefined)),
+  );
+  return `${service?.networking?.privateNetworkEndpoint ?? serviceName}.railway.internal`;
 });
 
 export class PrivateNetworkConfigPending extends Data.TaggedError(
@@ -603,6 +635,7 @@ export type PrivateNetworkEndpoint = Resource<
 >;
 
 const resolvePrivateNetworkEndpointProps = <PropsReq = never>(
+  id: string,
   props:
     | PropsInput<PrivateNetworkEndpointProps>
     | Effect.Effect<InputProps<PrivateNetworkEndpointProps>, never, PropsReq>,
@@ -616,6 +649,14 @@ const resolvePrivateNetworkEndpointProps = <PropsReq = never>(
       !Config.isConfig(resolved.name) && isEffectOf<string | undefined>(resolved.name)
         ? yield* resolved.name
         : resolved.name;
+    // The service reconciles before this endpoint renames it, so it takes the prefix
+    // as a binding.
+    const host = Output.isResourceExpr(service) ? service.src : service;
+    if (isRailwayHost(host)) {
+      yield* host.bind`Railway.PrivateNetworkEndpoint(${id})`({
+        privateEndpoint: name ?? null,
+      });
+    }
     return { ...resolved, network, service, name };
   });
 
@@ -687,7 +728,7 @@ export const PrivateNetworkEndpoint: typeof PrivateNetworkEndpointResource = Obj
     props:
       | PropsInput<PrivateNetworkEndpointProps>
       | Effect.Effect<InputProps<PrivateNetworkEndpointProps>, never, PropsReq>,
-  ) => PrivateNetworkEndpointResource(id, resolvePrivateNetworkEndpointProps(props)),
+  ) => PrivateNetworkEndpointResource(id, resolvePrivateNetworkEndpointProps(id, props)),
   PrivateNetworkEndpointResource,
 );
 

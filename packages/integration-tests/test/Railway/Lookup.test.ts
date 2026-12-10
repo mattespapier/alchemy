@@ -65,6 +65,7 @@ test.provider(
       const lookups = [
         ["Project", Railway.Project.lookup({ projectId: missing })],
         ["Environment", Railway.Environment.lookup({ projectId, environmentId: missing })],
+        ["Service", Railway.Service.lookup({ projectId, environmentId, serviceId: missing })],
         ["Postgres", Railway.Postgres.lookup({ projectId, environmentId, serviceId: missing })],
         ["MySQL", Railway.MySQL.lookup({ projectId, environmentId, serviceId: missing })],
         ["Redis", Railway.Redis.lookup({ projectId, environmentId, serviceId: missing })],

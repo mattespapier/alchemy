@@ -845,19 +845,20 @@ const syncEnv = Effect.fn(function* (input: {
   projectId: string;
   environmentId: string;
   serviceId: string;
-  desired: Record<string, string>;
+  desired: Record<string, string | Redacted.Redacted<string>>;
 }) {
   if (Object.keys(input.desired).length === 0) return false;
   const observed = yield* listVariableMap(input.projectId, input.environmentId, input.serviceId);
   let changed = false;
   for (const [name, value] of Object.entries(input.desired)) {
-    if (observed[name] !== value) {
+    const raw = Redacted.isRedacted(value) ? Redacted.value(value) : value;
+    if (observed[name] !== raw) {
       yield* upsertVariable({
         projectId: input.projectId,
         environmentId: input.environmentId,
         serviceId: input.serviceId,
         name,
-        value,
+        value: raw,
       });
       changed = true;
     }
