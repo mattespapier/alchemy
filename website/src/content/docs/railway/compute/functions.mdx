@@ -164,8 +164,8 @@ yield* Railway.execSandbox({
 ## Cloud agents
 
 A persistent coding-agent VM. Sleep keeps the disk; wake re-runs the
-entrypoint. Variables are create-only and may use
-[`Railway.ref`](/providers/railway/ref).
+entrypoint. Variables may use [`Railway.ref`](/providers/railway/ref); changing
+them replaces the VM and loses its disk.
 
 ```typescript
 const agent = yield* Railway.CloudAgent("Coder", {

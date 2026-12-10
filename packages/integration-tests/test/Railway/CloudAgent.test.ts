@@ -1,93 +1,121 @@
 import * as Railway from "@alchemy.run/railway";
 import { expect } from "@alchemy.run/test";
-import * as Test from "@alchemy.run/test/Alchemy";
-import { Query } from "@distilled.cloud/core/query";
-import { Railway as RailwayApi } from "@distilled.cloud/railway";
 import * as Provider from "alchemy/Provider";
 import * as Effect from "effect/Effect";
 import { MinimumLogLevel } from "effect/References";
-import * as Result from "effect/Result";
-import * as Schedule from "effect/Schedule";
-import { railwayApi } from "./limit.ts";
-import { suitePartition } from "./suiteProject.ts";
+import { testName } from "../names.ts";
+import { deleteAgent, listLive, waitUntilAgentGone } from "./cloudAgentQueries.ts";
+import { makeRailwayPartitionTest } from "./railwayTest.ts";
 
-const { test } = Test.make({ limit: railwayApi, providers: Railway.providers() });
+const { partition: sharedPartition, inPartition } = makeRailwayPartitionTest(
+  { providers: Railway.providers() },
+  "CloudAgent",
+);
 
 const logLevel = Effect.provideService(MinimumLogLevel, process.env.DEBUG ? "Debug" : "Info");
 
-// Cloud agents are Priority Boarding. Unentitled workspaces reject
-// `cloudAgentCreate` with a typed plan/auth tag. The probe always runs
-// and pins that tag. When the token is entitled the same test continues
-// through the resource create+list+delete lifecycle.
+const entitled = !!process.env.RAILWAY_TEST_CLOUD_AGENT;
 
-// `cloudAgents` declares no not-found error; a missing environment
-// surfaces as an empty list.
-const listLive = Query.fn((environmentId: string) =>
-  RailwayApi.cloudAgents({ environmentId, mine: true }).pipe(
-    Query.map((agent) => ({
-      id: agent.id,
-      name: agent.name,
-      status: agent.status,
-      environmentId: agent.environmentId,
-      projectId: agent.projectId,
-    })),
-  ),
+// Cloud agents need Priority Boarding; without it the workspace refuses the agent with one typed tag.
+inPartition.skipIf(entitled)(
+  "a workspace without Priority Boarding refuses a CloudAgent with RailwayForbidden",
+  (stack) =>
+    Effect.gen(function* () {
+      yield* stack.destroy();
+      const refused = yield* stack
+        .deploy(
+          Effect.gen(function* () {
+            const { environment } = yield* sharedPartition;
+            return yield* Railway.CloudAgent("Coder", { environment });
+          }),
+        )
+        .pipe(Effect.flip);
+      expect(refused._tag).toEqual("RailwayForbidden");
+      yield* stack.destroy();
+    }).pipe(Effect.ensuring(stack.destroy().pipe(Effect.ignore)), logLevel),
+  {
+    tags: [
+      "provider:railway",
+      "provider:railway:cloudagent",
+      "provider:railway:projectenvironment",
+      "live",
+    ],
+    timeout: 120_000,
+  },
 );
 
-const waitUntilAgentGone = (environmentId: string, cloudAgentId: string) =>
-  listLive(environmentId).pipe(
-    Effect.map((items) =>
-      items.some((agent) => agent.id === cloudAgentId && agent.status !== "DELETING")
-        ? ("found" as const)
-        : ("gone" as const),
-    ),
-    Effect.repeat({
-      schedule: Schedule.spaced("1 second"),
-      until: (status) => status === "gone",
-      times: 10,
-    }),
-  );
+const agentProgram = (props: { name: string; variables?: Record<string, string> }) =>
+  Effect.gen(function* () {
+    const { project, environment } = yield* sharedPartition;
+    const agent = yield* Railway.CloudAgent("Coder", { environment, ...props });
+    return { project, environment, agent };
+  });
 
-const deleteAgent = Query.fn((id: string) => RailwayApi.cloudAgentDelete({ id }));
+// Runs only where RAILWAY_TEST_CLOUD_AGENT says the workspace has Priority Boarding.
+inPartition.skipIf(!entitled)(
+  "create, list, rename and replace on variables, then delete a cloud agent",
+  (stack) =>
+    Effect.gen(function* () {
+      yield* stack.destroy();
+      const name = testName("coder");
+      const created = yield* stack.deploy(agentProgram({ name, variables: { A: "1" } }));
 
-const createCloudAgent = Query.fn((input: { environmentId: string; name: string }) => {
-  const agent = RailwayApi.cloudAgentCreate({ input });
-  return { id: agent.id };
-});
+      expect(created.agent.name).toEqual(name);
+      expect(created.agent.environmentId).toEqual(created.environment.environmentId);
+      expect(created.agent.projectId).toEqual(created.project.projectId);
+      expect(created.agent.createdAt).toEqual(expect.any(String));
 
-test.provider(
+      const listed = yield* listLive(created.environment.environmentId);
+      const fetched = listed.find((agent) => agent.id === created.agent.cloudAgentId);
+      expect(fetched?.name).toEqual(name);
+
+      const renamed = yield* stack.deploy(
+        agentProgram({ name: `${name}-b`, variables: { A: "1" } }),
+      );
+      expect(renamed.agent.cloudAgentId).not.toEqual(created.agent.cloudAgentId);
+      expect(
+        yield* waitUntilAgentGone(created.environment.environmentId, created.agent.cloudAgentId),
+      ).toEqual("gone");
+
+      const revalued = yield* stack.deploy(
+        agentProgram({ name: `${name}-b`, variables: { A: "2" } }),
+      );
+      expect(revalued.agent.cloudAgentId).not.toEqual(renamed.agent.cloudAgentId);
+      expect(
+        yield* waitUntilAgentGone(renamed.environment.environmentId, renamed.agent.cloudAgentId),
+      ).toEqual("gone");
+
+      yield* deleteAgent(revalued.agent.cloudAgentId);
+      expect(
+        yield* waitUntilAgentGone(revalued.environment.environmentId, revalued.agent.cloudAgentId),
+      ).toEqual("gone");
+
+      yield* stack.destroy();
+      expect(
+        yield* waitUntilAgentGone(revalued.environment.environmentId, revalued.agent.cloudAgentId),
+      ).toEqual("gone");
+    }).pipe(Effect.ensuring(stack.destroy().pipe(Effect.ignore)), logLevel),
+  {
+    tags: [
+      "provider:railway",
+      "provider:railway:cloudagent",
+      "provider:railway:projectenvironment",
+      "live",
+    ],
+    timeout: 240_000,
+  },
+);
+
+// Runs only where RAILWAY_TEST_CLOUD_AGENT says the workspace has Priority Boarding.
+inPartition.skipIf(!entitled)(
   "create, list, and delete a cloud agent",
   (stack) =>
     Effect.gen(function* () {
       yield* stack.destroy();
 
-      const projectOnly = yield* stack.deploy(
-        Effect.gen(function* () {
-          const { project, environment } = yield* suitePartition;
-          return { project, environment };
-        }),
-      );
-
-      const probe = yield* Effect.result(
-        createCloudAgent({
-          environmentId: projectOnly.environment.environmentId,
-          name: projectOnly.project.name,
-        }),
-      );
-      if (Result.isFailure(probe)) {
-        expect(
-          ["RailwayForbidden", "RailwayPlanLimitExceeded"].includes(probe.failure._tag),
-        ).toEqual(true);
-        yield* stack.destroy();
-        return;
-      }
-
-      yield* deleteAgent(probe.success.id);
-      yield* waitUntilAgentGone(projectOnly.environment.environmentId, probe.success.id);
-
       const created = yield* stack.deploy(
         Effect.gen(function* () {
-          const { project, environment } = yield* suitePartition;
+          const { project, environment } = yield* sharedPartition;
           const agent = yield* Railway.CloudAgent("Coder", { environment });
           return { project, environment, agent };
         }),
@@ -130,7 +158,7 @@ test.provider(
         created.agent.cloudAgentId,
       );
       expect(agentGone).toEqual("gone");
-    }).pipe(logLevel),
+    }).pipe(Effect.ensuring(stack.destroy().pipe(Effect.ignore)), logLevel),
   {
     tags: [
       "provider:railway",

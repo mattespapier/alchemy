@@ -6,15 +6,19 @@ import {
 } from "@distilled.cloud/railway";
 import { Unowned } from "alchemy/AdoptPolicy";
 import { isResolved } from "alchemy/Diff";
+import * as Output from "alchemy/Output";
 import * as Provider from "alchemy/Provider";
 import { Resource } from "alchemy/Resource";
+import { yieldDeclared } from "alchemy/Util/effect";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import * as Redacted from "effect/Redacted";
-import { waitUntilDeleted } from "./GraphQL.ts";
+import { waitUntilDeleted, idPending, environmentIdOf, projectIdOf } from "./GraphQL.ts";
+import { resolveRacedCreate } from "./internal/racedCreate.ts";
 import { createRailwayName, matchesAlchemyPhysicalName, sanitizeRailwayName } from "./Metadata.ts";
-import { ownedProjects, projectEnvironmentIds } from "./Project.ts";
+import { listInOwnedProjects } from "./Project.ts";
 import type { Providers } from "./Providers.ts";
+import { retryDeleteOnShortRateLimit } from "./transient.ts";
 
 const agentFields = <E>(agent: Query<RailwayCloudAgent, E>) => ({
   id: agent.id,
@@ -52,15 +56,17 @@ export interface CloudAgentProps {
    */
   environment: Ref<CloudAgentEnvironment>;
   /**
-   * Agent name. Unique per environment for this user. If omitted, a
-   * unique name is generated from the stack, stage and logical ID.
-   * Changing it replaces the agent — Railway has no rename API.
+   * Agent name. Unique per environment for this user. Changing it
+   * replaces the agent because Railway has no rename API.
+   *
+   * @default generated from the stack, stage and logical ID
    */
   name?: string;
   /**
    * Variables written to the agent at create time. Values may be
-   * Railway reference templates (`Railway.ref(...)`). Create-only;
-   * ignored on update. Never persisted in attributes.
+   * Railway reference templates (`Railway.ref(...)`). Railway cannot
+   * update them on a VM, so changing them replaces the agent. Never
+   * persisted in attributes.
    */
   variables?: Record<string, string>;
 }
@@ -95,6 +101,18 @@ export type CloudAgent = Resource<
   Providers
 >;
 
+const resolveCloudAgentProps = (
+  props: CloudAgentProps | Effect.Effect<CloudAgentProps, never, Providers>,
+): Effect.Effect<CloudAgentProps, never, Providers> =>
+  Effect.gen(function* () {
+    const resolved = Effect.isEffect(props) ? yield* props : props;
+    if (globalThis.__ALCHEMY_RUNTIME__) return resolved;
+    const environment = yield* yieldDeclared(resolved.environment);
+    return { ...resolved, environment };
+  });
+
+const CloudAgentResource = Resource<CloudAgent>("Railway.CloudAgent");
+
 /**
  * A Railway.CloudAgent is a persistent coding-agent VM in an
  * environment. Sleep keeps the disk; wake re-runs the entrypoint.
@@ -115,9 +133,10 @@ export type CloudAgent = Resource<
  * });
  * ```
  *
- * :::caution[Changing `environment` or `name` replaces the agent]
- * Railway has no cloud-agent update API. A new VM is created, then
- * the old one is deleted — the disk is not copied.
+ * :::caution[Changing `environment`, `name` or `variables` replaces the agent]
+ * Railway has no cloud-agent update API. Changing `variables` with an explicit
+ * `name` deletes the old VM first to free the name; other replacements create
+ * the new VM first, then delete the old one. The disk is not copied.
  * :::
  *
  * ### A stable name
@@ -126,6 +145,7 @@ export type CloudAgent = Resource<
  *
  * **Example:** Explicit name
  * ```typescript
+ * const site = yield* Railway.Project("Site");
  * const agent = yield* Railway.CloudAgent("Coder", {
  *   environment: site,
  *   name: "reviews",
@@ -133,12 +153,15 @@ export type CloudAgent = Resource<
  * ```
  *
  * ### Variables
- * `variables` are create-only. Pair them with a new agent — Railway
- * does not update variables on an existing VM. Values may reference
- * other services via `Railway.ref`.
+ * `variables` are written when the agent is created. Railway cannot
+ * update them on an existing VM, so changing them replaces the agent.
+ * Values may reference other services via `Railway.ref`. Railway resolves a
+ * ref by service name, so the database below sets `name` to its logical id.
  *
  * **Example:** Variables at create
  * ```typescript
+ * const site = yield* Railway.Project("Site");
+ * const db = yield* Railway.Postgres("Db", { project: site, name: "Db" });
  * const agent = yield* Railway.CloudAgent("Coder", {
  *   environment: site,
  *   variables: {
@@ -154,8 +177,9 @@ export type CloudAgent = Resource<
  *
  * **Example:** Sleep then wake
  * ```typescript
- * yield* Railway.sleepCloudAgent(agent);
- * yield* Railway.wakeCloudAgent(agent);
+ * const cloudAgentId = "ca_123";
+ * yield* Railway.sleepCloudAgent(cloudAgentId);
+ * yield* Railway.wakeCloudAgent(cloudAgentId);
  * ```
  *
  * ### Module-scope declarations
@@ -175,12 +199,20 @@ export type CloudAgent = Resource<
  * @resource
  * @product Cloud Agent
  */
-export const CloudAgent = Resource<CloudAgent>("Railway.CloudAgent");
+export const CloudAgent: typeof CloudAgentResource = Object.assign(
+  (id: string, props: CloudAgentProps | Effect.Effect<CloudAgentProps, never, Providers>) =>
+    CloudAgentResource(id, resolveCloudAgentProps(props)),
+  CloudAgentResource,
+);
 
 export class CloudAgentNotCreated extends Data.TaggedError("Railway.CloudAgentNotCreated")<{
   resourceName: string;
   environmentId: string;
-}> {}
+}> {
+  override get message(): string {
+    return `Railway did not return a cloud agent named "${this.resourceName}" in environment ${this.environmentId} after creating it.`;
+  }
+}
 
 export class CloudAgentEnvironmentRequired extends Data.TaggedError(
   "Railway.CloudAgentEnvironmentRequired",
@@ -212,32 +244,17 @@ const resolveName = (id: string, name: string | undefined, existing?: string) =>
     return yield* createRailwayName(id);
   });
 
+/** Variables in key order, so reordering them is not a change. */
+const varsKey = (vars: Record<string, string> | undefined) =>
+  vars === undefined || Object.keys(vars).length === 0
+    ? undefined
+    : JSON.stringify(Object.entries(vars).sort(([a], [b]) => a.localeCompare(b)));
+
 const isGone = (agent: CloudRow | undefined) => agent === undefined || agent.status === "DELETING";
-
-const environmentIdOf = (value: unknown): string | undefined => {
-  if (value === null || typeof value !== "object") return undefined;
-  const rec = value as { environmentId?: unknown };
-  return typeof rec.environmentId === "string" && rec.environmentId.length > 0
-    ? rec.environmentId
-    : undefined;
-};
-
-const projectIdOf = (value: unknown): string | undefined => {
-  if (value === null || typeof value !== "object") return undefined;
-  const rec = value as { projectId?: unknown };
-  return typeof rec.projectId === "string" && rec.projectId.length > 0 ? rec.projectId : undefined;
-};
 
 const cloudAgents = Query.fn((environmentId: string) =>
   Railway.cloudAgents({ environmentId, mine: true }).pipe(Query.map(agentFields)),
 );
-
-const listAgents = (environmentId: string) =>
-  cloudAgents(environmentId).pipe(
-    Effect.catchTag(["RailwayForbidden", "RailwayPlanLimitExceeded"], () =>
-      Effect.succeed([] as CloudRow[]),
-    ),
-  );
 
 const cloudAgentCreate = Query.fn(
   (input: { environmentId: string; name: string; variables?: Record<string, string> }) =>
@@ -256,13 +273,15 @@ const cloudAgentSleep = Query.fn((id: string) => agentFields(Railway.cloudAgentS
 
 const cloudAgentWake = Query.fn((id: string) => agentFields(Railway.cloudAgentWake({ id })));
 
-const cloudAgentDelete = Query.fn((id: string) => Railway.cloudAgentDelete({ id }));
+const cloudAgentDelete = retryDeleteOnShortRateLimit(
+  Query.fn((id: string) => Railway.cloudAgentDelete({ id })),
+);
 
 const findById = (environmentId: string, id: string) =>
-  listAgents(environmentId).pipe(Effect.map((items) => items.find((agent) => agent.id === id)));
+  cloudAgents(environmentId).pipe(Effect.map((items) => items.find((agent) => agent.id === id)));
 
 const findByName = (environmentId: string, name: string) =>
-  listAgents(environmentId).pipe(
+  cloudAgents(environmentId).pipe(
     Effect.map((items) => items.find((agent) => !isGone(agent) && agent.name === name)),
   );
 
@@ -301,29 +320,58 @@ export const CloudAgentProvider = () =>
     stables: ["cloudAgentId", "environmentId", "projectId", "createdAt"],
     nuke: { dependsOn: ["Railway.Project"] },
 
-    diff: Effect.fn(function* ({ news, output }) {
-      if (news === undefined || !isResolved(news)) return undefined;
-      if (output === undefined) return undefined;
-      const nextEnvironmentId = environmentIdOf(news.environment);
-      const environmentChanged =
-        nextEnvironmentId !== undefined && nextEnvironmentId !== output.environmentId;
-      const nameChanged = news.name !== undefined && sanitizeRailwayName(news.name) !== output.name;
-      if (environmentChanged || nameChanged) {
+    diff: Effect.fn(function* ({ id, news, olds, output }) {
+      if (news === undefined || output === undefined) return undefined;
+      if (Output.isExpr(news) || !("environment" in news)) {
         return { action: "replace" as const };
       }
-      return undefined;
+      const { environment, ...rest } = news;
+      if (idPending(environment, "environmentId")) {
+        return { action: "replace" as const };
+      }
+      const nextEnvironmentId = environmentIdOf(environment);
+      const environmentChanged =
+        nextEnvironmentId !== undefined && nextEnvironmentId !== output.environmentId;
+      if (environmentChanged) {
+        return { action: "replace" as const };
+      }
+      if (!isResolved<Omit<CloudAgentProps, "environment">>(rest)) {
+        const sameOrUnknownExplicitName =
+          rest.name !== undefined &&
+          (!isResolved(rest.name) || sanitizeRailwayName(rest.name) === output.name);
+        return sameOrUnknownExplicitName
+          ? { action: "replace" as const, deleteFirst: true }
+          : { action: "replace" as const };
+      }
+      const desiredName = yield* resolveName(
+        id,
+        rest.name,
+        olds?.name === undefined ? output.name : undefined,
+      );
+      const nameChanged = desiredName !== output.name;
+      const variablesChanged =
+        olds !== undefined && varsKey(rest.variables) !== varsKey(olds.variables);
+      if (nameChanged) {
+        return { action: "replace" as const };
+      }
+      if (variablesChanged) {
+        return rest.name !== undefined
+          ? { action: "replace" as const, deleteFirst: true }
+          : { action: "replace" as const };
+      }
+      return { action: "noop" as const };
     }),
 
-    read: Effect.fn(function* ({ id, olds, output }) {
+    read: Effect.fn(function* ({ id, olds, output, previous }) {
       const name = yield* resolveName(id, olds?.name, output?.name);
       const environmentId =
         output?.environmentId ??
         (olds !== undefined ? environmentIdOf(olds.environment) : undefined);
       if (environmentId === undefined) return undefined;
       const found =
-        (output?.cloudAgentId !== undefined
+        output?.cloudAgentId !== undefined && output.cloudAgentId.length > 0
           ? yield* findById(environmentId, output.cloudAgentId)
-          : undefined) ?? (yield* findByName(environmentId, name));
+          : yield* findByName(environmentId, name);
       if (found === undefined || isGone(found)) return undefined;
       const attrs = toAttrs(found, {
         name,
@@ -332,53 +380,68 @@ export const CloudAgentProvider = () =>
           output?.projectId ?? (olds !== undefined ? projectIdOf(olds.environment) : undefined),
       });
       if (output !== undefined) return attrs;
-      return matchesAlchemyPhysicalName(found.name) ? attrs : Unowned(attrs);
+      if (previous?.cloudAgentId === found.id) return attrs;
+      return olds?.name === undefined && matchesAlchemyPhysicalName(found.name)
+        ? attrs
+        : Unowned(attrs);
     }),
 
-    list: Effect.fn(function* () {
-      const projects = yield* ownedProjects();
-      const rows = yield* Effect.forEach(projects, (project) =>
-        Effect.gen(function* () {
-          const envIds = yield* projectEnvironmentIds(project);
-          const nested = yield* Effect.forEach(envIds, (environmentId) =>
-            listAgents(environmentId).pipe(
+    list: () =>
+      listInOwnedProjects(
+        "cloudAgent",
+        ({ project, environmentIds, owns }) =>
+          Effect.forEach(environmentIds, (environmentId) =>
+            cloudAgents(environmentId).pipe(
+              // A workspace without Priority Boarding has no agents for nuke to delete.
+              Effect.catchTag(["RailwayForbidden", "RailwayPlanLimitExceeded"], () =>
+                Effect.succeed([] as CloudRow[]),
+              ),
               Effect.map((agents) =>
                 agents
-                  .filter((agent) => !isGone(agent) && matchesAlchemyPhysicalName(agent.name))
+                  .filter(
+                    (agent) =>
+                      !isGone(agent) &&
+                      owns("cloudAgent", { id: agent.id, name: agent.name ?? "" }, environmentId),
+                  )
                   .map((agent) => toAttrs(agent, { environmentId, projectId: project.projectId })),
               ),
             ),
-          );
-          return nested.flat();
-        }),
-      );
-      const seen = new Set<string>();
-      const unique: CloudAgent["Attributes"][] = [];
-      for (const row of rows.flat()) {
-        if (seen.has(row.cloudAgentId)) continue;
-        seen.add(row.cloudAgentId);
-        unique.push(row);
-      }
-      return unique;
-    }),
+          ).pipe(Effect.map((nested) => nested.flat())),
+        (row) => row.cloudAgentId,
+      ),
 
-    reconcile: Effect.fn(function* ({ id, news, output }) {
-      const props = news ?? ({} as CloudAgentProps);
+    reconcile: Effect.fn(function* ({ id, fqn, news, olds, output }) {
+      const props = news;
       const environmentId = environmentIdOf(props.environment) ?? output?.environmentId;
       if (environmentId === undefined) {
         return yield* new CloudAgentEnvironmentRequired({
           message: "CloudAgent requires a resolved Railway.Project or Railway.Environment",
         });
       }
-      const name = yield* resolveName(id, props.name, output?.name);
+      const name = yield* resolveName(
+        id,
+        props.name,
+        olds === undefined || olds.name === undefined ? output?.name : undefined,
+      );
       const projectId = projectIdOf(props.environment) ?? output?.projectId ?? "";
 
-      let current =
-        output?.cloudAgentId !== undefined
-          ? yield* findById(environmentId, output.cloudAgentId)
-          : undefined;
-      if (current === undefined || isGone(current)) {
-        current = yield* findByName(environmentId, name);
+      const gateColdAgent = (found: CloudRow) =>
+        resolveRacedCreate(found, {
+          name,
+          fqn,
+          generated:
+            (output?.cloudAgentId === undefined || output.cloudAgentId.length === 0) &&
+            props.name === undefined,
+          resourceType: "Railway.CloudAgent",
+          logicalId: id,
+        });
+
+      let current: CloudRow | undefined;
+      if (output?.cloudAgentId !== undefined && output.cloudAgentId.length > 0) {
+        current = yield* findById(environmentId, output.cloudAgentId);
+      } else {
+        const byName = yield* findByName(environmentId, name);
+        current = byName === undefined ? undefined : yield* gateColdAgent(byName);
       }
 
       if (current === undefined || isGone(current)) {
@@ -386,11 +449,16 @@ export const CloudAgentProvider = () =>
           environmentId,
           name,
           ...(props.variables !== undefined ? { variables: props.variables } : {}),
-        }).pipe(Effect.catchTag("RailwayValidationError", () => Effect.undefined));
-        current =
-          created !== undefined && !isGone(created)
-            ? created
-            : yield* findByName(environmentId, name);
+        }).pipe(
+          Effect.catchTag("RailwayValidationError", (error) =>
+            findByName(environmentId, name).pipe(
+              Effect.flatMap((found) =>
+                found !== undefined ? gateColdAgent(found) : Effect.fail(error),
+              ),
+            ),
+          ),
+        );
+        current = !isGone(created) ? created : yield* findByName(environmentId, name);
       }
 
       if (current === undefined || isGone(current)) {
@@ -403,9 +471,16 @@ export const CloudAgentProvider = () =>
     delete: Effect.fn(function* ({ output }) {
       const cloudAgentId = output.cloudAgentId;
       if (cloudAgentId.length === 0) return;
-      yield* cloudAgentDelete(cloudAgentId);
-      if (output.environmentId.length > 0) {
-        yield* waitUntilGone(output.environmentId, cloudAgentId);
+      let present = output.environmentId.length === 0;
+      if (!present) {
+        const found = yield* findById(output.environmentId, cloudAgentId);
+        present = !isGone(found);
+      }
+      if (present) {
+        yield* cloudAgentDelete(cloudAgentId);
+        if (output.environmentId.length > 0) {
+          yield* waitUntilGone(output.environmentId, cloudAgentId);
+        }
       }
     }),
   });
