@@ -93,6 +93,14 @@ import {
   type ServiceDomainRecord,
 } from "./ServiceDomain.ts";
 import { serviceIpv6Egress, syncServiceIpv6Egress } from "./ServiceIpv6Egress.ts";
+import {
+  limitsPatch,
+  serviceLimits,
+  syncServiceLimits,
+  validateServiceLimits,
+  type ServiceLimits,
+  type ServiceLimitsInput,
+} from "./ServiceLimits.ts";
 import { readServicePlacement, syncServicePlacement } from "./ServiceRegion.ts";
 import { withEnvironmentConfigLock } from "./transient.ts";
 import { queuedUploadOf, uploadDeployTarball, uploadMessage } from "./Up.ts";
@@ -270,6 +278,16 @@ export interface FunctionProps<
    */
   replicas?: number;
   /**
+   * Per-replica resource limits (`deploy.limitOverride.containers`), matching
+   * the dashboard's Resource Limits setting. Omit to leave existing limits
+   * alone; pass `null` to clear both limits on Railway, or `{ cpu: null }` /
+   * `{ memoryBytes: null }` to clear a single field while leaving the other
+   * untouched.
+   *
+   * @default unset (keeps existing Railway limits)
+   */
+  limits?: ServiceLimitsInput;
+  /**
    * Port published on the generated service domain. Passed as
    * `serviceDomainCreate.targetPort`. Omit to let Railway detect it.
    */
@@ -327,6 +345,8 @@ export type Function<Env extends Record<string, any> = Record<string, any>> = Re
     ipv6Egress: boolean | undefined;
     /** Replicas Railway runs, summed across `deploy.multiRegionConfig`. */
     replicas: number | undefined;
+    /** Observed per-replica resource limits, if any are set. */
+    limits: ServiceLimits | undefined;
     /** Port published on the generated service domain. */
     port: number | undefined;
     /**
@@ -566,6 +586,20 @@ const resolveFunctionProps = (
  *   project: site,
  *   source: `console.log("hi");`,
  *   ipv6Egress: true,
+ * });
+ * ```
+ *
+ * ### Resource limits
+ * `limits` caps each replica's vCPUs and memory (`memoryBytes`). Omit it
+ * to leave existing limits alone; pass `null` to clear both limits on
+ * Railway.
+ *
+ * **Example:** Per-replica CPU and memory limits
+ * ```typescript
+ * const ping = yield* Railway.Function("Ping", {
+ *   project: site,
+ *   path: "./fn.ts",
+ *   limits: { cpu: 1, memoryBytes: 2_000_000_000 },
  * });
  * ```
  *
@@ -1052,6 +1086,7 @@ const toAttrs = (input: {
   region: string | undefined;
   ipv6Egress: boolean | undefined;
   replicas?: number | undefined;
+  limits: ServiceLimits | undefined;
   boundEnvKeys?: string[];
   privateHost?: string;
 }): Function["Attributes"] => ({
@@ -1066,6 +1101,7 @@ const toAttrs = (input: {
   region: input.region,
   ipv6Egress: input.ipv6Egress,
   replicas: input.replicas ?? input.instance?.numReplicas ?? undefined,
+  limits: input.limits,
   port: input.port ?? input.domain?.targetPort,
   dnsName: input.privateHost ?? `${input.service.name}.railway.internal`,
   rpcToken: Redacted.make(input.rpcToken),
@@ -1214,6 +1250,12 @@ export const FunctionProvider = () =>
                 )
               : Option.none<boolean>();
           const ipv6Egress = Option.getOrUndefined(rawIpv6Egress);
+          const limits =
+            placement?.config !== undefined
+              ? yield* serviceLimits(placement.config, found.id).pipe(
+                  Effect.catchTag("SchemaError", () => Effect.succeed(undefined)),
+                )
+              : undefined;
           const privateHost =
             resolvedEnvId.length > 0
               ? yield* observePrivateHost(resolvedEnvId, found.id, found.name, placement?.config, {
@@ -1236,6 +1278,7 @@ export const FunctionProvider = () =>
               region: placement?.region,
               replicas: placement?.replicas,
               ipv6Egress,
+              limits,
               boundEnvKeys: output?.boundEnvKeys,
             }),
             output,
@@ -1279,6 +1322,10 @@ export const FunctionProvider = () =>
               ? { action: "replace" as const, deleteFirst: true }
               : { action: "replace" as const };
           }
+          const limits = "limits" in news ? news.limits : undefined;
+          if (limits !== undefined && !Effect.isEffect(limits) && isResolved(limits)) {
+            yield* validateServiceLimits(limits);
+          }
           if (output.rpcToken !== undefined && !Redacted.isRedacted(output.rpcToken)) {
             return { action: "update" as const };
           }
@@ -1299,6 +1346,11 @@ export const FunctionProvider = () =>
               if (hash !== output.code.hash) {
                 return { action: "update" as const };
               }
+            }
+          }
+          if (news.limits !== undefined) {
+            if (limitsPatch(news.limits, output.limits) !== undefined) {
+              return { action: "update" as const };
             }
           }
           return undefined;
@@ -1370,6 +1422,7 @@ export const FunctionProvider = () =>
                       rpcToken: "",
                       region: instance.region ?? undefined,
                       ipv6Egress: undefined,
+                      limits: undefined,
                     }),
                   ];
                 }),
@@ -1402,6 +1455,7 @@ export const FunctionProvider = () =>
             region: undefined,
             ipv6Egress: undefined,
             replicas: undefined,
+            limits: undefined,
             port,
             dnsName: `${dnsPrefix}.railway.internal`,
             rpcToken: Redacted.make(plainEnvValue(news.rpcToken) ?? ""),
@@ -1432,6 +1486,7 @@ export const FunctionProvider = () =>
             });
           }
           const name = yield* resolveName(id, props.name, output?.name);
+          yield* validateServiceLimits(props.limits);
           const bound = collectBindingState(bindings ?? []);
           yield* assertHostDisk({ name, mounts: bound.mounts });
           const program = hostedProgramProps(
@@ -1648,6 +1703,18 @@ export const FunctionProvider = () =>
             if (upload !== undefined && ipv6Egress !== output?.ipv6Egress) needsDeploy = true;
           }
 
+          if (props.limits !== undefined) {
+            const limitsSync = yield* syncServiceLimits({
+              environmentId,
+              projectId,
+              serviceId: current.id,
+              limits: props.limits,
+              knownConfig,
+            });
+            knownConfig = limitsSync.knownConfig;
+            if (limitsSync.changed) needsDeploy = true;
+          }
+
           const envChanged = yield* syncEnv({
             projectId,
             environmentId,
@@ -1821,6 +1888,12 @@ export const FunctionProvider = () =>
           } else {
             ipv6Egress = prePostIpv6;
           }
+          const limits =
+            pinned.config !== undefined
+              ? yield* serviceLimits(pinned.config, current.id).pipe(
+                  Effect.catchTag("SchemaError", () => Effect.succeed(undefined)),
+                )
+              : undefined;
 
           const postPatched =
             pinned.patched || (props.ipv6Egress !== undefined && prePostIpv6 !== props.ipv6Egress);
@@ -1898,6 +1971,7 @@ export const FunctionProvider = () =>
             region: pinned.region,
             replicas: pinned.replicas,
             ipv6Egress,
+            limits,
             boundEnvKeys: Object.keys(bound.env),
           });
         }),

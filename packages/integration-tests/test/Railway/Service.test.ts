@@ -4,7 +4,7 @@ import { collect, DeleteNeedsAdmin, projectServices } from "@alchemy.run/railway
 import { serviceCheckSuites } from "@alchemy.run/railway/ServiceChecks";
 import { serviceImageUpdates } from "@alchemy.run/railway/ServiceImageUpdates";
 import { serviceIpv6Egress } from "@alchemy.run/railway/ServiceIpv6Egress";
-import { serviceLimitsOf } from "@alchemy.run/railway/ServiceLimits";
+import { serviceLimits } from "@alchemy.run/railway/ServiceLimits";
 import { activeReplicaRegions, serviceRegionPlacement } from "@alchemy.run/railway/ServiceRegion";
 import { withEnvironmentConfigLock } from "@alchemy.run/railway/transient";
 import { assert, describe, expect } from "@alchemy.run/test";
@@ -2642,12 +2642,13 @@ test.provider(
           return { api };
         });
       const placedConfig = (serviceId: string, environmentId: string, projectId: string) =>
-        readEnvironmentConfig(environmentId, projectId).pipe(
-          Effect.map(({ config }) => ({
+        Effect.gen(function* () {
+          const { config } = yield* readEnvironmentConfig(environmentId, projectId);
+          return {
             placement: activeReplicaRegions(serviceRegionPlacement(config, serviceId)),
-            limits: serviceLimitsOf(config, serviceId),
-          })),
-        );
+            limits: yield* serviceLimits(config, serviceId),
+          };
+        });
 
       const first = scaled(2, { cpu: 1, memoryBytes: 1_000_000_000 });
       const created = yield* stack.deploy(first);
@@ -3089,6 +3090,126 @@ inPartition(
     }).pipe(logLevel),
   {
     tags: ["provider:railway", "provider:railway:service", "live"],
+    timeout: 300_000,
+  },
+);
+
+inPartition(
+  "sets, partially updates, keeps when omitted, and clears a service's resource limits on null",
+  (stack) =>
+    Effect.gen(function* () {
+      yield* stack.destroy();
+
+      const deployWith = (limits?: Railway.ServiceLimitsInput, checkLookup?: boolean) =>
+        stack.deploy(
+          Effect.gen(function* () {
+            const { project, environment } = yield* sharedPartition;
+            const api = yield* Railway.Service("Limits", {
+              project,
+              environment,
+              image: "hashicorp/http-echo",
+              port: 5678,
+              publicDomain: false,
+              ...(limits !== undefined ? { limits } : {}),
+            });
+            const fn = yield* Railway.Function("LimitsFn", {
+              project,
+              environment,
+              source: 'Bun.serve({ port: 3000, fetch: () => new Response("ok") });',
+              http: false,
+              ...(limits !== undefined ? { limits } : {}),
+            });
+            const lookedUp = checkLookup
+              ? Railway.Service.lookup({
+                  serviceId: api.serviceId,
+                  environmentId: api.environmentId,
+                })
+              : undefined;
+            return { api, fn, lookedUp };
+          }),
+        );
+
+      const created = yield* deployWith({ cpu: 1, memoryBytes: 1_000_000_000 });
+      expect(created.api.limits).toEqual({ cpu: 1, memoryBytes: 1_000_000_000 });
+      expect(created.fn.limits).toEqual({ cpu: 1, memoryBytes: 1_000_000_000 });
+
+      const createdConfig = yield* readEnvironmentConfig(
+        created.api.environmentId,
+        created.api.projectId,
+      );
+      expect(yield* serviceLimits(createdConfig.config, created.api.serviceId)).toEqual({
+        cpu: 1,
+        memoryBytes: 1_000_000_000,
+      });
+      expect(yield* serviceLimits(createdConfig.config, created.fn.serviceId)).toEqual({
+        cpu: 1,
+        memoryBytes: 1_000_000_000,
+      });
+
+      const initialDrift = yield* Drift.detect(stack).pipe(Effect.provide(stack.state));
+      expect(initialDrift.resources.Limits?.action).toEqual("unchanged");
+      expect(initialDrift.resources.LimitsFn?.action).toEqual("unchanged");
+
+      const updated = yield* deployWith({ memoryBytes: 2_000_000_000 });
+      expect(updated.api.serviceId).toEqual(created.api.serviceId);
+      expect(updated.api.limits).toEqual({ cpu: 1, memoryBytes: 2_000_000_000 });
+      expect(updated.fn.limits).toEqual({ cpu: 1, memoryBytes: 2_000_000_000 });
+
+      // Omitting `limits` leaves the current limits alone on Railway.
+      const leftByOmit = yield* deployWith(undefined, true);
+      expect(leftByOmit.api.serviceId).toEqual(created.api.serviceId);
+      expect(leftByOmit.api.limits).toEqual({ cpu: 1, memoryBytes: 2_000_000_000 });
+      expect(leftByOmit.fn.limits).toEqual({ cpu: 1, memoryBytes: 2_000_000_000 });
+      expect(leftByOmit.lookedUp?.limits).toEqual({ cpu: 1, memoryBytes: 2_000_000_000 });
+
+      const omittedConfig = yield* readEnvironmentConfig(
+        created.api.environmentId,
+        created.api.projectId,
+      );
+      expect(yield* serviceLimits(omittedConfig.config, created.api.serviceId)).toEqual({
+        cpu: 1,
+        memoryBytes: 2_000_000_000,
+      });
+      expect(yield* serviceLimits(omittedConfig.config, created.fn.serviceId)).toEqual({
+        cpu: 1,
+        memoryBytes: 2_000_000_000,
+      });
+
+      const omittedDrift = yield* Drift.detect(stack).pipe(Effect.provide(stack.state));
+      expect(omittedDrift.resources.Limits?.action).toEqual("unchanged");
+      expect(omittedDrift.resources.LimitsFn?.action).toEqual("unchanged");
+
+      // Explicit `limits: null` clears both limits on Railway.
+      const cleared = yield* deployWith(null, true);
+      expect(cleared.api.serviceId).toEqual(created.api.serviceId);
+      expect(cleared.api.limits).toBeUndefined();
+      expect(cleared.fn.limits).toBeUndefined();
+      expect(cleared.lookedUp?.limits).toBeUndefined();
+
+      const clearedConfig = yield* readEnvironmentConfig(
+        created.api.environmentId,
+        created.api.projectId,
+      );
+      expect(yield* serviceLimits(clearedConfig.config, created.api.serviceId)).toBeUndefined();
+      expect(yield* serviceLimits(clearedConfig.config, created.fn.serviceId)).toBeUndefined();
+
+      const clearedDrift = yield* Drift.detect(stack).pipe(Effect.provide(stack.state));
+      expect(clearedDrift.resources.Limits?.action).toEqual("unchanged");
+      expect(clearedDrift.resources.LimitsFn?.action).toEqual("unchanged");
+
+      yield* stack.destroy();
+      expect(yield* waitUntilGone(created.api.serviceId)).toEqual("gone");
+      expect(yield* waitUntilGone(created.fn.serviceId)).toEqual("gone");
+    }).pipe(Effect.ensuring(stack.destroy().pipe(Effect.ignore)), logLevel),
+  {
+    tags: [
+      "provider:railway",
+      "provider:railway:project",
+      "provider:railway:projectenvironment",
+      "provider:railway:service",
+      "provider:railway:function",
+      "live",
+    ],
     timeout: 300_000,
   },
 );

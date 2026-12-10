@@ -192,6 +192,21 @@ const api = yield* Railway.Service("Api", {
 });
 ```
 
+## Resource limits
+
+`limits` caps each replica's vCPUs (`cpu`) and memory (`memoryBytes`).
+Omit `limits` to leave existing limits alone on Railway; pass `limits: null`
+to clear both limits.
+
+```typescript
+const api = yield* Railway.Service("Api", {
+  project: site,
+  image: "hashicorp/http-echo",
+  port: 5678,
+  limits: { cpu: 1, memoryBytes: 4_000_000_000 },
+});
+```
+
 ## GitHub source, build, start, cron
 
 `repo` is the third source, next to `image` and `main`. Requires a

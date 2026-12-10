@@ -1971,5 +1971,57 @@ describe(
         expect(Redacted.isRedacted(envOf("Service")?.SECRET)).toBe(true);
       }),
     );
+
+    test(
+      "rejects invalid ServiceLimits during Plan.make before apply",
+      Effect.gen(function* () {
+        const ref = { projectId: "proj-1", environmentId: "env-1", workspaceId: "ws-1" };
+        yield* seedStack(TEST_STACK, {
+          Api: createdRow(
+            "Api",
+            "Railway.Service",
+            { project: ref, image: "hashicorp/http-echo", port: 5678 },
+            {
+              serviceId: "svc-1",
+              name: "api",
+              projectId: "proj-1",
+              environmentId: "env-1",
+              image: "hashicorp/http-echo",
+              repo: undefined,
+              healthcheckPath: undefined,
+              healthcheckTimeout: undefined,
+              replicas: 1,
+              buildCommand: undefined,
+              startCommand: undefined,
+              cronSchedule: undefined,
+              rootDirectory: undefined,
+              region: "us-west2",
+              limits: undefined,
+              port: 5678,
+              url: undefined,
+              domain: undefined,
+              dnsName: "api.railway.internal",
+              rpcToken: Redacted.make("tok-1"),
+              domainId: undefined,
+              deploymentId: "dep-1",
+              code: { hash: "hash-1" },
+            },
+          ),
+        });
+
+        const error = yield* Effect.flip(
+          runPlan(
+            TEST_STACK,
+            Railway.Service("Api", {
+              project: ref,
+              image: "hashicorp/http-echo",
+              port: 5678,
+              limits: { cpu: -1 },
+            }),
+          ),
+        );
+        expect(error).toBeInstanceOf(Railway.ServiceLimitsInvalid);
+      }),
+    );
   },
 );

@@ -99,7 +99,13 @@ import {
   type ObservedImageUpdates,
 } from "./ServiceImageUpdates.ts";
 import { serviceIpv6Egress, syncServiceIpv6Egress } from "./ServiceIpv6Egress.ts";
-import { serviceLimitsOf, syncServiceLimits, type ServiceLimits } from "./ServiceLimits.ts";
+import {
+  limitsPatch,
+  serviceLimits,
+  syncServiceLimits,
+  validateServiceLimits,
+  type ServiceLimits,
+} from "./ServiceLimits.ts";
 import {
   readServicePlacement,
   serviceRegionPlacement,
@@ -116,6 +122,7 @@ export {
   ServiceImageUpdatesNotApplied,
 } from "./ServiceImageUpdates.ts";
 export { ServiceIpv6EgressNotApplied } from "./ServiceIpv6Egress.ts";
+export { ServiceLimitsInvalid, ServiceLimitsNotApplied } from "./ServiceLimits.ts";
 export {
   ServiceRegionNotApplied,
   ServiceReplicasInvalid,
@@ -996,7 +1003,9 @@ const decodeServiceConfigAttrs = Effect.fn(function* (input: {
       waitForChecks: undefined,
     };
   }
-  const limits = serviceLimitsOf(input.config, input.serviceId);
+  const limits = yield* serviceLimits(input.config, input.serviceId).pipe(
+    Effect.catchTag("SchemaError", () => Effect.succeed(undefined)),
+  );
   const rawIpv6Egress = yield* serviceIpv6Egress(input.config, input.serviceId).pipe(
     Effect.catchTag("SchemaError", () => Effect.succeedNone),
   );
@@ -1234,6 +1243,10 @@ export const ServiceProvider = () =>
               ? { action: "replace" as const, deleteFirst: true }
               : { action: "replace" as const };
           }
+          const limits = "limits" in news ? news.limits : undefined;
+          if (limits !== undefined && !Effect.isEffect(limits) && isResolved(limits)) {
+            yield* validateServiceLimits(limits);
+          }
           if (output.rpcToken !== undefined && !Redacted.isRedacted(output.rpcToken)) {
             return { action: "update" as const };
           }
@@ -1256,6 +1269,11 @@ export const ServiceProvider = () =>
           } else if (source.mode === "context") {
             const hash = yield* hashRailwayLocalContext(source);
             if (hash !== output.code.hash) {
+              return { action: "update" as const };
+            }
+          }
+          if (news.limits !== undefined) {
+            if (limitsPatch(news.limits, output.limits) !== undefined) {
               return { action: "update" as const };
             }
           }
@@ -1487,6 +1505,7 @@ export const ServiceProvider = () =>
             return yield* new ServicePreDeployTimeoutInvalid({ timeoutSeconds: preDeployTimeout });
           }
           const name = yield* resolveName(id, props.name, output?.name);
+          yield* validateServiceLimits(props.limits);
           const source = yield* resolveRailwayServiceSource(props);
           // Image update policy belongs to `source.image`. `main`, `context`
           // and `repo` services have no image source to update, so fail
@@ -1844,18 +1863,16 @@ export const ServiceProvider = () =>
           if (prePlaced !== undefined) {
             knownConfig = { config: prePlaced.config };
           }
-          // A limits patch redeploys the service by itself.
-          let limits =
-            props.limits !== undefined
-              ? yield* syncServiceLimits({
-                  environmentId,
-                  projectId,
-                  serviceId,
-                  limits: props.limits,
-                })
-              : undefined;
           if (props.limits !== undefined) {
-            knownConfig = undefined;
+            const limitsSync = yield* syncServiceLimits({
+              environmentId,
+              projectId,
+              serviceId,
+              limits: props.limits,
+              knownConfig,
+            });
+            knownConfig = limitsSync.knownConfig;
+            if (limitsSync.changed) needsDeploy = true;
           }
           const placeIpv6Egress = () =>
             syncServiceIpv6Egress({
@@ -2118,9 +2135,7 @@ export const ServiceProvider = () =>
             serviceId,
             hasRepo: sourceRepo !== undefined,
           });
-          if (props.limits === undefined) {
-            limits = observedConfig.limits;
-          }
+          const limits = observedConfig.limits;
           ipv6Egress =
             props.ipv6Egress !== undefined && observedConfig.ipv6Egress !== props.ipv6Egress
               ? yield* placeIpv6Egress()

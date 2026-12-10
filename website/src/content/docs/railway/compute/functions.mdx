@@ -142,6 +142,20 @@ const job = yield* Railway.Function("Cleanup", {
 });
 ```
 
+## Resource limits
+
+`limits` caps each replica's vCPUs (`cpu`) and memory (`memoryBytes`).
+Omit `limits` to leave existing limits alone on Railway; pass `limits: null`
+to clear both limits.
+
+```typescript
+const ping = yield* Railway.Function("Ping", {
+  project: site,
+  path: "./fn.ts",
+  limits: { cpu: 0.5, memoryBytes: 1_000_000_000 },
+});
+```
+
 ## Marketplace templates
 
 `templateId` is a marketplace UUID or code (`postgres`). Pass a

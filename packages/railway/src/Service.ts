@@ -17,7 +17,7 @@ import type { Providers } from "./Providers.ts";
 import { serveRailwayRpc } from "./rpc-server.ts";
 import { mintRpcToken } from "./rpc-token.ts";
 import type { ImageUpdates, ObservedImageUpdates } from "./ServiceImageUpdates.ts";
-import type { ServiceLimits } from "./ServiceLimits.ts";
+import type { ServiceLimits, ServiceLimitsInput } from "./ServiceLimits.ts";
 
 /**
  * A resource-valued prop: the resource itself, or an Effect that produces
@@ -25,7 +25,7 @@ import type { ServiceLimits } from "./ServiceLimits.ts";
  */
 type Ref<T> = T | Effect.Effect<T, never, Providers>;
 
-export type { ExtraFile, RailwayBuildOptions, ServiceLimits };
+export type { ExtraFile, RailwayBuildOptions, ServiceLimits, ServiceLimitsInput };
 export type {
   ImageUpdates,
   ImageUpdateTagMode,
@@ -126,11 +126,15 @@ export interface ServiceProps extends PlatformProps {
    */
   replicas?: number;
   /**
-   * Resource limits of each replica: Railway's *Resource Limits*
-   * (`deploy.limitOverride`). A limit left out is left as it is; omit the
-   * prop and the current limits are left alone.
+   * Per-replica resource limits (`deploy.limitOverride.containers`), matching
+   * the dashboard's Resource Limits setting. Omit to leave existing limits
+   * alone; pass `null` to clear both limits on Railway, or `{ cpu: null }` /
+   * `{ memoryBytes: null }` to clear a single field while leaving the other
+   * untouched.
+   *
+   * @default unset (keeps existing Railway limits)
    */
-  limits?: ServiceLimits;
+  limits?: ServiceLimitsInput;
   /**
    * Port the process listens on. Written to `PORT` and used as the
    * generated domain's target port. Pass `5678` for
@@ -405,7 +409,7 @@ export type Service = Resource<
     healthcheckTimeout: number | undefined;
     /** Observed replica count, across every region. */
     replicas: number | undefined;
-    /** Observed resource limits of each replica, if any are set. */
+    /** Observed per-replica resource limits, if any are set. */
     limits: ServiceLimits | undefined;
     /** Observed build command. */
     buildCommand: string | undefined;
@@ -670,6 +674,21 @@ const createServiceRuntimeContext = (id: string): ServiceRuntimeContext => {
  *     tagMode: "semver",
  *     schedule: [{ day: 6, startHour: 2, endHour: 6 }],
  *   },
+ * });
+ * ```
+ *
+ * ### Resource limits
+ * `limits` caps each replica's vCPUs and memory (`memoryBytes`). Omit it
+ * to leave existing limits alone; pass `null` to clear both limits on
+ * Railway.
+ *
+ * **Example:** Per-replica CPU and memory limits
+ * ```typescript
+ * const api = yield* Railway.Service("Api", {
+ *   project: site,
+ *   image: "hashicorp/http-echo",
+ *   port: 5678,
+ *   limits: { cpu: 1, memoryBytes: 4_000_000_000 },
  * });
  * ```
  *
