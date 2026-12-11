@@ -65,13 +65,18 @@ import { withEnvironmentConfigLock } from "./transient.ts";
 import { uploadDeployTarball } from "./Up.ts";
 import { attachVolumeToService, listServiceVolumes } from "./Volume.ts";
 
-export { ServiceIpv6EgressNotApplied } from "./ServiceIpv6Egress.ts";
+export { ServiceWaitForChecksNotApplied } from "./ServiceChecks.ts";
 export {
   ServiceImageUpdatesInvalid,
   ServiceImageUpdatesNotApplied,
 } from "./ServiceImageUpdates.ts";
-export { ServiceWaitForChecksNotApplied } from "./ServiceChecks.ts";
-export { ServiceRegionNotApplied } from "./ServiceRegion.ts";
+export { ServiceIpv6EgressNotApplied } from "./ServiceIpv6Egress.ts";
+export {
+  ServiceRegionNotApplied,
+  ServiceReplicasInvalid,
+  ServiceReplicasNeedRegion,
+  ServiceReplicasNotApplied,
+} from "./ServiceRegion.ts";
 
 const serviceFields = <E>(service: Query<RailwayService, E>) => ({
   id: service.id,
