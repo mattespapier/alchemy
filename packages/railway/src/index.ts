@@ -17,8 +17,10 @@ export * from "./DeleteObject.ts";
 export * from "./DeleteObjectHttp.ts";
 export * from "./GetObject.ts";
 export * from "./GetObjectHttp.ts";
+export { CreateOutcomeUnknown, DeleteNeedsAdmin, ResourceDeletionPending } from "./GraphQL.ts";
 export * from "./HeadObject.ts";
 export * from "./HeadObjectHttp.ts";
+export { DeploymentListTimedOut } from "./internal/deploymentWait.ts";
 export * from "./ListObjectsV2.ts";
 export * from "./ListObjectsV2Http.ts";
 export * from "./PutObject.ts";
@@ -39,7 +41,16 @@ export {
 export * from "./Function.ts";
 export type { InferEnv } from "./InferEnv.ts";
 export * from "./Group.ts";
-export * from "./Metadata.ts";
+export {
+  createRailwayEnvironmentName,
+  createRailwayName,
+  matchesAlchemyPhysicalName,
+  RAILWAY_ENVIRONMENT_NAME_MAX_LENGTH,
+  RAILWAY_NAME_MAX_LENGTH,
+  sanitize,
+  sanitizeRailwayEnvironmentName,
+  sanitizeRailwayName,
+} from "./Metadata.ts";
 export * from "./MountVolume.ts";
 export * from "./Postgres.ts";
 export * from "./PrivateNetwork.ts";

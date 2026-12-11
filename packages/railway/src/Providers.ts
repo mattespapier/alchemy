@@ -24,6 +24,7 @@ import { Function, FunctionProvider } from "./Function.ts";
 import { GetObjectHttp } from "./GetObjectHttp.ts";
 import { Group, GroupProvider } from "./Group.ts";
 import { HeadObjectHttp } from "./HeadObjectHttp.ts";
+import { RailwayClientStateLive } from "./internal/clientState.ts";
 import { ListObjectsV2Http } from "./ListObjectsV2Http.ts";
 import { Mongo, MongoProvider } from "./Mongo.ts";
 import { MountVolumeLive } from "./MountVolume.ts";
@@ -165,6 +166,7 @@ export const providers = () =>
     ),
     Layer.provideMerge(fromCredentials()),
     Layer.provideMerge(workspaceCacheLayer()),
+    Layer.provideMerge(RailwayClientStateLive),
     Layer.provideMerge(GraphQLLive),
     Layer.provideMerge(Credentials.fromAuthProvider()),
     Layer.provideMerge(RailwayAuth),

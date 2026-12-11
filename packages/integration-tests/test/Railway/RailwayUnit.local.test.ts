@@ -3,6 +3,10 @@ import type {
   RailwayAuthConfig,
   RailwayResolvedCredentials,
 } from "@alchemy.run/railway/AuthProvider";
+import {
+  matchesAlchemyEnvironmentName,
+  matchesAlchemyPhysicalName,
+} from "@alchemy.run/railway/Metadata";
 import { describe, expect, it } from "@alchemy.run/test";
 import { ConfigError } from "@distilled.cloud/core/errors";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -15,6 +19,28 @@ import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
 
 const unitTags = ["unit", "provider:railway", "local"];
+
+describe("Railway physical-name ownership", { tags: unitTags }, () => {
+  it("rejects names a person chose that look like generated ones", () => {
+    const handMade = [
+      "my-production",
+      "billing-database",
+      "acme-frontend",
+      "mycompanyproductionbackups",
+      "alchsuite-testlive",
+      "zealous-blessing",
+      "sincere-perception",
+      "billing-database-production-bkup",
+      "postgres",
+    ];
+    expect(handMade.filter((name) => matchesAlchemyPhysicalName(name))).toEqual([]);
+  });
+
+  it("still takes extra environments named before createRailwayEnvironmentName", () => {
+    expect(matchesAlchemyEnvironmentName("app-preview-dev-lbgiglj3f7rp2zng")).toBe(true);
+    expect(matchesAlchemyEnvironmentName("my-production")).toBe(false);
+  });
+});
 
 const authLayer = (env: Record<string, string>) =>
   RailwayAuth.pipe(

@@ -9,5 +9,5 @@ import type { Limit } from "@alchemy.run/test";
  */
 export const railwayApi: Limit = {
   label: "railway-api",
-  permits: Number(process.env.ALCHEMY_TEST_RAILWAY_PERMITS ?? 4),
+  permits: Number(process.env.ALCHEMY_TEST_RAILWAY_PERMITS ?? 3),
 };

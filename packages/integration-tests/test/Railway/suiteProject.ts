@@ -7,8 +7,8 @@ import { Environment } from "@alchemy.run/railway/ProjectEnvironment";
  * One Railway project for the live test process. Not a stack resource —
  * tests pass it as `project:` so `stack.destroy()` cannot delete it.
  *
- * Named so `matchesAlchemyPhysicalName` still lists it (service `list()`
- * walks owned projects) and `pnpm nuke` can reclaim it.
+ * Its name is not one Alchemy generates, so `pnpm nuke` never deletes the
+ * project.
  */
 import { Query } from "@distilled.cloud/core/query";
 import { GraphQLLive, Railway } from "@distilled.cloud/railway";
@@ -121,17 +121,16 @@ const acquire = Effect.gen(function* () {
   Effect.provide(Layer.mergeAll(GraphQLLive, fromAuthProvider().pipe(Layer.provide(RailwayAuth)))),
 );
 
+/** Process-cached create-or-get of the suite project's attributes. */
+export const suiteProjectAttributes = Effect.runSync(Effect.cached(acquire.pipe(Effect.orDie)));
+
 /**
- * Process-cached create-or-get. Yield it inside a test or pass the
- * Effect as `project:` (resource-valued props accept Effects).
+ * {@link suiteProjectAttributes} as a Project. Yield it inside a test or pass
+ * the Effect as `project:` (resource-valued props accept Effects).
  */
-export const suiteProject = Effect.runSync(
-  Effect.cached(
-    acquire.pipe(
-      Effect.map((attrs) => attrs as unknown as Project),
-      Effect.orDie,
-    ),
-  ),
+// Website composite resources type `project` as Project rather than ProjectRef.
+export const suiteProject = suiteProjectAttributes.pipe(
+  Effect.map((attrs) => attrs as unknown as Project),
 );
 
 /**

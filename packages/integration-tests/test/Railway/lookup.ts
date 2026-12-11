@@ -4,17 +4,15 @@ import * as Core from "@alchemy.run/test/Core";
 import * as Output from "alchemy/Output";
 import * as Effect from "effect/Effect";
 import * as Predicate from "effect/Predicate";
-import * as Redacted from "effect/Redacted";
 import * as Schedule from "effect/Schedule";
+import { reveal } from "../Utils/Reveal.ts";
 
 // Fields Railway changes as a deployment settles after a write.
 const volatile = /^(updatedAt|deploymentId)$/;
 
 // Redacted values compare by what they hold.
 const plain = (value: unknown): unknown =>
-  JSON.parse(
-    JSON.stringify(value, (_, v: unknown) => (Redacted.isRedacted(v) ? Redacted.value(v) : v)),
-  );
+  JSON.parse(JSON.stringify(value, (_, v: unknown) => reveal(v)));
 
 /**
  * Look a just-deployed resource up from a second stack that only plans,

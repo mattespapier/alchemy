@@ -1,5 +1,6 @@
 import { Query } from "@distilled.cloud/core/query";
 import { Railway } from "@distilled.cloud/railway";
+import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Schedule from "effect/Schedule";
 
@@ -23,13 +24,16 @@ const readVolumeInstance = Query.fn((id: string) => {
 });
 
 /** Poll `volumeInstance({id})` until Railway reports the instance gone. */
-export const waitUntilVolumeGone = (volumeInstanceId: string) =>
+export const waitUntilVolumeGone = (
+  volumeInstanceId: string,
+  spacing: Duration.Input = "2 seconds",
+) =>
   readVolumeInstance(volumeInstanceId).pipe(
     Effect.map((instance) => (isGoneInstance(instance) ? ("gone" as const) : ("found" as const))),
     Effect.catchTag("RailwayNotFound", () => Effect.succeed("gone" as const)),
     Effect.repeat({
-      schedule: Schedule.spaced("1 second"),
+      schedule: Schedule.spaced(spacing),
       until: (status) => status === "gone",
-      times: 10,
+      times: 8,
     }),
   );
