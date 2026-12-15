@@ -32,7 +32,7 @@ export const Site = Railway.Project("Site");
 
 The volume is disconnected until a Service mounts it. `mountPath` is
 the path in the container. `region` must match the Service from
-Part 2 — a Volume cannot move, and attaching across regions fails
+Part 2 — an unmounted Volume cannot move, and attaching across regions fails
 the deploy.
 
 ## Mount a disk into the Service

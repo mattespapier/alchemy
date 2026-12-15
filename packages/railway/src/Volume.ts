@@ -11,15 +11,28 @@ import * as Provider from "alchemy/Provider";
 import { Resource } from "alchemy/Resource";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Option from "effect/Option";
 import * as Schedule from "effect/Schedule";
-import * as Semaphore from "effect/Semaphore";
-import * as Stream from "effect/Stream";
-import { environmentVolumes, waitUntilDeleted } from "./GraphQL.ts";
-import { createRailwayName, matchesAlchemyPhysicalName } from "./Metadata.ts";
-import { MultipleVolumes } from "./MountVolume.ts";
-import { ownedProjects, type Project, type ProjectRef } from "./Project.ts";
+import * as Schema from "effect/Schema";
+import {
+  collect,
+  environmentVolumes,
+  projectEnvironments,
+  volumeInstancesIn,
+  environmentIdOf,
+  idOf,
+  projectIdOf,
+} from "./GraphQL.ts";
+import { RailwayClientState } from "./internal/clientState.ts";
+import { deleteVolumeIfOrphaned, deleteVolumeInEnvironment } from "./internal/environmentVolume.ts";
+import { resolveRacedCreate } from "./internal/racedCreate.ts";
+import { createRailwayName, matchesAlchemyPhysicalName, optionalRailwayName } from "./Metadata.ts";
+import { assertSingleReplica, MultipleVolumes } from "./MountVolume.ts";
+import { listInOwnedProjects, type Project, type ProjectRef } from "./Project.ts";
 import type { Providers } from "./Providers.ts";
-import { waitOutVolumeCreateThrottle } from "./transient.ts";
+import { readServiceReplicas } from "./ServiceRegion.ts";
+import { retryVolumeCreateRateLimit } from "./transient.ts";
 
 const volumeFields = <E>(instance: Query<VolumeInstance, E>) => ({
   id: instance.id,
@@ -63,21 +76,17 @@ export type VolumeService = { readonly serviceId: string };
 
 export interface VolumeProps {
   /**
-   * Volume name. Unique per project. If omitted, a unique name is
-   * generated from the stack, stage and logical ID. Changing it renames
-   * the volume in place via `volumeUpdate`; the volume, its instance and
-   * its data are kept. Removing it later keeps the current name.
-   */
-  name?: string;
-  /**
-   * Parent Railway Project. Changing it replaces the Volume.
+   * Parent Railway Project, or a {@link ProjectRef} (`{ projectId, environmentId }`)
+   * for a project made outside this stack. Changing it replaces the Volume and
+   * deletes its data.
    */
   project: Ref<Project | ProjectRef>;
   /**
    * Environment to deploy the volume instance into. Accepts a
    * `Railway.Project` (primary environment), a `Railway.Environment`, or
-   * `{ environmentId }`. Defaults to the project's primary environment.
-   * Changing it replaces the Volume.
+   * `{ environmentId }`. Changing it replaces the Volume and deletes its data.
+   *
+   * @default the project's primary environment, or the supplied `ProjectRef.environmentId`
    */
   environment?: Ref<VolumeEnvironment>;
   /**
@@ -86,25 +95,52 @@ export interface VolumeProps {
    */
   mountPath: string;
   /**
-   * Region for the volume instance (`us-west2`, `us-east4`, …). If
-   * omitted, Railway picks the default. Changing it replaces the Volume.
+   * Existing Railway volume id to adopt into this stack (for example from the
+   * Railway dashboard or `railway config pull`). Pass a static string id.
+   * Passing `volumeId` is explicit consent to take over an existing unclaimed
+   * volume on first deploy (without needing `--adopt`), keeping its id, data,
+   * and existing name unless `name` is also passed. Fails with
+   * {@link AdoptedVolumeNotFound} if no volume with that id exists in the
+   * target project and environment. Changing `volumeId` to a different id
+   * replaces the Volume (keep the previous volume with `RemovalPolicy.retain()`).
+   */
+  volumeId?: string;
+  /**
+   * Physical volume name (unique per project). When omitted, a new Volume gets
+   * a unique generated name and an adopted Volume keeps its existing name on
+   * Railway. When set on first deploy with `--adopt` or `adopt(true)`, matches
+   * an existing volume of that name in the target environment (or renames the
+   * volume matched by `volumeId`). Changing `name` updates the Volume in place
+   * via `volumeUpdate`. Removing `name` on a later deploy keeps the Volume's
+   * existing name.
+   *
+   * @default a unique generated name (or the existing name when adopting)
+   */
+  name?: string;
+  /**
+   * Region for the volume instance, such as `us-west2`. When omitted on a
+   * mounted volume whose service is pinned to a single region, Alchemy
+   * inherits that service's region; otherwise Railway's workspace default is
+   * used. A mounted Volume moves with its Service, so give the Service the
+   * same region. On an unmounted Volume a change fails with
+   * `Railway.VolumeRegionImmutable`.
+   *
+   * @default Service's pinned region when mounted, otherwise Railway's workspace default
    */
   region?: string;
   /**
    * Service to attach the volume to. If omitted, the volume is
    * disconnected — attach later with MountVolume. Accepts a
    * `Railway.Service` or `{ serviceId }`. Updating it attaches or moves
-   * the volume in place.
+   * the volume in place. Removing it does not detach the volume.
    */
   service?: Ref<VolumeService>;
   /**
-   * Requested provisioned size in megabytes (Railway IaC parity).
+   * Requested size in megabytes.
    *
-   * The public GraphQL `VolumeCreateInput` has no `size`/`sizeMB` field,
-   * and `VolumeInstanceUpdateInput` cannot grow a volume — growing is
-   * Pro-dashboard-only. Alchemy records this prop and reports the cloud
-   * plan default on the observed `sizeMB` attribute. Changing it does
-   * not call an API.
+   * Railway creates every Volume at the plan's default size and the public API
+   * cannot grow it, so a size within the plan is only recorded. A size above the
+   * plan's maximum fails with `Railway.VolumeSizeOverPlanLimit`.
    */
   sizeMB?: number;
 }
@@ -127,7 +163,10 @@ export type Volume = Resource<
     mountPath: string;
     /** Region the instance lives in, if Railway reported one. */
     region: string | undefined;
-    /** Attached service id, if any. */
+    /**
+     * Service this Volume attaches through `service`. A `MountVolume` attach is not
+     * reported here.
+     */
     serviceId: string | undefined;
     /** Observed instance state (`READY`, `UPDATING`, …). */
     state: VolumeState | undefined;
@@ -189,8 +228,9 @@ const VolumeResource = Resource<Volume>("Railway.Volume");
  * to attach at create time.
  *
  * Railway has no labels. Ownership is stamped into the volume name via
- * `createPhysicalName`. `name` and `mountPath` update in place. Changing
- * `project`, `environment`, or `region` replaces the Volume.
+ * `createPhysicalName`. `name` and `mountPath` update in place, and so does
+ * `region` on a mounted Volume. Changing `project` or `environment` replaces
+ * it.
  *
  * @see https://docs.railway.com/guides/volumes
  * @see https://docs.railway.com/integrations/api/manage-volumes
@@ -208,8 +248,16 @@ const VolumeResource = Resource<Volume>("Railway.Volume");
  * });
  * ```
  *
+ * :::caution[A deleted Volume holds its name for 48 hours]
+ * Railway keeps a deleted volume, and its name, for 48 hours. A Volume
+ * deployed again under the same logical ID in that time fails with
+ * {@link VolumeNamePendingDeletion}, which says when the name is free.
+ * :::
+ *
  * :::caution[Changing `project` replaces the Volume]
- * The Volume is created in the new Project. The old Volume is deleted.
+ * The Volume is created empty in the new Project and the old one is deleted
+ * with its data. Its {@link VolumeBackup}s are replaced too, so no snapshot
+ * keeps a copy. Copy the data elsewhere first.
  * :::
  *
  * :::note
@@ -257,11 +305,21 @@ const VolumeResource = Resource<Volume>("Railway.Volume");
  * ```
  *
  * :::caution[Changing `environment` replaces the Volume]
- * The Volume is created in the new environment. The old Volume is deleted.
+ * The Volume is created empty in the new environment and the old one is
+ * deleted with its data. Its {@link VolumeBackup}s are replaced too, so no
+ * snapshot keeps a copy. Copy the data elsewhere first.
+ * :::
+ *
+ * :::note[A fork keeps its copy]
+ * A fork of the environment (`sourceEnvironmentId`, or a pull request
+ * environment) holds the same volume. Deleting the Volume removes only its own
+ * environment's instance, and the fork keeps its data.
  * :::
  *
  * ### Region
- * Omit `region` to use Railway's default. Changing it replaces the Volume.
+ * When `region` is omitted on a mounted Volume whose Service is pinned to a
+ * single region, Alchemy inherits that Service's region; otherwise Railway
+ * defaults to the workspace default.
  *
  * **Example:** Pin a region
  * ```typescript
@@ -272,18 +330,28 @@ const VolumeResource = Resource<Volume>("Railway.Volume");
  * });
  * ```
  *
- * :::caution[Changing `region` replaces the Volume]
- * Volumes cannot move region. A new Volume is created, then the old one
- * is deleted.
+ * :::note[A mounted Volume moves with its Service]
+ * For a Volume attached through `service`, give the Volume and the Service the
+ * same new `region` and Railway migrates the data in one deploy. For a Volume
+ * mounted with `MountVolume`, the Service depends on the Volume, so either
+ * omit `region` on the Volume (and let `Service.region` move both in one
+ * deploy) or move `Service.region` first and update `Volume.region` on the
+ * following deploy. A Volume region that differs from its Service's fails with
+ * `Railway.VolumeRegionNotApplied`, and a migration still running after the
+ * wait fails with `Railway.VolumePending`.
+ * :::
+ *
+ * :::caution[An unmounted Volume cannot change region]
+ * Railway cannot move a Volume no Service mounts, so the deploy fails with
+ * `Railway.VolumeRegionImmutable`. Mount it first, or keep its region.
  * :::
  *
  * ### Size
  * `sizeMB` on attributes is the observed plan default. Railway's public
- * `VolumeCreateInput` has no size field; growing is Pro-dashboard-only.
- * Passing `sizeMB` on props is IaC-parity documentation — it is not
- * applied.
+ * API cannot set or grow a Volume's size. A `sizeMB` above the plan's maximum
+ * fails with `Railway.VolumeSizeOverPlanLimit` before anything is created.
  *
- * **Example:** Observed size
+ * **Example:** Read the plan-default size
  * ```typescript
  * const data = yield* Railway.Volume("Data", {
  *   project: site,
@@ -316,13 +384,33 @@ const VolumeResource = Resource<Volume>("Railway.Volume");
  * :::
  *
  * ### Backups
- * Snapshot a mounted volume with {@link VolumeBackup}. Railway only
- * backups attached volumes. Restore is destructive — see
- * `restoreVolumeBackup`.
+ * Snapshot a mounted volume with {@link VolumeBackup}. `restoreVolumeBackup`
+ * restores into a new volume and redeploys the Service onto it.
  *
  * **Example:** Manual snapshot
  * ```typescript
  * const snap = yield* Railway.VolumeBackup("Nightly", { volume: data });
+ * ```
+ *
+ * ### Protecting the data
+ * Moving a Volume to another project or environment replaces it, and the old
+ * one is deleted with its data. `RemovalPolicy.protect()` (from
+ * `alchemy/RemovalPolicy`) fails any plan that would replace or delete it.
+ * `RemovalPolicy.retain()` keeps the volume on Railway when the stack stops
+ * managing it.
+ *
+ * **Example:** Protect it in production
+ * ```typescript
+ * const data = yield* Railway.Volume("Data", { project: site, mountPath: "/data" }).pipe(
+ *   RemovalPolicy.protect(stack.stage === "prod"),
+ * );
+ * ```
+ *
+ * **Example:** Keep it when it leaves the stack
+ * ```typescript
+ * const data = yield* Railway.Volume("Data", { project: site, mountPath: "/data" }).pipe(
+ *   RemovalPolicy.retain(),
+ * );
  * ```
  *
  * ### Module-scope declarations
@@ -338,6 +426,26 @@ const VolumeResource = Resource<Volume>("Railway.Volume");
  * export const Data = Railway.Volume("Data", {
  *   project: Site,
  *   mountPath: "/data",
+ * });
+ * ```
+ *
+ * ### Adopting an existing volume
+ * Pass `volumeId` to bring an unclaimed volume created in the Railway
+ * dashboard or `railway config pull` under Alchemy management so
+ * `MountVolume` can attach it, keeping its id, data, and current name on
+ * Railway (unless `name` is also passed). Passing `volumeId` is explicit
+ * consent and does not require `--adopt`, and fails with
+ * {@link AdoptedVolumeNotFound} if that id does not exist in the target
+ * project and environment. Adopting by `name` (without `volumeId`) still
+ * requires `--adopt` or `adopt(true)`, failing with `OwnedBySomeoneElse`
+ * otherwise.
+ *
+ * **Example:** Adopt a dashboard volume by id
+ * ```typescript
+ * const data = yield* Railway.Volume("Data", {
+ *   project: site,
+ *   mountPath: "/data",
+ *   volumeId: "0b7c8d9e-1234-5678-9abc-def012345678",
  * });
  * ```
  *
@@ -367,7 +475,52 @@ export const Volume: typeof VolumeResource = Object.assign(
 export class VolumeNotCreated extends Data.TaggedError("Railway.VolumeNotCreated")<{
   resourceName: string;
   projectId: string;
-}> {}
+}> {
+  override get message(): string {
+    return `Railway did not return a volume named "${this.resourceName}" in project ${this.projectId} after creating it.`;
+  }
+}
+
+/**
+ * No volume with the requested `volumeId` exists in the target environment.
+ */
+export class AdoptedVolumeNotFound extends Data.TaggedError("Railway.AdoptedVolumeNotFound")<{
+  /** Requested Railway volume id. */
+  readonly volumeId: string;
+  /** Railway project id. */
+  readonly projectId: string;
+  /** Railway environment id. */
+  readonly environmentId: string;
+}> {
+  override get message(): string {
+    return `Railway volume '${this.volumeId}' does not exist in environment ${this.environmentId} of project ${this.projectId}.`;
+  }
+}
+
+/**
+ * The Volume's name is held by a volume Railway deleted and keeps for 48 hours.
+ * The name is free again at `deletedAt`.
+ */
+export class VolumeNamePendingDeletion extends Data.TaggedError(
+  "Railway.VolumeNamePendingDeletion",
+)<{
+  /** The volume name the Volume needs. */
+  resourceName: string;
+  /** The deleted volume that holds the name, when an environment still lists it. */
+  volumeId?: string;
+  /** The environment that lists the deleted volume. */
+  environmentId?: string;
+  /** When Railway deletes the held volume, when an environment still lists it. */
+  deletedAt?: string;
+}> {
+  override get message(): string {
+    const holder =
+      this.volumeId !== undefined
+        ? `deleted volume ${this.volumeId} in environment ${this.environmentId}`
+        : "a deleted volume no environment lists";
+    return `Railway volume name "${this.resourceName}" is held by ${holder} until ${this.deletedAt ?? "Railway purges it, up to 48 hours after the delete"}.`;
+  }
+}
 
 export class VolumeProjectRequired extends Data.TaggedError("Railway.VolumeProjectRequired")<{
   message: string;
@@ -377,30 +530,65 @@ export class VolumeEnvironmentRequired extends Data.TaggedError(
   "Railway.VolumeEnvironmentRequired",
 )<{ message: string }> {}
 
-class VolumePending extends Data.TaggedError("Railway.VolumePending")<{
+/**
+ * A mounted Volume did not reach its new region. Railway moves it only with the
+ * Service that mounts it, so give the Service the same region.
+ */
+export class VolumeRegionNotApplied extends Data.TaggedError("Railway.VolumeRegionNotApplied")<{
+  /** Railway volume id. */
+  volumeId: string;
+  /** Region the props ask for. */
+  region: string;
+  /** Region Railway reports after the wait, if any. */
+  observed: string | undefined;
+}> {
+  override get message(): string {
+    return `Railway did not move volume ${this.volumeId} to ${this.region} (observed ${this.observed ?? "none"}); a mounted Volume moves only with its Service, so give the Service the same region`;
+  }
+}
+
+/**
+ * A region change on a Volume no Service mounts. Railway cannot move it, and
+ * replacing it would delete its data.
+ */
+export class VolumeRegionImmutable extends Data.TaggedError("Railway.VolumeRegionImmutable")<{
+  /** Railway volume id. */
+  volumeId: string;
+  /** Region the volume instance is in. */
+  region: string;
+  /** Region the props ask for. */
+  requested: string;
+}> {
+  override get message(): string {
+    return `Railway cannot move volume ${this.volumeId} from region "${this.region}" to "${this.requested}" while no Service mounts it, and replacing it would delete its data. Attach it via \`service\` and give both the same region (or mount it with MountVolume and omit \`region\` or move the Service first), or keep region "${this.region}".`;
+  }
+}
+
+export class VolumeSizeOverPlanLimit extends Data.TaggedError("Railway.VolumeSizeOverPlanLimit")<{
+  projectId: string;
+  requestedMB: number;
+  /** `volumes.maxSizeMB` of the project's plan limits. */
+  maxSizeMB: number;
+  /** The project's subscription type (`hobby`, `pro`, …). */
+  plan: string;
+}> {
+  override get message(): string {
+    return `Railway's ${this.plan} plan allows volumes of at most ${this.maxSizeMB} MB, so ${this.requestedMB} MB cannot be provisioned; lower the size or upgrade the plan`;
+  }
+}
+
+/**
+ * A volume instance stayed in a transient state, or never reached its mount path
+ * and service, within the readiness wait.
+ */
+export class VolumePending extends Data.TaggedError("Railway.VolumePending")<{
   volumeId: string;
   state: string;
-}> {}
-
-const projectIdOf = (value: unknown): string | undefined => {
-  if (value === null || typeof value !== "object") return undefined;
-  const rec = value as { projectId?: unknown };
-  return typeof rec.projectId === "string" && rec.projectId.length > 0 ? rec.projectId : undefined;
-};
-
-const environmentIdOf = (value: unknown): string | undefined => {
-  if (value === null || typeof value !== "object") return undefined;
-  const rec = value as { environmentId?: unknown };
-  return typeof rec.environmentId === "string" && rec.environmentId.length > 0
-    ? rec.environmentId
-    : undefined;
-};
-
-const serviceIdOf = (value: unknown): string | undefined => {
-  if (value === null || typeof value !== "object") return undefined;
-  const rec = value as { serviceId?: unknown };
-  return typeof rec.serviceId === "string" && rec.serviceId.length > 0 ? rec.serviceId : undefined;
-};
+}> {
+  override get message(): string {
+    return `Railway volume ${this.volumeId} is still ${this.state}.`;
+  }
+}
 
 const goneState = (state: VolumeState | null | undefined) =>
   state === "DELETED" || state === "DELETING";
@@ -417,15 +605,20 @@ const isDeletedAt = (value: string | null | undefined) =>
 const isGone = (instance: CloudInstance | undefined) =>
   instance === undefined || isDeletedAt(instance.deletedAt) || goneState(instance.state);
 
-const toAttrs = (instance: CloudInstance, fallback?: { name?: string }): Volume["Attributes"] => ({
-  volumeId: instance.volumeId || instance.volume.id,
+const volumeIdOf = (instance: CloudInstance) => instance.volumeId || instance.volume.id;
+
+const toAttrs = (
+  instance: CloudInstance,
+  options?: { name?: string; ownsAttach?: boolean },
+): Volume["Attributes"] => ({
+  volumeId: volumeIdOf(instance),
   volumeInstanceId: instance.id,
-  name: instance.volume.name || fallback?.name || "",
+  name: instance.volume.name || options?.name || "",
   projectId: instance.volume.projectId,
   environmentId: instance.environmentId,
   mountPath: instance.mountPath,
   region: instance.region ?? undefined,
-  serviceId: instance.serviceId ?? undefined,
+  serviceId: options?.ownsAttach === false ? undefined : (instance.serviceId ?? undefined),
   state: instance.state ?? undefined,
   sizeMB: instance.sizeMB,
   createdAt: instance.createdAt,
@@ -433,8 +626,8 @@ const toAttrs = (instance: CloudInstance, fallback?: { name?: string }): Volume[
 
 const resolveName = (id: string, name: string | undefined, existing?: string) =>
   Effect.gen(function* () {
-    if (name !== undefined) return name;
-    if (existing !== undefined) return existing;
+    if (name !== undefined && name.length > 0) return name;
+    if (existing !== undefined && existing.length > 0) return existing;
     return yield* createRailwayName(id);
   });
 
@@ -467,24 +660,213 @@ const findInEnvironment = (
     Effect.map((instances) => instances.find(match)),
   );
 
+const findByIdOrName = (
+  environmentId: string,
+  projectId: string,
+  volumeId: string | undefined,
+  name: string | undefined,
+) =>
+  listVolumeInstances(environmentId, projectId).pipe(
+    Effect.map(
+      (instances) =>
+        (volumeId !== undefined
+          ? instances.find((instance) => volumeIdOf(instance) === volumeId)
+          : undefined) ??
+        (name !== undefined
+          ? instances.find((instance) => instance.volume.name === name)
+          : undefined),
+    ),
+  );
+
+const findNameHolder = (projectId: string, name: string) =>
+  Effect.gen(function* () {
+    const environments = yield* projectEnvironments(projectId, (environment) => ({
+      id: environment.id,
+      deletedAt: environment.deletedAt,
+    })).pipe(Effect.catchTag("RailwayNotFound", () => Effect.succeed([])));
+    const liveIds = environments.filter((e) => e.deletedAt == null).map((e) => e.id);
+    if (liveIds.length === 0) return undefined;
+    const batches = yield* volumeInstancesIn(projectId, liveIds, volumeFields);
+    return batches.flat().find((instance) => instance.volume.name === name);
+  });
+
+const holdsDeletedName = (holder: CloudInstance) =>
+  holder.isPendingDeletion === true || isDeletedAt(holder.deletedAt);
+
+const namePendingDeletion = (name: string, holder: CloudInstance) =>
+  new VolumeNamePendingDeletion({
+    resourceName: name,
+    volumeId: holder.volumeId,
+    environmentId: holder.environmentId,
+    deletedAt: holder.deletedAt ?? undefined,
+  });
+
 const volumeInstanceUpdate = Query.fn((args: Parameters<typeof Railway.volumeInstanceUpdate>[0]) =>
   Railway.volumeInstanceUpdate(args),
 );
 
-const volumeAttachSlots = new Map<string, Semaphore.Semaphore>();
+const readServiceLatestDeployment = Query.fn((environmentId: string, serviceId: string) => {
+  const instance = Railway.serviceInstance({ environmentId, serviceId });
+  return {
+    id: instance.latestDeployment.id,
+    status: instance.latestDeployment.status,
+  };
+});
+
+const isMountDeployTerminal = (status: string | undefined) =>
+  status === "SUCCESS" ||
+  status === "SLEEPING" ||
+  status === "FAILED" ||
+  status === "CRASHED" ||
+  status === "REMOVED" ||
+  status === "SKIPPED" ||
+  status === "NEEDS_APPROVAL";
+
+const getServiceLatestDeployment = (environmentId: string, serviceId: string) =>
+  readServiceLatestDeployment(environmentId, serviceId).pipe(
+    Effect.map((row) =>
+      row.id != null && row.id.length > 0
+        ? { id: row.id, status: row.status ?? undefined }
+        : undefined,
+    ),
+    Effect.catchTag("RailwayNotFound", () => Effect.undefined),
+  );
+
+// Railway starts a background redeploy ~2-5s after volumeCreate / volumeInstanceUpdate
+// mounts a volume onto an already-deployed service. Wait for that mount deploy to appear
+// and settle so an immediate region migration does not collide with it.
+const waitForMountDeploy = Effect.fn(function* (input: {
+  environmentId: string;
+  serviceId: string;
+  beforeDeploymentId: string | undefined;
+}) {
+  if (input.beforeDeploymentId === undefined) return;
+  const appeared = yield* getServiceLatestDeployment(input.environmentId, input.serviceId).pipe(
+    Effect.repeat({
+      schedule: Schedule.spaced("2 seconds"),
+      until: (row) =>
+        row !== undefined &&
+        (row.id !== input.beforeDeploymentId || !isMountDeployTerminal(row.status)),
+      times: 5,
+    }),
+  );
+  if (appeared === undefined || isMountDeployTerminal(appeared.status)) return;
+  yield* getServiceLatestDeployment(input.environmentId, input.serviceId).pipe(
+    Effect.repeat({
+      schedule: Schedule.spaced("2 seconds"),
+      until: (row) => row === undefined || isMountDeployTerminal(row.status),
+      times: 45,
+    }),
+    Effect.asVoid,
+  );
+});
 
 const withVolumeAttachLock = <A, E, R>(
   serviceId: string | undefined,
   effect: Effect.Effect<A, E, R>,
-): Effect.Effect<A, E, R> => {
-  if (serviceId === undefined) return effect;
-  let slot = volumeAttachSlots.get(serviceId);
-  if (slot === undefined) {
-    slot = Semaphore.makeUnsafe(1);
-    volumeAttachSlots.set(serviceId, slot);
-  }
-  return Semaphore.withPermits(slot, 1)(effect);
+): Effect.Effect<A, E, R> =>
+  serviceId === undefined
+    ? effect
+    : Effect.serviceOption(RailwayClientState).pipe(
+        Effect.flatMap(
+          Option.match({
+            onNone: () => effect,
+            onSome: (state) => state.withVolumeAttachLock(serviceId, effect),
+          }),
+        ),
+      );
+
+// Railway names a restored volume with the source's first 20 characters and the
+// restore time.
+const isRestoredFrom = (restored: string, source: string) => {
+  const prefix = /^(.+)-\d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC$/.exec(restored)?.[1];
+  return prefix !== undefined && prefix === source.slice(0, Math.min(20, source.length));
 };
+
+// After a restore the service holds a copy of this volume. Rename the old volume
+// so the copy can take the Volume's name.
+const restoredCopy = Effect.fn(function* (input: {
+  name: string;
+  current: CloudInstance;
+  environmentId: string;
+  projectId: string;
+  serviceId: string;
+  instances?: ReadonlyArray<CloudInstance>;
+}) {
+  const { current } = input;
+  if (current.serviceId != null) return undefined;
+  const mounted =
+    input.instances !== undefined
+      ? input.instances.filter((row) => (row.serviceId ?? undefined) === input.serviceId)
+      : yield* listServiceVolumes(input.environmentId, input.projectId, input.serviceId);
+  const [restored] = mounted;
+  if (
+    mounted.length !== 1 ||
+    restored === undefined ||
+    restored.volumeId === current.volumeId ||
+    (restored.volume.name !== input.name && !isRestoredFrom(restored.volume.name, input.name))
+  ) {
+    return undefined;
+  }
+  return restored;
+});
+
+const renameReplacedVolume = Effect.fn(function* (input: {
+  name: string;
+  oldVolumeId: string;
+  restored: CloudInstance;
+}) {
+  // Railway refuses the restore's own style of name ("Invalid volume name").
+  const replaced = `${input.name.slice(0, 16)}-old-${input.restored.volume.name
+    .slice(-20, -4)
+    .replace(/[^0-9]/g, "")
+    .slice(2)}`;
+  yield* stampName(input.oldVolumeId, replaced);
+  yield* Effect.logWarning(
+    `Railway.Volume follows volume ${input.restored.volumeId}, restored from ${input.oldVolumeId}. ` +
+      `The old volume is kept unmounted as "${replaced}"; delete it when its data is no longer needed.`,
+  );
+});
+
+const followRestore = Effect.fn(function* (input: {
+  name: string;
+  current: CloudInstance;
+  environmentId: string;
+  projectId: string;
+  serviceId: string;
+  instances?: ReadonlyArray<CloudInstance>;
+}) {
+  const { current } = input;
+  // When `read()` already switched `output` to the restored copy, the old
+  // unmounted volume may still hold `input.name`; free the name before stamping.
+  if (
+    current.serviceId === input.serviceId &&
+    current.volume.name !== input.name &&
+    isRestoredFrom(current.volume.name, input.name)
+  ) {
+    const all =
+      input.instances ?? (yield* listVolumeInstances(input.environmentId, input.projectId));
+    const old = all.find(
+      (row) =>
+        row.volumeId !== current.volumeId &&
+        row.serviceId == null &&
+        row.volume.name === input.name,
+    );
+    if (old !== undefined) {
+      yield* renameReplacedVolume({
+        name: input.name,
+        oldVolumeId: old.volumeId,
+        restored: current,
+      });
+    }
+    return current;
+  }
+  const restored = yield* restoredCopy(input);
+  if (restored === undefined) return current;
+  if (restored.volume.name === input.name) return restored;
+  yield* renameReplacedVolume({ name: input.name, oldVolumeId: current.volumeId, restored });
+  return restored;
+});
 
 const assertAttachTarget = Effect.fn(function* (input: {
   name: string;
@@ -492,16 +874,17 @@ const assertAttachTarget = Effect.fn(function* (input: {
   projectId: string;
   serviceId: string;
   volumeId?: string;
+  instances?: ReadonlyArray<CloudInstance>;
 }) {
-  const others = (yield* listVolumeInstances(input.environmentId, input.projectId)).filter(
-    (row) => {
-      if ((row.serviceId ?? undefined) !== input.serviceId) return false;
-      if (input.volumeId !== undefined && row.volumeId === input.volumeId) {
-        return false;
-      }
-      return true;
-    },
-  );
+  const instances =
+    input.instances ?? (yield* listVolumeInstances(input.environmentId, input.projectId));
+  const others = instances.filter((row) => {
+    if ((row.serviceId ?? undefined) !== input.serviceId) return false;
+    if (input.volumeId !== undefined && row.volumeId === input.volumeId) {
+      return false;
+    }
+    return true;
+  });
   if (others.length > 0) {
     return yield* new MultipleVolumes({
       resourceName: input.name,
@@ -511,29 +894,33 @@ const assertAttachTarget = Effect.fn(function* (input: {
   }
 });
 
-const liveEnvironments = (projectId: string) =>
-  Query.items(
-    Railway.environments({ projectId, first: 50 }).pipe(
-      Query.map((env) => ({ id: env.id, deletedAt: env.deletedAt })),
-    ),
-  );
+const projectVolumeIds = (projectId: string) =>
+  collect(
+    Railway.project({ id: projectId })
+      .volumes({ first: 50 })
+      .pipe(Query.map((volume) => volume.id)),
+  ).pipe(Effect.catchTag("RailwayNotFound", () => Effect.succeed([] as string[])));
 
-const _listEnvironmentIds = (project: { projectId: string; environmentId: string }) =>
-  liveEnvironments(project.projectId).pipe(
-    Stream.filter((env) => env.deletedAt == null),
-    Stream.map((env) => env.id),
-    Stream.runCollect,
-    Effect.map((ids) => {
-      const set = new Set(Array.from(ids));
-      if (project.environmentId.length > 0) {
-        set.add(project.environmentId);
-      }
-      return Array.from(set);
-    }),
-    Effect.catchTag("RailwayNotFound", () =>
-      Effect.succeed(project.environmentId.length > 0 ? [project.environmentId] : []),
-    ),
+// Railway refuses a second volume on a service only after creating it: the refusal
+// names the new volume, which no environment lists.
+const deleteRefusedVolume = Effect.fn(function* (input: {
+  environmentId: string;
+  projectId: string;
+  refusal: string;
+}) {
+  const instances = yield* listVolumeInstances(input.environmentId, input.projectId);
+  const listed = new Set(instances.map((row) => row.volumeId));
+  const refused = (yield* projectVolumeIds(input.projectId)).filter(
+    (volumeId) => input.refusal.includes(volumeId) && !listed.has(volumeId),
   );
+  yield* Effect.forEach(refused, (volumeId) =>
+    deleteVolumeIfOrphaned({
+      volumeId,
+      environmentId: input.environmentId,
+      projectId: input.projectId,
+    }),
+  );
+});
 
 const waitUntilSynced = (
   volumeInstanceId: string,
@@ -562,11 +949,54 @@ const waitUntilSynced = (
       times: 18,
       schedule: Schedule.spaced("5 seconds"),
     }),
-    Effect.catchTag("Railway.VolumePending", () => getByInstanceId(volumeInstanceId)),
   );
 
+/**
+ * Railway ignores a region change in the environment config's `volumes[id]`; it
+ * migrates a mounted volume only when its Service moves.
+ */
+const syncVolumeRegion = Effect.fn(function* (current: CloudInstance, region: string | undefined) {
+  if (region === undefined || (region === current.region && !transientState(current.state)))
+    return current;
+  if (region !== current.region && current.serviceId == null) {
+    return yield* new VolumeRegionImmutable({
+      volumeId: current.volumeId,
+      region: current.region ?? "",
+      requested: region,
+    });
+  }
+  return yield* getByInstanceId(current.id).pipe(
+    Effect.flatMap(
+      (instance): Effect.Effect<CloudInstance, VolumeRegionNotApplied | VolumePending> =>
+        instance === undefined || instance.region !== region
+          ? Effect.fail(
+              new VolumeRegionNotApplied({
+                volumeId: current.volumeId,
+                region,
+                observed: instance?.region ?? undefined,
+              }),
+            )
+          : transientState(instance.state)
+            ? Effect.fail(
+                new VolumePending({
+                  volumeId: current.volumeId,
+                  state: instance.state ?? "migrating",
+                }),
+              )
+            : Effect.succeed(instance),
+    ),
+    Effect.retry({
+      while: (e) =>
+        e._tag === "Railway.VolumePending" || e._tag === "Railway.VolumeRegionNotApplied",
+      times: 10,
+      schedule: Schedule.spaced("6 seconds"),
+    }),
+  );
+});
+
+/** A new environment creates many volumes, which sync slowly. */
 const waitForInstance = (environmentId: string, projectId: string, volumeId: string) =>
-  findInEnvironment(environmentId, projectId, (instance) => instance.volumeId === volumeId).pipe(
+  findInEnvironment(environmentId, projectId, (instance) => volumeIdOf(instance) === volumeId).pipe(
     Effect.flatMap((instance) => {
       if (instance === undefined || transientState(instance.state)) {
         return Effect.fail(new VolumePending({ volumeId, state: instance?.state ?? "creating" }));
@@ -575,12 +1005,11 @@ const waitForInstance = (environmentId: string, projectId: string, volumeId: str
     }),
     Effect.retry({
       while: (e) => e._tag === "Railway.VolumePending",
-      // A new environment creates many volumes, which sync slowly.
       times: 18,
       schedule: Schedule.spaced("5 seconds"),
     }),
     Effect.catchTag("Railway.VolumePending", () =>
-      findInEnvironment(environmentId, projectId, (instance) => instance.volumeId === volumeId),
+      findInEnvironment(environmentId, projectId, (instance) => volumeIdOf(instance) === volumeId),
     ),
   );
 
@@ -588,7 +1017,7 @@ const waitForInstance = (environmentId: string, projectId: string, volumeId: str
  * Attach a volume instance to a service and wait until Railway reports
  * the mount path and service id. Used by Service/Function reconcile
  * (`MountVolume`); uploading a build before the attach is READY is
- * how `railway up` deploys land FAILED.
+ * how `railway up` deploys land FAILED. True when it sent the attach.
  */
 export const attachVolumeToService = Effect.fn(function* (input: {
   environmentId: string;
@@ -597,63 +1026,75 @@ export const attachVolumeToService = Effect.fn(function* (input: {
   volumeId: string;
   mountPath: string;
 }) {
-  if (input.volumeId.length === 0) return;
+  if (input.volumeId.length === 0) return false;
   const observed = yield* findInEnvironment(
     input.environmentId,
     input.projectId,
-    (instance) => instance.volumeId === input.volumeId,
+    (instance) => volumeIdOf(instance) === input.volumeId,
   );
   const already =
     observed !== undefined &&
     (observed.serviceId ?? undefined) === input.serviceId &&
     observed.mountPath === input.mountPath &&
     !transientState(observed.state);
-  if (!already) {
-    yield* volumeInstanceUpdate({
-      volumeId: input.volumeId,
-      environmentId: input.environmentId,
-      input: { serviceId: input.serviceId, mountPath: input.mountPath },
-    }).pipe(Effect.catchTag("RailwayNotFound", () => Effect.void));
-  }
+  if (already) return false;
+  yield* volumeInstanceUpdate({
+    volumeId: input.volumeId,
+    environmentId: input.environmentId,
+    input: { serviceId: input.serviceId, mountPath: input.mountPath },
+  }).pipe(Effect.catchTag("RailwayNotFound", () => Effect.void));
   const instance =
     observed ?? (yield* waitForInstance(input.environmentId, input.projectId, input.volumeId));
-  if (instance === undefined) return;
+  if (instance === undefined) return true;
   yield* waitUntilSynced(instance.id, input.volumeId, {
     mountPath: input.mountPath,
     serviceId: input.serviceId,
   });
+  return true;
 });
-
-const waitUntilGone = (input: {
-  volumeInstanceId?: string;
-  volumeId: string;
-  environmentId: string;
-  projectId: string;
-}) => {
-  const check =
-    input.volumeInstanceId !== undefined && input.volumeInstanceId.length > 0
-      ? getByInstanceId(input.volumeInstanceId).pipe(
-          Effect.map((instance) => instance === undefined),
-        )
-      : findInEnvironment(
-          input.environmentId,
-          input.projectId,
-          (instance) => instance.volumeId === input.volumeId,
-        ).pipe(Effect.map((instance) => instance === undefined));
-  return waitUntilDeleted("Volume", input.volumeId, check);
-};
 
 const stampName = Query.fn((volumeId: string, name: string) => ({
   id: Railway.volumeUpdate({ volumeId, input: { name } }).id,
 }));
 
-const createVolume = Query.fn((input: VolumeCreateInput) => {
+const stampVolumeName = (projectId: string, volumeId: string, name: string) =>
+  stampName(volumeId, name).pipe(
+    Effect.catchTag("RailwayNameTaken", (error) =>
+      Effect.gen(function* () {
+        const holder = yield* findNameHolder(projectId, name);
+        if (holder === undefined) {
+          return yield* new VolumeNamePendingDeletion({ resourceName: name });
+        }
+        if (holdsDeletedName(holder)) {
+          return yield* namePendingDeletion(name, holder);
+        }
+        return yield* error;
+      }),
+    ),
+  );
+
+const projectPlan = Query.fn((projectId: string) => {
+  const project = Railway.project({ id: projectId });
+  return { plan: project.subscriptionType, limit: project.subscriptionPlanLimit };
+});
+
+const planVolumeLimit = Schema.decodeUnknownOption(
+  Schema.Struct({ volumes: Schema.Struct({ maxSizeMB: Schema.Number }) }),
+);
+
+// Railway clamps a size above the plan maximum without an error.
+const checkVolumeSize = Effect.fn(function* (projectId: string, requestedMB: number) {
+  const { plan, limit } = yield* projectPlan(projectId);
+  const maxSizeMB = Option.getOrUndefined(planVolumeLimit(limit))?.volumes.maxSizeMB;
+  if (maxSizeMB !== undefined && requestedMB > maxSizeMB) {
+    return yield* new VolumeSizeOverPlanLimit({ projectId, requestedMB, maxSizeMB, plan });
+  }
+});
+
+const volumeCreate = Query.fn((input: VolumeCreateInput) => {
   const volume = Railway.volumeCreate({ input });
   return { id: volume.id, name: volume.name };
 });
-const volumeCreate = (input: VolumeCreateInput) => waitOutVolumeCreateThrottle(createVolume(input));
-
-const volumeDelete = Query.fn((volumeId: string) => Railway.volumeDelete({ volumeId }));
 
 /**
  * Observe a Volume from its last known attributes or its props. `lookup`
@@ -663,10 +1104,12 @@ const readVolumeAttributes = Effect.fn(function* ({
   id,
   olds,
   output,
+  previous,
 }: {
   id: string;
   olds?: VolumeProps;
   output?: Partial<Volume["Attributes"]>;
+  previous?: Volume["Attributes"];
 }) {
   const projectId =
     output?.projectId ?? (olds !== undefined ? projectIdOf(olds.project) : undefined);
@@ -675,32 +1118,91 @@ const readVolumeAttributes = Effect.fn(function* ({
     (olds !== undefined
       ? (environmentIdOf(olds.environment) ?? environmentIdOf(olds.project))
       : undefined);
-  const name = yield* resolveName(id, olds?.name, output?.name);
+  const sameAsPrevious =
+    previous !== undefined &&
+    olds?.volumeId === previous.volumeId &&
+    projectId === previous.projectId &&
+    environmentId === previous.environmentId;
+  const adoptVolumeId =
+    output === undefined && olds?.volumeId !== undefined && !sameAsPrevious
+      ? olds.volumeId
+      : undefined;
+  if (adoptVolumeId !== undefined) {
+    if (projectId === undefined || environmentId === undefined) return undefined;
+    const adopted = yield* findByIdOrName(environmentId, projectId, adoptVolumeId, undefined);
+    if (adopted === undefined) {
+      return yield* new AdoptedVolumeNotFound({
+        volumeId: adoptVolumeId,
+        projectId,
+        environmentId,
+      });
+    }
+    const targetServiceId = olds !== undefined ? idOf(olds.service, "serviceId") : undefined;
+    const restored =
+      targetServiceId !== undefined && adopted.serviceId == null
+        ? yield* restoredCopy({
+            name: adopted.volume.name,
+            current: adopted,
+            environmentId: adopted.environmentId,
+            projectId: adopted.volume.projectId,
+            serviceId: targetServiceId,
+          })
+        : undefined;
+    const resolved = restored ?? adopted;
+    return toAttrs(resolved, {
+      name: restored !== undefined ? resolved.volume.name : undefined,
+      ownsAttach: targetServiceId !== undefined,
+    });
+  }
+  const lookupName =
+    output !== undefined
+      ? output.name !== undefined
+        ? output.name.length > 0
+          ? output.name
+          : undefined
+        : yield* resolveName(id, olds?.name, undefined)
+      : olds?.volumeId !== undefined
+        ? undefined
+        : yield* resolveName(id, olds?.name, undefined);
 
   const byInstance =
     output?.volumeInstanceId !== undefined && output.volumeInstanceId.length > 0
       ? yield* getByInstanceId(output.volumeInstanceId)
       : undefined;
+  const lookupVolumeId = output !== undefined ? output.volumeId : olds?.volumeId;
   const found =
     byInstance ??
     (projectId !== undefined && environmentId !== undefined
-      ? ((output?.volumeId !== undefined
-          ? yield* findInEnvironment(
-              environmentId,
-              projectId,
-              (instance) => instance.volumeId === output.volumeId,
-            )
-          : undefined) ??
-        (yield* findInEnvironment(
+      ? yield* findByIdOrName(
           environmentId,
           projectId,
-          (instance) => instance.volume.name === name,
-        )))
+          lookupVolumeId,
+          lookupVolumeId !== undefined ? undefined : lookupName,
+        )
       : undefined);
   if (found === undefined) return undefined;
-  const attrs = toAttrs(found, { name });
-  if (output !== undefined) return attrs;
-  return matchesAlchemyPhysicalName(found.volume.name) ? attrs : Unowned(attrs);
+  const targetServiceId = olds !== undefined ? idOf(olds.service, "serviceId") : undefined;
+  const restored =
+    targetServiceId !== undefined && found.serviceId == null
+      ? yield* restoredCopy({
+          name: lookupName ?? found.volume.name,
+          current: found,
+          environmentId: found.environmentId,
+          projectId: found.volume.projectId,
+          serviceId: targetServiceId,
+        })
+      : undefined;
+  const resolved = restored ?? found;
+  const attrs = toAttrs(resolved, {
+    name: restored !== undefined ? resolved.volume.name : lookupName,
+    ownsAttach: olds === undefined || targetServiceId !== undefined,
+  });
+  if (output !== undefined || sameAsPrevious) return attrs;
+  return olds?.volumeId === undefined &&
+    olds?.name === undefined &&
+    matchesAlchemyPhysicalName(resolved.volume.name)
+    ? attrs
+    : Unowned(attrs);
 });
 
 export const VolumeProvider = () =>
@@ -708,16 +1210,50 @@ export const VolumeProvider = () =>
     stables: ["volumeId", "volumeInstanceId", "projectId", "environmentId", "createdAt"],
     nuke: { dependsOn: ["Railway.Project"] },
 
-    diff: Effect.fn(function* ({ news, output }) {
-      if (news === undefined || !isResolved(news)) return undefined;
-      if (output === undefined) return undefined;
-      const nextProject = projectIdOf(news.project);
-      const projectChanged = nextProject !== undefined && nextProject !== output.projectId;
-      const nextEnv = environmentIdOf(news.environment);
-      const environmentChanged = nextEnv !== undefined && nextEnv !== output.environmentId;
-      const regionChanged = news.region !== undefined && news.region !== output.region;
-      if (projectChanged || environmentChanged || regionChanged) {
+    diff: Effect.fn(function* ({ id, olds, news, output }) {
+      if (news === undefined || output === undefined) return undefined;
+      const project = "project" in news ? news.project : undefined;
+      const environment = "environment" in news ? news.environment : undefined;
+      const nextProject = projectIdOf(project);
+      const nextEnv =
+        environment !== undefined ? environmentIdOf(environment) : environmentIdOf(project);
+      if (
+        nextProject === undefined ||
+        nextEnv === undefined ||
+        nextProject !== output.projectId ||
+        nextEnv !== output.environmentId
+      ) {
         return { action: "replace" as const };
+      }
+      if ("volumeId" in news && news.volumeId !== undefined) {
+        if (
+          !isResolved(news.volumeId) ||
+          typeof news.volumeId !== "string" ||
+          (news.volumeId !== olds?.volumeId && news.volumeId !== output.volumeId)
+        ) {
+          return { action: "replace" as const };
+        }
+      }
+      // A region change never replaces a Volume (that would delete its data).
+      // MountVolume attachments leave `output.serviceId` undefined (and run the
+      // Volume before its Service, so MountVolume users either omit `region` or
+      // move `Service.region` first), so unmounted region moves are rejected
+      // against observed state in reconcile.
+      // After Drift.repair adopts a restored volume with Railway's timestamp name,
+      // plan an update so reconcile frees the old volume's name and renames the copy back.
+      const rawName = "name" in news ? news.name : undefined;
+      const expectedName =
+        rawName === undefined || rawName === ""
+          ? yield* optionalRailwayName(id)
+          : typeof rawName === "string" && isResolved(rawName)
+            ? rawName
+            : undefined;
+      if (
+        expectedName !== undefined &&
+        output.name !== expectedName &&
+        isRestoredFrom(output.name, expectedName)
+      ) {
+        return { action: "update" as const, stables: ["projectId", "environmentId"] };
       }
       return undefined;
     }),
@@ -736,36 +1272,39 @@ export const VolumeProvider = () =>
 
     read: readVolumeAttributes,
 
-    list: Effect.fn(function* () {
-      const projects = yield* ownedProjects();
-      const rows = yield* Effect.forEach(projects, (project) =>
-        liveEnvironments(project.projectId).pipe(
-          Stream.filter((env) => env.deletedAt == null),
-          Stream.runCollect,
-          Effect.flatMap((environments) =>
-            Effect.forEach(environments, (env) => listVolumeInstances(env.id, project.projectId)),
+    list: () =>
+      listInOwnedProjects(
+        "volume",
+        ({ project, environmentIds, owns }) =>
+          volumeInstancesIn(
+            project.projectId,
+            // List the primary environment first so the dedupe keeps the primary's row of a
+            // forked volume.
+            [...environmentIds].sort(
+              (a, b) => Number(b === project.environmentId) - Number(a === project.environmentId),
+            ),
+            volumeFields,
+          ).pipe(
+            Effect.map((rows) =>
+              rows
+                .flat()
+                .filter(
+                  (instance) =>
+                    !isGone(instance) &&
+                    owns(
+                      "volume",
+                      { id: volumeIdOf(instance), name: instance.volume.name },
+                      instance.environmentId,
+                    ),
+                )
+                .map((instance) => toAttrs(instance)),
+            ),
           ),
-          Effect.map((rows) =>
-            rows
-              .flat()
-              .filter((instance) => matchesAlchemyPhysicalName(instance.volume.name))
-              .map((instance) => toAttrs(instance)),
-          ),
-          Effect.catchTag("RailwayNotFound", () => Effect.succeed([] as Volume["Attributes"][])),
-        ),
-      );
-      const seen = new Set<string>();
-      const unique: Volume["Attributes"][] = [];
-      for (const row of rows.flat()) {
-        if (seen.has(row.volumeId)) continue;
-        seen.add(row.volumeId);
-        unique.push(row);
-      }
-      return unique;
-    }),
+        (row) => row.volumeId,
+      ),
 
-    reconcile: Effect.fn(function* ({ id, news, output }) {
-      const props = news ?? ({} as VolumeProps);
+    reconcile: Effect.fn(function* ({ id, fqn, news, output }) {
+      const props = news;
       const projectId = projectIdOf(props.project) ?? output?.projectId;
       if (projectId === undefined) {
         return yield* new VolumeProjectRequired({
@@ -782,31 +1321,116 @@ export const VolumeProvider = () =>
             "Volume requires a Railway environment (pass environment or a Project with environmentId)",
         });
       }
-      const name = yield* resolveName(id, props.name, output?.name);
-      const desiredServiceId = props.service !== undefined ? serviceIdOf(props.service) : undefined;
-
-      let current: CloudInstance | undefined =
-        output?.volumeInstanceId !== undefined && output.volumeInstanceId.length > 0
-          ? yield* getByInstanceId(output.volumeInstanceId)
-          : undefined;
-      if (current === undefined && output?.volumeId !== undefined) {
-        current = yield* findInEnvironment(
-          environmentId,
-          projectId,
-          (instance) => instance.volumeId === output.volumeId,
-        );
-      }
-      if (current === undefined) {
-        current = yield* findInEnvironment(
-          environmentId,
-          projectId,
-          (instance) => instance.volume.name === name,
-        );
+      if (props.sizeMB !== undefined) {
+        yield* checkVolumeSize(projectId, props.sizeMB);
       }
 
-      current = yield* withVolumeAttachLock(
+      let current: CloudInstance | undefined;
+      if (props.volumeId !== undefined) {
+        if (output?.volumeId === props.volumeId) {
+          let byKnownId =
+            output.volumeInstanceId !== undefined && output.volumeInstanceId.length > 0
+              ? yield* getByInstanceId(output.volumeInstanceId)
+              : undefined;
+          if (byKnownId === undefined || isGone(byKnownId)) {
+            byKnownId = yield* findByIdOrName(environmentId, projectId, output.volumeId, undefined);
+          }
+          current = byKnownId;
+        } else {
+          current = yield* findByIdOrName(environmentId, projectId, props.volumeId, undefined);
+        }
+        if (current === undefined || isGone(current)) {
+          return yield* new AdoptedVolumeNotFound({
+            volumeId: props.volumeId,
+            projectId,
+            environmentId,
+          });
+        }
+      } else {
+        let byKnownId =
+          output?.volumeInstanceId !== undefined && output.volumeInstanceId.length > 0
+            ? yield* getByInstanceId(output.volumeInstanceId)
+            : undefined;
+        if (
+          (byKnownId === undefined || isGone(byKnownId)) &&
+          output?.volumeId !== undefined &&
+          output.volumeId.length > 0
+        ) {
+          byKnownId = yield* findByIdOrName(environmentId, projectId, output.volumeId, undefined);
+        }
+        if (byKnownId !== undefined && !isGone(byKnownId)) {
+          current = byKnownId;
+        } else {
+          const lookupName = yield* resolveName(id, props.name, output?.name);
+          const byName = yield* findByIdOrName(environmentId, projectId, undefined, lookupName);
+          if (byName !== undefined && !isGone(byName)) {
+            yield* resolveRacedCreate(
+              { id: volumeIdOf(byName) },
+              {
+                name: byName.volume.name,
+                fqn,
+                generated:
+                  props.name === undefined && matchesAlchemyPhysicalName(byName.volume.name),
+                resourceType: "Railway.Volume",
+                logicalId: id,
+              },
+            );
+          }
+          current = byName;
+        }
+      }
+
+      const fallbackName =
+        current !== undefined && !isGone(current)
+          ? output?.name !== undefined && output.name.length > 0
+            ? output.name
+            : current.volume.name
+          : output?.name;
+      const name =
+        props.name !== undefined && props.name.length > 0
+          ? props.name
+          : yield* Effect.map(createRailwayName(id), (generatedName) =>
+              fallbackName !== undefined &&
+              fallbackName.length > 0 &&
+              !isRestoredFrom(fallbackName, generatedName)
+                ? fallbackName
+                : generatedName,
+            );
+      const desiredServiceId =
+        props.service !== undefined ? idOf(props.service, "serviceId") : undefined;
+      let serviceRegion: string | undefined;
+      if (desiredServiceId !== undefined) {
+        const placed = yield* readServiceReplicas({
+          environmentId,
+          projectId,
+          serviceId: desiredServiceId,
+        });
+        yield* assertSingleReplica({
+          name,
+          serviceId: desiredServiceId,
+          ...placed,
+        });
+        serviceRegion = placed.regions.length === 1 ? placed.regions[0] : undefined;
+      }
+
+      let createdId: string | undefined;
+      const locked = withVolumeAttachLock(
         desiredServiceId,
         Effect.gen(function* () {
+          const instances =
+            desiredServiceId !== undefined
+              ? yield* listVolumeInstances(environmentId, projectId)
+              : undefined;
+          if (desiredServiceId !== undefined && current !== undefined && !isGone(current)) {
+            current = yield* followRestore({
+              name,
+              current,
+              environmentId,
+              projectId,
+              serviceId: desiredServiceId,
+              ...(instances !== undefined ? { instances } : {}),
+            });
+          }
           if (desiredServiceId !== undefined) {
             yield* assertAttachTarget({
               name,
@@ -814,47 +1438,141 @@ export const VolumeProvider = () =>
               projectId,
               serviceId: desiredServiceId,
               volumeId: current?.volumeId,
+              ...(instances !== undefined ? { instances } : {}),
             });
           }
 
+          let beforeMountDeployId: string | undefined;
+          let mountedOnService = false;
+          let newlyAttached = false;
           if (current === undefined) {
-            const created = yield* volumeCreate({
-              projectId,
-              environmentId,
-              mountPath: props.mountPath,
-              ...(props.region !== undefined ? { region: props.region } : {}),
-              ...(desiredServiceId !== undefined ? { serviceId: desiredServiceId } : {}),
-            }).pipe(
-              Effect.catchTag("RailwayInternalError", (error) =>
-                desiredServiceId === undefined
-                  ? Effect.fail(error)
-                  : assertAttachTarget({
-                      name,
+            const holder = yield* findNameHolder(projectId, name);
+            if (holder !== undefined && holdsDeletedName(holder)) {
+              return yield* namePendingDeletion(name, holder);
+            }
+            if (desiredServiceId !== undefined) {
+              beforeMountDeployId = (yield* getServiceLatestDeployment(
+                environmentId,
+                desiredServiceId,
+              ))?.id;
+            }
+            const createRegion = props.region ?? serviceRegion;
+            const createOnce = Effect.gen(function* () {
+              const created = yield* retryVolumeCreateRateLimit(
+                volumeCreate({
+                  projectId,
+                  environmentId,
+                  mountPath: props.mountPath,
+                  ...(createRegion !== undefined ? { region: createRegion } : {}),
+                  ...(desiredServiceId !== undefined ? { serviceId: desiredServiceId } : {}),
+                }),
+              ).pipe(
+                Effect.catchTag("RailwayServiceHasVolume", (error) =>
+                  desiredServiceId === undefined
+                    ? Effect.fail(error)
+                    : deleteRefusedVolume({
+                        environmentId,
+                        projectId,
+                        refusal: error.message,
+                      }).pipe(
+                        Effect.andThen(
+                          assertAttachTarget({
+                            name,
+                            environmentId,
+                            projectId,
+                            serviceId: desiredServiceId,
+                            volumeId: current?.volumeId,
+                          }),
+                        ),
+                        Effect.flatMap(() => Effect.fail(error)),
+                      ),
+                ),
+              );
+              createdId = created.id;
+              // Railway's `volumeCreate` accepts no `name`, so a process hard-kill between
+              // `volumeCreate` and `stampVolumeName` can leave an unnamed volume on Railway.
+              if (created.name !== name) {
+                yield* stampVolumeName(projectId, created.id, name);
+              }
+              return {
+                volumeId: created.id,
+                instance: yield* waitForInstance(environmentId, projectId, created.id),
+              };
+            });
+            // Railway's volumeCreate occasionally creates the project row without provisioning its
+            // environment instance; rename the dead row to free the name, delete it, and try once more.
+            const first = yield* createOnce;
+            current = first.instance;
+            if (current === undefined || isGone(current)) {
+              yield* Effect.uninterruptible(
+                stampVolumeName(
+                  projectId,
+                  first.volumeId,
+                  `deleted-${first.volumeId.slice(0, 8)}`,
+                ).pipe(
+                  Effect.catchCause((cause) =>
+                    Effect.logWarning(
+                      `Failed to rename unprovisioned Railway volume ${first.volumeId}`,
+                      cause,
+                    ),
+                  ),
+                  Effect.andThen(
+                    deleteVolumeInEnvironment({
+                      volumeId: first.volumeId,
+                      volumeInstanceId: "",
                       environmentId,
                       projectId,
-                      serviceId: desiredServiceId,
-                      volumeId: current?.volumeId,
-                    }).pipe(Effect.flatMap(() => Effect.fail(error))),
-              ),
-            );
-            if (created.name !== name) {
-              yield* stampName(created.id, name);
+                      label: `volume ${name}`,
+                    }).pipe(
+                      Effect.catchCause((cause) =>
+                        Effect.logWarning(
+                          `Failed to delete unprovisioned Railway volume ${first.volumeId}`,
+                          cause,
+                        ),
+                      ),
+                    ),
+                  ),
+                  Effect.andThen(
+                    Effect.sync(() => {
+                      createdId = undefined;
+                    }),
+                  ),
+                ),
+              );
+              current = (yield* createOnce).instance;
             }
-            current = yield* waitForInstance(environmentId, projectId, created.id);
+            if (desiredServiceId !== undefined) {
+              mountedOnService = true;
+              newlyAttached = true;
+            }
           }
 
           if (current === undefined || isGone(current)) {
             return yield* new VolumeNotCreated({ resourceName: name, projectId });
           }
 
+          if (
+            props.region !== undefined &&
+            props.region !== current.region &&
+            current.serviceId == null &&
+            desiredServiceId === undefined
+          ) {
+            return yield* new VolumeRegionImmutable({
+              volumeId: current.volumeId,
+              region: current.region ?? "",
+              requested: props.region,
+            });
+          }
+
           if (current.volume.name !== name) {
-            yield* stampName(current.volumeId, name);
+            const volumeId = volumeIdOf(current);
+            yield* stampVolumeName(projectId, volumeId, name);
             current =
               (yield* getByInstanceId(current.id)) ??
               (yield* findInEnvironment(
                 environmentId,
                 projectId,
-                (instance) => instance.volumeId === current!.volumeId,
+                (instance) => volumeIdOf(instance) === volumeId,
               )) ??
               current;
           }
@@ -864,6 +1582,12 @@ export const VolumeProvider = () =>
           const serviceChanged =
             desiredServiceId !== undefined && desiredServiceId !== observedServiceId;
           if (mountChanged || serviceChanged) {
+            if (desiredServiceId !== undefined && beforeMountDeployId === undefined) {
+              beforeMountDeployId = (yield* getServiceLatestDeployment(
+                environmentId,
+                desiredServiceId,
+              ))?.id;
+            }
             yield* volumeInstanceUpdate({
               volumeId: current.volumeId,
               environmentId,
@@ -872,33 +1596,98 @@ export const VolumeProvider = () =>
                 ...(serviceChanged ? { serviceId: desiredServiceId } : {}),
               },
             });
-            current =
-              (yield* waitUntilSynced(current.id, current.volumeId, {
-                ...(mountChanged ? { mountPath: props.mountPath } : {}),
-                ...(serviceChanged ? { serviceId: desiredServiceId } : {}),
-              })) ?? current;
+            current = yield* waitUntilSynced(current.id, current.volumeId, {
+              ...(mountChanged ? { mountPath: props.mountPath } : {}),
+              ...(serviceChanged ? { serviceId: desiredServiceId } : {}),
+            });
+            if (desiredServiceId !== undefined) {
+              mountedOnService = true;
+            }
+            if (serviceChanged) {
+              newlyAttached = true;
+            }
           }
 
+          if (mountedOnService && desiredServiceId !== undefined) {
+            yield* waitForMountDeploy({
+              environmentId,
+              serviceId: desiredServiceId,
+              beforeDeploymentId: beforeMountDeployId,
+            });
+          }
+
+          const targetRegion =
+            props.region ??
+            (!newlyAttached && desiredServiceId !== undefined ? serviceRegion : undefined);
+          current = yield* syncVolumeRegion(current, targetRegion);
           return current;
-        }),
+        }).pipe(
+          Effect.onExit((exit) => {
+            const orphanId = createdId;
+            return Exit.isSuccess(exit) || orphanId === undefined
+              ? Effect.void
+              : Effect.uninterruptible(
+                  // Wait for the volume instance to materialize so volumeDelete cannot race ahead of it.
+                  (current !== undefined && !isGone(current)
+                    ? Effect.succeed(current)
+                    : findInEnvironment(
+                        environmentId,
+                        projectId,
+                        (instance) => volumeIdOf(instance) === orphanId,
+                      ).pipe(
+                        Effect.repeat({
+                          schedule: Schedule.spaced("3 seconds"),
+                          until: (instance) => instance !== undefined,
+                          times: 5,
+                        }),
+                      )
+                  ).pipe(
+                    Effect.flatMap((instance) =>
+                      stampVolumeName(projectId, orphanId, `deleted-${orphanId.slice(0, 8)}`).pipe(
+                        Effect.catchCause((cause) =>
+                          Effect.logWarning(
+                            `Failed to rename orphan Railway volume ${orphanId}`,
+                            cause,
+                          ),
+                        ),
+                        Effect.andThen(
+                          deleteVolumeInEnvironment({
+                            volumeId: orphanId,
+                            volumeInstanceId: instance?.id ?? "",
+                            environmentId,
+                            projectId,
+                            label: `volume ${name}`,
+                          }),
+                        ),
+                      ),
+                    ),
+                    Effect.catchCause((cause) =>
+                      Effect.logWarning(
+                        `Failed to roll back orphan Railway volume ${orphanId}`,
+                        cause,
+                      ),
+                    ),
+                  ),
+                );
+          }),
+        ),
       );
+      current = yield* locked;
 
-      if (current === undefined || isGone(current)) {
-        return yield* new VolumeNotCreated({ resourceName: name, projectId });
-      }
-
-      return toAttrs(current, { name });
+      return toAttrs(current, { name, ownsAttach: desiredServiceId !== undefined });
     }),
 
     delete: Effect.fn(function* ({ output }) {
       const volumeId = output.volumeId;
       if (volumeId.length === 0) return;
-      yield* volumeDelete(volumeId).pipe(Effect.catchTag("RailwayNotFound", () => Effect.void));
-      yield* waitUntilGone({
-        volumeInstanceId: output.volumeInstanceId,
+      // A fork holds the same volume, so delete only this environment's instance.
+      // volumeDelete can answer true and do nothing, so the helper checks after.
+      yield* deleteVolumeInEnvironment({
         volumeId,
+        volumeInstanceId: output.volumeInstanceId,
         environmentId: output.environmentId,
         projectId: output.projectId,
+        label: `volume ${output.name}`,
       });
     }),
   });

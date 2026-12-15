@@ -46,10 +46,15 @@ const db = yield* Railway.Postgres("Db", {
 });
 ```
 
-## Volumes stay in the region
+## Volume regions
 
-A Volume is created in one region. Changing `region` replaces the
-Volume. Attach it to a Service in the same region.
+A Volume attached to a Service through `service` moves with it in one
+deploy when you give both the same new `region`. For a Volume mounted
+through `MountVolume`, the Service depends on the Volume, so either omit
+`region` on the Volume (so `Service.region` moves both in one deploy) or
+move `Service.region` first and update `Volume.region` on the following
+deploy. An unmounted Volume cannot move, and replacing it would delete its
+data, so the deploy fails with `Railway.VolumeRegionImmutable`.
 
 ```typescript
 const data = yield* Railway.Volume("Data", {
@@ -97,7 +102,7 @@ the live set.
 ## Where next
 
 [Services](/railway/compute/services) pin `region` on the class.
-[Volumes](/railway/data/volumes) replace on region change.
+An unmounted [Volume](/railway/data/volumes) refuses a region change.
 [Postgres](/railway/data/postgres) is a container + volume in one
 region. [Buckets](/railway/data/buckets) use `sjc` / `iad` / `ams` /
 `sin`.

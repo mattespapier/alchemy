@@ -51,7 +51,18 @@ export {
   sanitizeRailwayEnvironmentName,
   sanitizeRailwayName,
 } from "./Metadata.ts";
-export * from "./MountVolume.ts";
+export {
+  assertHostDisk,
+  isRailwayHost,
+  MountVolume,
+  MountVolumeLive,
+  MultipleVolumes,
+  VolumeWithReplicas,
+  type MountedVolume,
+  type MountSpec,
+  type MountVolumeOptions,
+  type ServiceBinding,
+} from "./MountVolume.ts";
 export * from "./Postgres.ts";
 export * from "./PrivateNetwork.ts";
 export {

@@ -57,7 +57,9 @@ export const isRailwayHost = (
  * `Railway.Function` for mounted volumes and injected env.
  */
 export interface ServiceBinding {
+  /** Environment variables a binding injects into the host's deploy. */
   env?: Record<string, any>;
+  /** Volumes to attach to the host. Railway allows one per service. */
   mounts?: MountSpec[];
 }
 
@@ -69,7 +71,14 @@ export class MultipleVolumes extends Data.TaggedError("Railway.MultipleVolumes")
   resourceName: string;
   paths: readonly string[];
   volumeIds: readonly string[];
-}> {}
+}> {
+  override get message(): string {
+    const volumes = this.volumeIds
+      .map((volumeId, i) => `${volumeId} at ${this.paths[i] ?? "an unknown path"}`)
+      .join(", ");
+    return `Railway allows one volume per service, but "${this.resourceName}" would have more than one: ${volumes}.`;
+  }
+}
 
 const distinctMounts = (mounts: readonly MountSpec[]): MountSpec[] => {
   const seen = new Set<string>();
@@ -83,6 +92,38 @@ const distinctMounts = (mounts: readonly MountSpec[]): MountSpec[] => {
   }
   return out;
 };
+
+/** Railway cannot attach a volume to a service that runs more than one replica. */
+export class VolumeWithReplicas extends Data.TaggedError("Railway.VolumeWithReplicas")<{
+  resourceName: string;
+  /** Unset when the service asks for replicas before it exists. */
+  serviceId: string | undefined;
+  replicas: number;
+  regions: readonly string[];
+}> {
+  override get message(): string {
+    const where = this.regions.length > 0 ? ` across ${this.regions.join(", ")}` : "";
+    const service = this.serviceId !== undefined ? `service ${this.serviceId}` : "the service";
+    return `Railway cannot use replicas with volumes, but ${service} for "${this.resourceName}" runs ${this.replicas} replicas${where}. Scale it to one replica before mounting a volume.`;
+  }
+}
+
+export const assertSingleReplica = (input: {
+  name: string;
+  serviceId: string | undefined;
+  replicas: number;
+  regions: readonly string[];
+}): Effect.Effect<void, VolumeWithReplicas> =>
+  input.replicas <= 1
+    ? Effect.void
+    : Effect.fail(
+        new VolumeWithReplicas({
+          resourceName: input.name,
+          serviceId: input.serviceId,
+          replicas: input.replicas,
+          regions: input.regions,
+        }),
+      );
 
 /** At most one volume on a host. */
 export const assertHostDisk = (input: {
@@ -108,7 +149,6 @@ export const assertHostDisk = (input: {
  * Railway allows **one volume per service**. A second mount is
  * `Railway.MultipleVolumes`. Railway does not give each replica its
  * own disk.
- *
  *
  * ### Mount into a Service
  * Yield `MountVolume` inside init. Provide {@link MountVolumeLive}.
@@ -148,6 +188,11 @@ export interface MountVolume extends Binding.Service<
 
 export const MountVolume = Binding.Service<MountVolume>("Railway.MountVolume", { local: true });
 
+/**
+ * The {@link MountVolume} implementation for a `Railway.Service` or
+ * `Railway.Function` host. Provide it on the host's init Effect. On any other
+ * host it binds nothing and returns the path.
+ */
 export const MountVolumeLive = Layer.effect(
   MountVolume,
   Effect.succeed(

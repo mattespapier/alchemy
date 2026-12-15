@@ -9,8 +9,9 @@ A [`Railway.Volume`](/providers/railway/volume) is block disk in a
 [`MountVolume`](/providers/railway/mountvolume), or pass `service` to
 attach at create time.
 
-The disk outlives deploys. `mountPath` updates in place. Changing
-`project`, `environment`, or `region` replaces the Volume.
+The disk outlives deploys. `mountPath` updates in place, and so does
+`region` on a mounted Volume. Changing `project` or `environment`
+replaces the Volume.
 
 ## Create a Volume
 
@@ -58,7 +59,8 @@ At runtime you get `disk.path`.
 
 Railway allows one volume per Service. It does not give each replica
 its own disk. A second volume on the same Service is
-`Railway.MultipleVolumes`.
+`Railway.MultipleVolumes`, and scaling a Service with a mounted volume
+past one replica fails with `Railway.VolumeWithReplicas`.
 
 ## Attach at create time
 
@@ -100,10 +102,36 @@ The Volume is created in the new environment. The old Volume is
 deleted.
 :::
 
+:::note[A fork keeps its copy, and deleted names stay reserved for 48 hours]
+Railway keeps a deleted volume's name reserved for 48 hours. Recreating
+a Volume with the same explicit `name` during that window fails with
+`Railway.VolumeNamePendingDeletion` (reporting `deletedAt` when Railway
+still lists the deleted volume).
+
+A fork of the environment (`sourceEnvironmentId`, or a pull request
+environment) holds the Volume under the same volume id. While a fork
+holds it, deleting the Volume removes only its own environment's
+instance, and the fork keeps its data. Deleting both at the same time
+deletes the volume. Railway keeps an instance removed from its
+environment for 48 hours, so when the fork is deleted later the volume
+stays until the environment it was removed from is deleted (alchemy
+then deletes it) or Railway purges it.
+:::
+
 ## Region
 
-Omit `region` to use Railway's default. Changing it replaces the
-Volume. See [Regions](/railway/compute/regions).
+When `region` is omitted on a mounted Volume whose Service is pinned to a
+single region, Alchemy inherits that Service's region; otherwise Railway
+defaults to the workspace default. See [Regions](/railway/compute/regions).
+
+A Volume attached through `service` moves with its Service in one deploy:
+give both the same new `region`, and Railway migrates the data while the
+Service redeploys. For a Volume mounted through `MountVolume`, the Service
+depends on the Volume, so either omit `region` on the Volume (so
+`Service.region` moves both in one deploy) or move `Service.region` first
+and update `Volume.region` on the following deploy. A Volume no Service
+mounts cannot move; the deploy fails with `Railway.VolumeRegionImmutable`
+rather than replacing it and losing its data.
 
 ```typescript
 const data = yield* Railway.Volume("Data", {
@@ -132,6 +160,21 @@ const snap = yield* Railway.VolumeBackup("Nightly", {
 Restore is destructive to the volume instance. Call
 `restoreVolumeBackup` — it is not a reconciler step. Volume backups
 are Pro-plan gated (`RailwayForbidden` on Hobby).
+
+## Adopt an existing Volume
+
+Pass `volumeId` to bring an unclaimed volume created in the Railway
+dashboard under Alchemy management without recreating it or needing
+`--adopt` (adopting by `name` without `volumeId` still requires `--adopt`
+or `adopt(true)`):
+
+```typescript
+const data = yield* Railway.Volume("Data", {
+  project: site,
+  mountPath: "/data",
+  volumeId: "0b7c8d9e-1234-5678-9abc-def012345678",
+});
+```
 
 ## Where next
 

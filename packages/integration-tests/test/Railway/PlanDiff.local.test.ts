@@ -444,5 +444,116 @@ describe(
         }
       }),
     );
+
+    test(
+      "Volume.diff is pure offline: plans update (never replace) for region changes and restored copies",
+      Effect.gen(function* () {
+        const ref = { projectId: "proj-1", environmentId: "env-1", workspaceId: "ws-1" };
+        const svcRef = { serviceId: "svc-1", projectId: "proj-1", environmentId: "env-1" };
+        const expectedRestoredName = yield* createRailwayName("RestoredVol").pipe(
+          Effect.provideService(Stage, TEST_STAGE),
+          Effect.provideService(Stack.Stack, {
+            name: TEST_STACK,
+            stage: TEST_STAGE,
+            resources: {},
+            bindings: {},
+            actions: {},
+          }),
+          Effect.provideService(ResourceContext, {
+            logicalId: "RestoredVol",
+            fqn: "RestoredVol",
+            instanceId: INSTANCE_ID,
+            type: "Railway.Volume",
+          }),
+        );
+        yield* seedStack(TEST_STACK, {
+          UnmountedVol: createdRow(
+            "UnmountedVol",
+            "Railway.Volume",
+            { project: ref, mountPath: "/data", region: "us-west2" },
+            {
+              volumeId: "vol-1",
+              volumeInstanceId: "voli-1",
+              name: "vol-1-name",
+              projectId: "proj-1",
+              environmentId: "env-1",
+              mountPath: "/data",
+              region: "us-west2",
+              serviceId: undefined,
+              state: "READY",
+              sizeMB: 500,
+              createdAt: "2026-01-01T00:00:00Z",
+            },
+          ),
+          MountedVol: createdRow(
+            "MountedVol",
+            "Railway.Volume",
+            { project: ref, service: svcRef, mountPath: "/data", region: "us-west2" },
+            {
+              volumeId: "vol-2",
+              volumeInstanceId: "voli-2",
+              name: "vol-2-name",
+              projectId: "proj-1",
+              environmentId: "env-1",
+              mountPath: "/data",
+              region: "us-west2",
+              serviceId: "svc-1",
+              state: "READY",
+              sizeMB: 500,
+              createdAt: "2026-01-01T00:00:00Z",
+            },
+          ),
+          RestoredVol: createdRow(
+            "RestoredVol",
+            "Railway.Volume",
+            { project: ref, service: svcRef, mountPath: "/data" },
+            {
+              volumeId: "vol-3-restored",
+              volumeInstanceId: "voli-3-restored",
+              name: `${expectedRestoredName.slice(0, 20)}-2026-12-02 00:34 UTC`,
+              projectId: "proj-1",
+              environmentId: "env-1",
+              mountPath: "/data",
+              region: "us-west2",
+              serviceId: "svc-1",
+              state: "READY",
+              sizeMB: 500,
+              createdAt: "2026-01-01T00:00:00Z",
+            },
+          ),
+        });
+
+        const unmountedPlan = yield* runPlan(
+          TEST_STACK,
+          Railway.Volume("UnmountedVol", {
+            project: ref,
+            mountPath: "/data",
+            region: "us-east4-eqdc4a",
+          }),
+        );
+        expect(unmountedPlan.resources.UnmountedVol?.action).toBe("update");
+
+        const mountedPlan = yield* runPlan(
+          TEST_STACK,
+          Railway.Volume("MountedVol", {
+            project: ref,
+            service: svcRef,
+            mountPath: "/data",
+            region: "us-east4-eqdc4a",
+          }),
+        );
+        expect(mountedPlan.resources.MountedVol?.action).toBe("update");
+
+        const restoredPlan = yield* runPlan(
+          TEST_STACK,
+          Railway.Volume("RestoredVol", {
+            project: ref,
+            service: svcRef,
+            mountPath: "/data",
+          }),
+        );
+        expect(restoredPlan.resources.RestoredVol?.action).toBe("update");
+      }),
+    );
   },
 );

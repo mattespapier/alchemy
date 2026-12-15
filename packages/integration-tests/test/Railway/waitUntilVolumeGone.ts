@@ -27,6 +27,7 @@ const readVolumeInstance = Query.fn((id: string) => {
 export const waitUntilVolumeGone = (
   volumeInstanceId: string,
   spacing: Duration.Input = "2 seconds",
+  times: number = 8,
 ) =>
   readVolumeInstance(volumeInstanceId).pipe(
     Effect.map((instance) => (isGoneInstance(instance) ? ("gone" as const) : ("found" as const))),
@@ -34,6 +35,6 @@ export const waitUntilVolumeGone = (
     Effect.repeat({
       schedule: Schedule.spaced(spacing),
       until: (status) => status === "gone",
-      times: 8,
+      times,
     }),
   );
