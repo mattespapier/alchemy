@@ -46,11 +46,11 @@ export const Disk = Railway.Volume("Disk", {
 });
 
 /**
- * Official SSL Postgres. `public` (default) opens a TCP proxy for
+ * Official SSL Postgres. `public: true` opens a TCP proxy for
  * laptop access. In-Service connections use `{name}.railway.internal`
  * via {@link Railway.ConnectPostgres}.
  */
-export const Db = Railway.Postgres("Db", { project: Site });
+export const Db = Railway.Postgres("Db", { project: Site, public: true });
 
 /**
  * Official MySQL. Same shape as {@link Db}. In-Service connections

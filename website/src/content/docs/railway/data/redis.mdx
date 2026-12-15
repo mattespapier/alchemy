@@ -1,19 +1,20 @@
 ---
 title: Redis
-description: Redis in a Project. Bind Railway.ReadRedis / WriteRedis / ReadWriteRedis on a Service.
+description: Railway's own Redis template in a Project. Bind Railway.ReadRedis / WriteRedis / ReadWriteRedis on a Service.
 ---
 
-[`Railway.Redis`](/providers/railway/redis) is a Redis container in
-a [Project](/railway/compute/projects) (`redis:7` or
-`bitnami/redis`). Alchemy writes `REDIS_URL` / `REDISPASSWORD` on
-the service. Bind [`ReadWriteRedis`](/providers/railway/readwriteredis)
-on a [Service](/railway/compute/services). Reach it from a laptop
-through [`TcpProxy`](/railway/networking#tcp-proxies) on port `6379`.
+[`Railway.Redis`](/providers/railway/redis) deploys Railway's own Redis
+template into a [Project](/railway/compute/projects), as
+`railway add --database redis` does. Railway owns the image, the start
+command, the volume and the variables (`REDIS_URL`, `REDIS_PASSWORD`,
+`REDISUSER`), so the dashboard's backups, Regenerate and Convert to HA keep
+working on it. Bind [`ReadWriteRedis`](/providers/railway/readwriteredis) on a
+[Service](/railway/compute/services).
 
 ## Create Redis
 
-Pass a Project. Alchemy generates a unique name and password unless
-you pass them. Default image is `redis:7`.
+Pass a Project. Alchemy generates a unique name unless you pass one. Railway
+generates the password.
 
 ```typescript
 const site = yield* Railway.Project("Site");
@@ -37,23 +38,12 @@ const cache = yield* Railway.Redis("Cache", {
 });
 ```
 
-## Image
-
-Official Redis (`redis:7`) is started with `--requirepass`. Bitnami
-reads `REDIS_PASSWORD`. Updating the image is in place.
-
-```typescript
-const cache = yield* Railway.Redis("Cache", {
-  project: site,
-  image: "bitnami/redis",
-});
-```
-
 ## Bind from a Service
 
 Yield `Railway.ReadWriteRedis` (or `ReadRedis` / `WriteRedis`) in
-the Service's constructor. Provide the matching `*Http` layer. Runtime commands
-use `REDIS_URL` (`{name}.railway.internal`).
+the Service's constructor. Provide the matching `*Http` layer. The binding
+references `REDIS_URL` on the service that holds it: the Redis itself, or its
+HAProxy service when `highAvailability` is on.
 
 ```typescript
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
@@ -69,7 +59,7 @@ export default class Api extends Railway.Service<Api>()(
       fetch: Effect.gen(function* () {
         yield* cache.set("marker", "hello");
         const value = yield* cache.get("marker");
-        return HttpServerResponse.json({ value });
+        return yield* HttpServerResponse.json({ value });
       }),
     };
   }).pipe(Effect.provide(Railway.ReadWriteRedisHttp)),
@@ -78,31 +68,129 @@ export default class Api extends Railway.Service<Api>()(
 
 ## Public TCP
 
-Attach a [`TcpProxy`](/railway/networking#tcp-proxies) on `6379` to
-reach Redis from outside the private network.
+`public: true` adds a TCP proxy on `6379`. Without it the database stays
+private and `publicConnectionUri` is empty. `publicConnectionUri` is the
+URL to reach Redis from a laptop.
+
+Both `connectionUri` and `publicConnectionUri` carry the password, so
+both are `Redacted`: plan, drift, and log output show them masked.
+Unwrap with `Redacted.value` where a plain string is expected
+(`Output.map(cache.publicConnectionUri, Redacted.value)`); `env: { REDIS_URL: cache.connectionUri }`
+on a Service or Function needs no unwrap.
 
 ```typescript
-const cache = yield* Railway.Redis("Cache", { project: site });
-const proxy = yield* Railway.TcpProxy("CacheProxy", {
-  redis: cache,
-  environment: site,
-  applicationPort: 6379,
-});
+const cache = yield* Railway.Redis("Cache", { project: site, public: true });
 ```
 
-## Password
+## Region
 
-Wrap `password` with `Redacted.make(...)`. If omitted, a password is
-generated on first create and kept. Never persisted in attributes.
+Pass `region` to place Redis and its Volume. Changing it later moves the
+database in place with downtime while Railway copies the Volume. If
+Railway does not finish the move, the deploy fails with
+`Railway.RedisRegionMoveFailed` and Redis is never recreated. See
+[Regions](/railway/compute/regions).
 
 ```typescript
-import * as Redacted from "effect/Redacted";
-
 const cache = yield* Railway.Redis("Cache", {
   project: site,
-  password: Redacted.make("…"),
+  region: "europe-west4-drams3a",
 });
 ```
+
+## Image updates
+
+`imageUpdates` configures Railway's image auto-update policy
+(`source.autoUpdates`): `type` (`disabled`, `patch`, or `minor`), `tagMode`
+(`semver` or `sha`), and weekly UTC `schedule` windows. Omitting
+`imageUpdates` leaves Railway's existing policy untouched, `schedule: []`
+clears scheduled windows, and policy changes apply without redeploying
+Redis.
+
+```typescript
+const cache = yield* Railway.Redis("Cache", {
+  project: site,
+  imageUpdates: {
+    type: "patch",
+    tagMode: "semver",
+    schedule: [{ day: 6, startHour: 2, endHour: 6 }],
+  },
+});
+```
+
+## Rotate the password
+
+Change `passwordRotation` to any new value and the next deploy has Railway
+generate a new password, as the dashboard's Regenerate does.
+
+```typescript
+const cache = yield* Railway.Redis("Cache", {
+  project: site,
+  passwordRotation: 2, // was 1
+});
+```
+
+## Backups and volume size
+
+`backups` sets Railway's volume backup schedules on every data node; `[]`
+clears them. `volumeSizeMB` grows the data volume, in megabytes. Railway cannot
+shrink a volume, so a smaller size fails with
+`Railway.RedisVolumeSizeCannotShrink` before anything changes.
+
+```typescript
+const cache = yield* Railway.Redis("Cache", {
+  project: site,
+  backups: ["daily", "weekly"],
+  volumeSizeMB: 10_000,
+});
+```
+
+## High availability
+
+`highAvailability: true` (or an options object) converts the Redis with
+Railway's Redis HA template, as Convert to HA does: the service stays the
+primary and keeps its volume, and Railway adds Sentinel replicas named
+`<name>-2`, `<name>-3` and so on, and an HAProxy service named `<name>-ha`.
+Open connections drop, and `REDIS_URL`, the TCP proxy and `publicConnectionUri`
+move to HAProxy. `highAvailability.proxies` changes in place;
+`highAvailability.replicas` is fixed once converted.
+
+Setting `highAvailability: false` or removing `highAvailability` reverts to
+standalone. The primary keeps its data and runs Railway's Sentinel image as a
+plain Redis. Alchemy then deletes the replicas' services and volumes, which
+Railway would otherwise keep and bill.
+
+```typescript
+const cache = yield* Railway.Redis("Cache", {
+  project: site,
+  highAvailability: { replicas: 2, proxies: 2 },
+});
+```
+
+## Migrating from an earlier alchemy Railway.Redis
+
+A Redis created by an earlier version of alchemy's Railway.Redis, which
+deployed a plain image instead of Railway's Redis template, is not upgraded in
+place: `reconcile` refuses it with `Railway.RedisTemplateMismatch` before
+making any cloud write, leaving data and existing proxies untouched, while
+`read` and `lookup` keep working.
+
+**Recommended path (before upgrading):** Add `RemovalPolicy.retain()` to
+the existing Redis and run `alchemy deploy` while still on the prior
+release. Then upgrade, remove the old declaration (referencing it via
+`Railway.Redis.lookup({ projectId, environmentId, serviceId })` if
+services still need its URI during cutover), deploy a new managed
+`Railway.Redis` under a new logical id, copy the data with `redis-cli --rdb`,
+switch your bindings to the new Redis, and delete the old service in Railway.
+
+**If you already upgraded first:** Add `RemovalPolicy.retain()` to the
+existing Redis and run `alchemy deploy`. Alchemy persists the retain
+policy before `reconcile` fails with `Railway.RedisTemplateMismatch`
+and makes no cloud writes. On the next deploy, remove the old declaration
+(referencing it with `Railway.Redis.lookup({ projectId, environmentId, serviceId })`
+during cutover if needed) so Alchemy drops it from state without deleting
+the Redis, then deploy the new `Railway.Redis` under a new logical id,
+copy data with `redis-cli --rdb`, switch bindings, and delete the old
+service in Railway.
 
 ## Where next
 

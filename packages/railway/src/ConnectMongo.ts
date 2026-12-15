@@ -4,6 +4,7 @@ import type * as Config from "effect/Config";
 import * as Data from "effect/Data";
 import type * as Effect from "effect/Effect";
 import type * as Redacted from "effect/Redacted";
+import { databaseConnectEnvKeys } from "./internal/connectDatabaseBinding.ts";
 import type { Mongo } from "./Mongo.ts";
 
 /**
@@ -13,16 +14,41 @@ import type { Mongo } from "./Mongo.ts";
  * `ConnectMongo` is the Context tag, the type, and the callable —
  * `yield* Railway.ConnectMongo(Db)`. Provide {@link ConnectMongoHttp}.
  *
+ * Railway does not issue runtime OIDC or workload identity tokens, so this
+ * binding injects the database's `Redacted` resource-scoped connection URI onto
+ * the host.
+ *
+ * It binds only onto a Railway {@link Service} or {@link Function}, since the
+ * URI is a private `{name}.railway.internal` address. On another host nothing
+ * is bound. The client then reads `MONGO_URL` or `MONGO_PUBLIC_URL` from the
+ * host's own environment, and fails with `MongoUrlMissing` only when neither
+ * is set.
+ *
+ * Logical ids that differ only in punctuation (`app-db`, `app_db`) map to the
+ * same variable keys, so give such databases distinct ids.
+ *
+ * ### Bind Mongo
  * **Example:** Bind Mongo in a Service
  * ```typescript
- * import * as Redacted from "effect/Redacted";
+ * import * as Railway from "@alchemy.run/railway";
+ * import * as Effect from "effect/Effect";
+ * import * as HttpServerResponse from "effect/http/HttpServerResponse";
+ * import { Db, Site } from "./stack.ts";
  *
- * const conn = yield* Railway.ConnectMongo(Db);
- *
- * fetch: Effect.gen(function* () {
- *   const url = yield* conn.connectionString;
- *   const ping = yield* Railway.pingMongo(Redacted.value(url));
- * });
+ * export default class Api extends Railway.Service<Api>()(
+ *   "Api",
+ *   { project: Site, main: import.meta.url, build: { install: ["mongodb"] } },
+ *   Effect.gen(function* () {
+ *     const conn = yield* Railway.ConnectMongo(Db);
+ *     return {
+ *       fetch: Effect.gen(function* () {
+ *         const url = yield* conn.connectionString;
+ *         const ping = yield* Railway.pingMongo(url);
+ *         return yield* HttpServerResponse.json(ping);
+ *       }),
+ *     };
+ *   }).pipe(Effect.provide(Railway.ConnectMongoHttp)),
+ * ) {}
  * ```
  *
  * ### Variable references
@@ -33,7 +59,7 @@ import type { Mongo } from "./Mongo.ts";
  *
  * **Example:** Railway.ref
  * ```typescript
- * const db = yield* Railway.mongo("Db", { project: site });
+ * const db = yield* Railway.Mongo("Db", { project: site });
  * yield* Railway.Variable("MongoUrl", {
  *   project: site,
  *   service: api,
@@ -68,17 +94,16 @@ export interface ConnectMongo extends Binding.Service<
 
 export const ConnectMongo = Binding.Service<ConnectMongo>("Railway.ConnectMongo");
 
-export const connectEnvKeys = (mongo: Pick<Mongo, "LogicalId">) => {
-  const id = mongo.LogicalId.replaceAll(/[^a-zA-Z0-9]/g, "_").toUpperCase();
-  return {
-    pooled: `RAILWAY_MONGO_${id}_POOLED`,
-    direct: `RAILWAY_MONGO_${id}_DIRECT`,
-  };
-};
+export const connectEnvKeys = (mongo: Pick<Mongo, "LogicalId">) =>
+  databaseConnectEnvKeys("MONGO", mongo);
 
 export class MongoUrlMissing extends Data.TaggedError("Railway.MongoUrlMissing")<{
   resourceName: string;
-}> {}
+}> {
+  override get message(): string {
+    return `No connection URL is available for Railway Mongo "${this.resourceName}".`;
+  }
+}
 
 export interface ConnectMongoClient {
   /**

@@ -78,10 +78,11 @@ export const Vinext = (id: string, propsIn: VinextProps = {}) =>
           redis === undefined
             ? props.env
             : {
-                // Railway resolves a reference by service name, which is the
-                // Redis's physical name, never its LogicalId.
+                // Railway resolves a reference by service name: the Redis proxy's
+                // physical name when HA is enabled, or the standalone service's
+                // physical name otherwise, never its LogicalId.
                 [REDIS_URL_ENV]: Output.map(
-                  Output.asOutput(redis.name),
+                  Output.asOutput(redis.frontServiceName),
                   (name) => `\${{${name}.${REDIS_URL_ENV}}}`,
                 ),
                 ...props.env,

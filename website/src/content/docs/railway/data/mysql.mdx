@@ -1,31 +1,37 @@
 ---
 title: MySQL
-description: Official MySQL in a Project. Bind Railway.ConnectMySQL and query with Drizzle or SQL.
+description: Railway's MySQL template in a Project. Bind Railway.ConnectMySQL and query with Drizzle or SQL.
 ---
 
-A [`Railway.MySQL`](/providers/railway/mysql) is MySQL as a Service:
-the official `mysql:9` image, a Volume at `/var/lib/mysql`, `MYSQL_*`
-/ `MYSQL_URL` variables, and an optional TCP proxy for the public URL.
-The IaC helper is `Railway.mysql`.
+A [`Railway.MySQL`](/providers/railway/mysql) is Railway's own MySQL
+template, deployed as shipped: the same database `railway add --database
+mysql` makes. Railway owns the image, the Volume at `/var/lib/mysql`, the
+credentials and the `MYSQL_*` / `MYSQL_URL` variables, so its dashboard
+flows keep working on it. Alchemy adds the name, the region, an optional
+TCP proxy, and the backups, disk size, high availability, and
+point-in-time recovery settings.
 
-Private hostname is `{name}.railway.internal`. From a
+Private hostname defaults to `{name}.railway.internal`. From a
 [Service](/railway/compute/services), yield
 [`ConnectMySQL`](/providers/railway/connectmysql). From a laptop, use
 `publicConnectionUri`.
 
 ## Create MySQL
 
-Pass a Project. Alchemy generates a unique name, password, volume,
-and a public TCP proxy.
+Pass a Project. Alchemy generates a unique name; Railway's template
+generates the password and the volume.
+The database is private; set `public: true` for a public TCP proxy.
 
 ```typescript
 const site = yield* Railway.Project("Site");
 const db = yield* Railway.MySQL("Db", { project: site });
 ```
 
-:::caution[Changing `project` replaces MySQL]
-A new service + volume are created in the new Project. The old
-service and volume are deleted. Data is not copied.
+:::caution[Changing `project` or `environment` replaces MySQL]
+A new service + volume are created in the new Project or environment.
+The old service and volume are deleted. Data is not copied. Dropping
+`environment` counts as a change when MySQL was placed in another
+environment: it moves to the project's primary environment.
 :::
 
 ## Connect from a Service
@@ -50,7 +56,7 @@ export default class Api extends Railway.Service<Api>()(
     return {
       fetch: Effect.gen(function* () {
         const rows = yield* db.execute("select 1 as ok", "objects");
-        return HttpServerResponse.json({ rows });
+        return yield* HttpServerResponse.json({ rows });
       }),
     };
   }).pipe(Effect.provide(Railway.ConnectMySQLHttp)),
@@ -58,7 +64,7 @@ export default class Api extends Railway.Service<Api>()(
 ```
 
 `connectionString` is the private URI
-(`{name}.railway.internal:3306`). Packed into the Service env — not
+(`{name}.railway.internal:3306` by default). Packed into the Service env, not
 `Config.Redacted`.
 
 To store Railway's `${{Db.MYSQL_URL}}` template instead of a
@@ -68,15 +74,169 @@ resolved URI, pass [`Railway.ref`](/providers/railway/ref)
 
 ## Public TCP
 
-`public` (default `true`) creates a TCP proxy on 3306.
+`public: true` creates a TCP proxy on 3306. Without it the database
+is private, as Railway deploys databases: the proxy MySQL made is deleted,
+and a separate [`TcpProxy`](/railway/networking#tcp-proxies) on 3306 is
+left alone.
 `publicConnectionUri` is `{domain}:{proxyPort}` for laptop access.
+
+Both URIs carry the password, so `connectionUri` and
+`publicConnectionUri` are `Redacted`: plan, drift and log output show
+them masked, and configured state encryption seals them. Without state
+encryption, state stores the plain value inside a `Redacted` marker, so
+keep the [state store](/state-store) private or encrypted. Unwrap one with
+`Redacted.value` where a plain string is expected
+(`Output.map(db.publicConnectionUri, Redacted.value)`); `env:
+{ DATABASE_URL: db.connectionUri }` on a Service or Function needs no
+unwrap.
 
 ```typescript
 const db = yield* Railway.MySQL("Db", {
   project: site,
-  public: false,
+  public: true,
 });
 ```
+
+:::caution[`public` defaults to `false`]
+`public` used to default to `true`. On a template-linked MySQL (such as
+one adopted with `--adopt`) deployed without `public`, omitting `public`
+removes its TCP proxy on the next deploy and makes `publicConnectionUri`
+empty; set `public: true` before that deploy to keep the proxy. Plain-image
+MySQL services created by earlier versions of Alchemy fail upfront with
+`Railway.MySQLTemplateMismatch` before touching the proxy.
+:::
+
+## Region
+
+Pass `region` to place the service and its Volume. Changing it later
+moves the database in place: Railway migrates the Volume, and the
+service, the Volume and the data stay. If Railway does not finish the
+move, the deploy fails with `MySQLRegionMoveFailed` and the database
+is never recreated. See [Regions](/railway/compute/regions).
+
+```typescript
+const db = yield* Railway.MySQL("Db", {
+  project: site,
+  region: "europe-west4-drams3a",
+});
+```
+
+:::caution[A region move restarts MySQL]
+The database is down while Railway copies the Volume. Take a
+[`VolumeBackup`](/railway/data/volumes#backups) of `volumeId` first.
+:::
+
+## Backups, volume size and point-in-time recovery
+
+`backups` sets Railway's volume backup schedules (`[]` clears them),
+`volumeSizeMB` grows the Volume in MB, and `pointInTimeRecovery` archives the
+binlog to a bucket so the database can be restored to any moment in the last 7
+days. A setting left unset is left as Railway has it; one the last deploy set
+and this deploy drops is undone.
+
+```typescript
+const db = yield* Railway.MySQL("Db", {
+  project: site,
+  backups: ["daily", "weekly"],
+  volumeSizeMB: 100_000,
+  pointInTimeRecovery: true,
+});
+```
+
+A Volume cannot shrink: a smaller `volumeSizeMB` fails with
+`MySQLVolumeSizeCannotShrink` before anything changes. Turning
+`pointInTimeRecovery` on moves the service onto Railway's `mysql-ha/mysql`
+image at the same version, which redeploys it once. Turning it off deletes the
+archive bucket.
+
+## High availability
+
+`highAvailability: true` (or an options object) converts the database to
+Railway's MySQL HA cluster in place: Group Replication data nodes behind
+HAProxy, with the data kept.
+
+```typescript
+const db = yield* Railway.MySQL("Db", {
+  project: site,
+  highAvailability: { replicas: 2, proxies: 2 },
+});
+```
+
+Railway pins a cluster to its image's exact major.minor version, and the
+template ships `mysql:8`. So Alchemy first retags the image to the
+minor the database runs, as mysqld logs it on start, which redeploys it
+once. When that version cannot be read, the deploy fails with
+`MySQLHighAvailabilityNotEligible` (reason `image`) and changes nothing. A
+backup named `alchemy-before-ha` is taken first when Railway allows it. The
+members are named after the database: `<name>-2`, `<name>-3`, … and
+`<name>-ha` for HAProxy.
+
+On a cluster, `connectionUri` and the TCP proxy sit on its HAProxy service,
+`highAvailability.proxies` changes in place, `highAvailability.replicas` cannot
+change, and setting `highAvailability: false` or removing `highAvailability`
+reverts it to a standalone database and deletes the replica and HAProxy
+services with their Volumes.
+
+## Image updates
+
+`imageUpdates` configures Railway's image auto-update policy
+(`source.autoUpdates`): `type` (`disabled`, `patch`, or `minor`), `tagMode`
+(`semver` or `sha`), and weekly UTC `schedule` windows. Omitting
+`imageUpdates` leaves Railway's existing policy untouched, `schedule: []`
+clears scheduled windows, and policy changes apply without redeploying the
+database.
+
+```typescript
+const db = yield* Railway.MySQL("Db", {
+  project: site,
+  imageUpdates: {
+    type: "patch",
+    tagMode: "semver",
+    schedule: [{ day: 6, startHour: 2, endHour: 6 }],
+  },
+});
+```
+
+## Rotate the password
+
+Change `passwordRotation` to any new value and the next deploy has
+Railway generate a new root password and redeploy services that
+reference it.
+
+```typescript
+const db = yield* Railway.MySQL("Db", {
+  project: site,
+  passwordRotation: 2, // was 1
+});
+```
+
+## Migrating from an earlier alchemy Railway.MySQL
+
+An earlier version of alchemy's Railway.MySQL deployed a plain image
+instead of Railway's template, with `image`, `user`, `password` and
+`database` props. Those props are gone. `reconcile` refuses raw-image
+services with `Railway.MySQLTemplateMismatch` before making any cloud
+write, leaving data and existing proxies untouched, while `read` and
+`lookup` keep working.
+
+**Recommended path (before upgrading):** Add `RemovalPolicy.retain()` to
+the existing database and run `alchemy deploy` while still on the prior
+release. Then upgrade, remove the old declaration (referencing it via
+`Railway.MySQL.lookup({ projectId, environmentId, serviceId })` if
+services still need its URI during cutover), deploy a new managed
+`Railway.MySQL` under a new logical id, copy the data with `mysqldump`
+and `mysql`, switch your bindings to the new database, and delete the
+old service in Railway.
+
+**If you already upgraded first:** Add `RemovalPolicy.retain()` to the
+existing database and run `alchemy deploy`. Alchemy persists the retain
+policy before `reconcile` fails with `Railway.MySQLTemplateMismatch`
+and makes no cloud writes. On the next deploy, remove the old declaration
+(referencing it with `Railway.MySQL.lookup({ projectId, environmentId, serviceId })`
+during cutover if needed) so Alchemy drops it from state without deleting
+the database, then deploy the new `Railway.MySQL` under a new logical
+id, copy data with `mysqldump` and `mysql`, switch bindings, and delete
+the old service in Railway.
 
 ## Where next
 

@@ -1,59 +1,80 @@
 import * as Railway from "@alchemy.run/railway";
 import { RailwayAuth } from "@alchemy.run/railway/AuthProvider";
 import { fromAuthProvider } from "@alchemy.run/railway/Credentials";
-import { assert, describe, expect } from "@alchemy.run/test";
-import * as Test from "@alchemy.run/test/Alchemy";
+import { environmentVolumes, projectGroups, waitForPatches } from "@alchemy.run/railway/GraphQL";
+import type { Environment } from "@alchemy.run/railway/ProjectEnvironment";
+import { describe, expect } from "@alchemy.run/test";
 import { Query } from "@distilled.cloud/core/query";
-import { GraphQLLive, Railway as RailwayApi } from "@distilled.cloud/railway";
+import {
+  GraphQLLive,
+  Railway as RailwayApi,
+  type EnvironmentConfig,
+} from "@distilled.cloud/railway";
 import * as Alchemy from "alchemy";
-import { adopt, OwnedBySomeoneElse } from "alchemy/AdoptPolicy";
+import { adopt } from "alchemy/AdoptPolicy";
 import * as Provider from "alchemy/Provider";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as HttpClient from "effect/http/HttpClient";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
 import { MinimumLogLevel } from "effect/References";
-import * as Result from "effect/Result";
 import * as Schedule from "effect/Schedule";
+import { testName } from "../names.ts";
+import { readBackupKinds, readTemplateId } from "./databaseQueries.ts";
 import MongoApi, { Db, Site } from "./fixtures/mongo-api.ts";
-import { railwayApi } from "./limit.ts";
 import { expectFound } from "./lookup.ts";
+import { makeRailwayPartitionTest, makeRailwayTest } from "./railwayTest.ts";
+import { expectSealedRow, forgetRow, writeLegacyRow } from "./redactedState.ts";
 import {
-  createForeignDatabase,
-  expectSealedRow,
-  forgetRow,
-  writeLegacyRow,
-} from "./redactedState.ts";
+  deleteService,
+  readPrivateDomain,
+  waitUntilGone as waitUntilServiceGone,
+} from "./serviceQueries.ts";
 import { suitePartition } from "./suiteProject.ts";
+import { readVariables as readServiceVariables } from "./variableQueries.ts";
 import { waitUntilVolumeGone } from "./waitUntilVolumeGone.ts";
 
-const { test } = Test.make({ limit: railwayApi, providers: Railway.providers() });
+const {
+  test,
+  partition: sharedPartition,
+  inPartition,
+} = makeRailwayPartitionTest({ providers: Railway.providers() }, "Mongo", { ownProject: true });
 
 const logLevel = Effect.provideService(MinimumLogLevel, process.env.DEBUG ? "Debug" : "Info");
-
-// Compares hosts, so a failing assertion never prints the password.
-const hostOf = (uri: Redacted.Redacted<string>) => new URL(Redacted.value(uri)).hostname;
 
 const distilled = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
   effect.pipe(
     Effect.provide(Layer.merge(GraphQLLive, fromAuthProvider().pipe(Layer.provide(RailwayAuth)))),
   );
 
-const ping = (url: Redacted.Redacted<string>) =>
-  Railway.pingMongo(Redacted.value(url)).pipe(
-    // Allow the new database and TCP proxy to become ready. Ten retries
-    // bound backoff to 50 seconds within the test's overall timeout.
+/** Host of a `Redacted` URI, or the value's `typeof`, so a failure never prints the password. */
+const redactedHost = (uri: unknown): string | undefined =>
+  Redacted.isRedacted(uri) ? /@([^@:/]+):\d+/.exec(String(Redacted.value(uri)))?.[1] : typeof uri;
+
+const ping = (uri: Redacted.Redacted<string>) =>
+  Railway.pingMongo(Redacted.value(uri)).pipe(
     Effect.retry({ schedule: Schedule.spaced("5 seconds"), times: 10 }),
   );
 
-const readVariables = Query.fn((projectId: string, environmentId: string, serviceId: string) =>
-  RailwayApi.variables({ projectId, environmentId, serviceId, unrendered: true }),
-);
+// Railway's redeploy after a rotation takes a while to replace the running mongod.
+const refused = (uri: Redacted.Redacted<string>) =>
+  Railway.pingMongo(Redacted.value(uri)).pipe(
+    Effect.exit,
+    Effect.repeat({
+      schedule: Schedule.spaced("5 seconds"),
+      until: (exit) => Exit.isFailure(exit),
+      times: 24,
+    }),
+    Effect.map(Exit.isFailure),
+  );
 
-const readServiceDeletedAt = Query.fn((id: string) => ({
-  deletedAt: RailwayApi.service({ id }).deletedAt,
-}));
+const stageChanges = Query.fn((environmentId: string, input: EnvironmentConfig, merge: boolean) =>
+  RailwayApi.environmentStageChanges({ environmentId, input, merge }).pipe(
+    Query.map((staged) => staged.id),
+  ),
+);
 
 const readService = Query.fn((id: string) => {
   const service = RailwayApi.service({ id });
@@ -62,6 +83,8 @@ const readService = Query.fn((id: string) => {
     name: service.name,
     projectId: service.projectId,
     deletedAt: service.deletedAt,
+    templateId: service.templateId,
+    templateServiceId: service.templateServiceId,
   };
 });
 
@@ -70,7 +93,7 @@ const readServiceInstance = Query.fn((environmentId: string, serviceId: string) 
   return {
     serviceId: instance.serviceId,
     image: instance.source.image,
-    startCommand: instance.startCommand,
+    latestDeploymentId: instance.latestDeployment.pipe(Query.map((d) => d.id)),
   };
 });
 
@@ -81,6 +104,7 @@ const readVolumeInstance = Query.fn((id: string) => {
     volumeId: volume.volumeId,
     mountPath: volume.mountPath,
     serviceId: volume.serviceId,
+    sizeMB: volume.sizeMB,
   };
 });
 
@@ -89,7 +113,6 @@ const readTcpProxies = Query.fn((environmentId: string, serviceId: string) =>
     Query.map((proxy) => ({
       id: proxy.id,
       domain: proxy.domain,
-      proxyPort: proxy.proxyPort,
       applicationPort: proxy.applicationPort,
       deletedAt: proxy.deletedAt,
       syncStatus: proxy.syncStatus,
@@ -97,37 +120,18 @@ const readTcpProxies = Query.fn((environmentId: string, serviceId: string) =>
   ),
 );
 
-const asVariableMap = (variables: unknown): Record<string, string> => {
-  // distilled marks the variables map sensitive, so it arrives as Redacted.
-  const value = Redacted.isRedacted(variables) ? Redacted.value(variables) : variables;
-  if (value === null || typeof value !== "object" || Array.isArray(value)) {
-    return {};
-  }
-  const out: Record<string, string> = {};
-  for (const [key, item] of Object.entries(value)) {
-    if (typeof item === "string") {
-      out[key] = item;
-    }
-  }
-  return out;
-};
+const readEnvironmentConfig = Query.fn((id: string) => ({
+  config: RailwayApi.environment({ id }).config,
+}));
 
-const readServiceVariables = (projectId: string, environmentId: string, serviceId: string) =>
-  readVariables(projectId, environmentId, serviceId).pipe(
-    Effect.map(asVariableMap),
-    Effect.catchTag("RailwayNotFound", () => Effect.succeed({} as Record<string, string>)),
-  );
-
-const waitUntilServiceGone = (serviceId: string) =>
-  readServiceDeletedAt(serviceId).pipe(
-    Effect.map((service) => (service.deletedAt != null ? ("gone" as const) : ("found" as const))),
-    Effect.catchTag("RailwayNotFound", () => Effect.succeed("gone" as const)),
-    Effect.repeat({
-      schedule: Schedule.spaced("1 second"),
-      until: (status) => status === "gone",
-      times: 10,
-    }),
-  );
+const listVolumes = (environmentId: string, projectId: string) =>
+  environmentVolumes(environmentId, projectId, (volume) => ({
+    id: volume.id,
+    volumeId: volume.volumeId,
+    name: volume.volume.name,
+    serviceId: volume.serviceId,
+    deletedAt: volume.deletedAt,
+  })).pipe(Effect.map((rows) => rows.filter((row) => row.deletedAt == null)));
 
 class NotReady extends Data.TaggedError("NotReady")<{ status: number; body?: unknown }> {
   override get message() {
@@ -136,6 +140,56 @@ class NotReady extends Data.TaggedError("NotReady")<{ status: number; body?: unk
       : `status ${this.status}: ${JSON.stringify(this.body)}`;
   }
 }
+
+const probeJson = (url: string, path: string) =>
+  Effect.gen(function* () {
+    const client = yield* HttpClient.HttpClient;
+    return yield* client.get(`${url}${path}`).pipe(
+      Effect.timeoutOrElse({
+        duration: "20 seconds",
+        orElse: () => Effect.fail(new NotReady({ status: 0 })),
+      }),
+      Effect.flatMap((res) =>
+        res.status === 200
+          ? res.json.pipe(Effect.mapError(() => new NotReady({ status: res.status })))
+          : res.text.pipe(
+              Effect.orElseSucceed(() => ""),
+              Effect.flatMap((body) => Effect.fail(new NotReady({ status: res.status, body }))),
+            ),
+      ),
+      Effect.retry({
+        while: (e) => e._tag === "HttpClientError" || e._tag === "NotReady",
+        schedule: Schedule.spaced("6 seconds"),
+        times: 12,
+      }),
+    );
+  });
+
+/** A Mongo and a Function that logs in with its private `connectionUri`. */
+const probedProgram = <E, R>(
+  logicalId: string,
+  props: Omit<Railway.MongoProps, "project" | "environment">,
+  partition: Effect.Effect<
+    {
+      readonly project: Railway.MongoProps["project"];
+      readonly environment: Railway.MongoEnvironment | Environment;
+    },
+    E,
+    R
+  >,
+) =>
+  Effect.gen(function* () {
+    const { project, environment } = yield* partition;
+    const db = yield* Railway.Mongo(logicalId, { project, environment, ...props });
+    const probe = yield* Railway.Function(`${logicalId}Probe`, {
+      project,
+      environment,
+      main: `${import.meta.dirname}/fixtures/mongo-ha.ts`,
+      build: { install: ["mongodb"] },
+      env: { MONGO_URL: db.connectionUri },
+    });
+    return { db, url: probe.url };
+  });
 
 const FixtureStack = Alchemy.Stack(
   "RailwayMongoFixture",
@@ -150,248 +204,640 @@ const FixtureStack = Alchemy.Stack(
       serviceId: api.serviceId,
       url: api.url,
       publicConnectionUri: db.publicConnectionUri,
-      mode: "effect" as const,
     };
   }),
 );
 
-test.provider(
-  "create, ping, update, list, and delete mongo",
+inPartition(
+  "a mongo deploys railway's template, logs in, rotates, renames, lists and deletes",
   (stack) =>
     Effect.gen(function* () {
       yield* stack.destroy();
 
-      const program = Effect.gen(function* () {
-        const { project, environment } = yield* suitePartition;
-        const db = yield* Railway.mongo("Db", { project, environment });
-        return { project, environment, db };
-      });
-      const created = yield* stack.deploy(program);
+      const created = yield* stack.deploy(probedProgram("Db", { public: true }, sharedPartition));
+      const { db } = created;
       yield* expectFound(
         Railway.Mongo.lookup({
-          projectId: created.db.projectId,
-          environmentId: created.db.environmentId,
-          serviceId: created.db.serviceId,
+          projectId: db.projectId,
+          environmentId: db.environmentId,
+          serviceId: db.serviceId,
         }),
-        created.db,
+        db,
       );
 
-      expect(created.db.serviceId).toEqual(expect.any(String));
-      expect(created.db.serviceId.length).toBeGreaterThan(0);
-      expect(created.db.projectId).toEqual(created.project.projectId);
-      expect(created.db.environmentId).toEqual(created.environment.environmentId);
-      expect(created.db.name).toEqual(expect.any(String));
-      expect(created.db.name.length).toBeGreaterThan(0);
-      expect(created.db.name.length).toBeLessThanOrEqual(32);
-      expect(created.db.name).toMatch(/^[a-z][a-z0-9-]*$/);
-      expect(created.db.user).toEqual("mongo");
-      expect(created.db.database).toEqual("railway");
-      expect(created.db.volumeId.length).toBeGreaterThan(0);
-      expect(created.db.volumeInstanceId.length).toBeGreaterThan(0);
-      expect(created.db.tcpProxyId).toEqual(expect.any(String));
-      expect(created.db.tcpProxyDomain).toEqual(expect.any(String));
-      expect(created.db.tcpProxyDomain).toContain("proxy.rlwy.net");
-      expect(created.db.tcpProxyPort).toEqual(expect.any(Number));
-      expect(created.db.tcpProxyPort).toBeGreaterThan(0);
-      expect(hostOf(created.db.connectionUri)).toEqual(`${created.db.name}.railway.internal`);
-      assert(created.db.tcpProxyDomain !== undefined);
-      expect(hostOf(created.db.publicConnectionUri)).toEqual(created.db.tcpProxyDomain);
+      const service = yield* readService(db.serviceId);
+      expect({
+        templateId: service.templateId,
+        templated: (service.templateServiceId ?? "").length > 0,
+        deletedAt: service.deletedAt,
+      }).toEqual({
+        templateId: (yield* readTemplateId("mongo")).id,
+        templated: true,
+        deletedAt: null,
+      });
+      expect(yield* probeJson(created.url!, "/hello")).toEqual({ setName: null, primary: true });
+      expect(yield* probeJson(created.url!, "/write?value=kept")).toEqual({ ok: true });
 
-      const fetched = yield* readService(created.db.serviceId);
-      expect(fetched.id).toEqual(created.db.serviceId);
-      expect(fetched.name).toEqual(created.db.name);
-      expect(fetched.projectId).toEqual(created.db.projectId);
-      expect(fetched.deletedAt).toBeNull();
+      const volume = yield* readVolumeInstance(db.volumeInstanceId);
+      expect({ volumeId: volume.volumeId, serviceId: volume.serviceId }).toEqual({
+        volumeId: db.volumeId,
+        serviceId: db.serviceId,
+      });
 
-      const instance = yield* readServiceInstance(created.db.environmentId, created.db.serviceId);
-      expect(instance.serviceId).toEqual(created.db.serviceId);
-      expect(instance.image).toEqual(expect.stringContaining("mongo"));
-      expect(instance.startCommand ?? "").toContain("--ipv6");
-      expect(instance.startCommand ?? "").toContain("bind_ip");
-
-      const volume = yield* readVolumeInstance(created.db.volumeInstanceId);
-      expect(volume.id).toEqual(created.db.volumeInstanceId);
-      expect(volume.volumeId).toEqual(created.db.volumeId);
-      expect(volume.mountPath).toEqual("/data/db");
-      expect(volume.serviceId).toEqual(created.db.serviceId);
-
-      const proxies = yield* readTcpProxies(created.db.environmentId, created.db.serviceId);
+      const proxies = yield* readTcpProxies(db.environmentId, db.serviceId);
       const liveProxy = proxies.find(
         (proxy) => proxy.deletedAt == null && proxy.syncStatus !== "DELETED",
       );
-      expect(liveProxy).toBeDefined();
-      expect(liveProxy?.id).toEqual(created.db.tcpProxyId);
-      expect(liveProxy?.applicationPort).toEqual(27017);
-
-      const vars = yield* readServiceVariables(
-        created.db.projectId,
-        created.db.environmentId,
-        created.db.serviceId,
-      );
-      expect(vars.MONGO_INITDB_ROOT_USERNAME).toEqual("mongo");
-      expect((vars.MONGO_INITDB_ROOT_PASSWORD ?? "").length).toBeGreaterThan(0);
-      expect(vars[Railway.MONGO_URL_SECRET] ?? "").toContain(
-        "mongodb://${{MONGO_INITDB_ROOT_USERNAME}}",
-      );
-      expect(vars.MONGOHOST).toEqual("${{RAILWAY_PRIVATE_DOMAIN}}");
-      expect(vars.MONGOPORT).toEqual("27017");
-
-      const password = vars.MONGO_INITDB_ROOT_PASSWORD;
-      assert(password !== undefined && password.length > 0);
-      yield* expectSealedRow(stack, "Db", password);
-      // A row written before the URIs were Redacted holds plain strings.
-      yield* writeLegacyRow(stack, "Db", password, ["connectionUri", "publicConnectionUri"]);
-      expect((yield* stack.plan(program)).resources.Db?.action).toEqual("update");
+      expect(liveProxy?.id).toEqual(db.tcpProxyId);
+      expect(redactedHost(db.publicConnectionUri)).toEqual(liveProxy?.domain);
+      expect((yield* ping(db.publicConnectionUri)).ok).toEqual(1);
 
       const provider = yield* Provider.findProvider(Railway.Mongo);
-      const listed = yield* provider.list();
-      const found = listed.find((row) => row.serviceId === created.db.serviceId);
-      expect(found).toBeDefined();
-      expect(found?.name).toEqual(created.db.name);
-      expect(found?.projectId).toEqual(created.db.projectId);
+      const listed = (yield* provider.list()).find((row) => row.serviceId === db.serviceId);
+      expect(listed?.name).toEqual(db.name);
 
-      const pong = yield* ping(created.db.publicConnectionUri);
-      expect(pong.ok).toEqual(1);
+      const initialPassword = decodeURIComponent(
+        new URL(Redacted.value(db.publicConnectionUri)).password,
+      );
+      expect(initialPassword.length).toBeGreaterThan(0);
+      yield* expectSealedRow(stack, "Db", initialPassword);
+      yield* writeLegacyRow(stack, "Db", initialPassword, ["connectionUri", "publicConnectionUri"]);
+      expect(
+        (yield* stack.plan(probedProgram("Db", { public: true }, sharedPartition))).resources.Db
+          ?.action,
+      ).toEqual("update");
 
-      const nextName = created.db.name.slice(0, -1) + (created.db.name.endsWith("z") ? "y" : "z");
+      const rotated = yield* stack.deploy(
+        probedProgram("Db", { public: true, passwordRotation: 1 }, sharedPartition),
+      );
+      const rotatedPassword = decodeURIComponent(
+        new URL(Redacted.value(rotated.db.publicConnectionUri)).password,
+      );
+      expect(rotatedPassword.length).toBeGreaterThan(0);
+      yield* expectSealedRow(stack, "Db", rotatedPassword);
+      expect({
+        sameService: rotated.db.serviceId === db.serviceId,
+        oldRefused: yield* refused(db.publicConnectionUri),
+        newLogsIn: (yield* ping(rotated.db.publicConnectionUri)).ok,
+        row: yield* probeJson(rotated.url!, "/read"),
+      }).toEqual({ sameService: true, oldRefused: true, newLogsIn: 1, row: { value: "kept" } });
 
-      const renamed = Effect.gen(function* () {
-        const { project, environment } = yield* suitePartition;
-        const db = yield* Railway.mongo("Db", { project, environment, name: nextName });
-        return { project, environment, db };
+      const nextName = db.name.slice(0, -1) + (db.name.endsWith("z") ? "y" : "z");
+      const renamedProgram = probedProgram(
+        "Db",
+        { name: nextName, passwordRotation: 1 },
+        sharedPartition,
+      );
+      const renamed = yield* stack.deploy(renamedProgram);
+      const liveAfter = (yield* readTcpProxies(db.environmentId, db.serviceId)).filter(
+        (proxy) => proxy.deletedAt == null && proxy.syncStatus !== "DELETED",
+      );
+      expect({
+        sameService: renamed.db.serviceId === db.serviceId,
+        name: (yield* readService(db.serviceId)).name,
+        proxies: liveAfter,
+        publicUri: Redacted.value(renamed.db.publicConnectionUri),
+        // Railway pins the private endpoint to the old name across a rename.
+        privateHost: redactedHost(renamed.db.connectionUri),
+      }).toEqual({
+        sameService: true,
+        name: nextName,
+        proxies: [],
+        publicUri: "",
+        privateHost: yield* readPrivateDomain(db.projectId, db.environmentId, db.serviceId),
       });
-      const updated = yield* stack.deploy(renamed);
-      yield* expectSealedRow(stack, "Db", password);
-      expect((yield* stack.plan(renamed)).resources.Db?.action).toEqual("noop");
+      yield* expectSealedRow(stack, "Db", rotatedPassword);
 
-      expect(updated.db.serviceId).toEqual(created.db.serviceId);
-      expect(updated.db.name).toEqual(nextName);
-      expect(updated.db.projectId).toEqual(created.db.projectId);
-      expect(updated.db.volumeId).toEqual(created.db.volumeId);
-      expect(hostOf(updated.db.connectionUri)).toEqual(`${nextName}.railway.internal`);
-
-      const fetchedUpdate = yield* readService(updated.db.serviceId);
-      expect(fetchedUpdate.id).toEqual(updated.db.serviceId);
-      expect(fetchedUpdate.name).toEqual(nextName);
-
-      const pongUpdate = yield* ping(updated.db.publicConnectionUri);
-      expect(pongUpdate.ok).toEqual(1);
-
-      // Without its row, the next deploy adopts the database by name.
       yield* forgetRow(stack, "Db");
-      const adopted = yield* stack.deploy(renamed);
-      expect(adopted.db.serviceId).toEqual(created.db.serviceId);
-      expect(adopted.db.volumeId).toEqual(created.db.volumeId);
-      yield* expectSealedRow(stack, "Db", password);
-      expect((yield* stack.plan(renamed)).resources.Db?.action).toEqual("noop");
-
-      // Without public networking the public URI is empty, still Redacted.
-      const internal = Effect.gen(function* () {
-        const { project, environment } = yield* suitePartition;
-        const db = yield* Railway.mongo("Db", {
-          project,
-          environment,
-          name: nextName,
-          public: false,
-        });
-        return { project, environment, db };
-      });
-      const closed = yield* stack.deploy(internal);
-      expect(closed.db.serviceId).toEqual(created.db.serviceId);
-      expect(Redacted.value(closed.db.publicConnectionUri).length).toEqual(0);
-      yield* expectSealedRow(stack, "Db", password);
-      expect((yield* stack.plan(internal)).resources.Db?.action).toEqual("noop");
+      const adopted = yield* stack.deploy(renamedProgram);
+      expect(adopted.db.serviceId).toEqual(db.serviceId);
+      expect(adopted.db.volumeId).toEqual(db.volumeId);
+      yield* expectSealedRow(stack, "Db", rotatedPassword);
+      expect((yield* stack.plan(renamedProgram)).resources.Db?.action).toEqual("noop");
 
       yield* stack.destroy();
-
-      const gone = yield* waitUntilServiceGone(created.db.serviceId);
-      expect(gone).toEqual("gone");
-      const volumeGone = yield* waitUntilVolumeGone(created.db.volumeInstanceId);
-      expect(volumeGone).toEqual("gone");
-    }).pipe(logLevel),
+      expect({
+        service: yield* waitUntilServiceGone(db.serviceId),
+        volume: yield* waitUntilVolumeGone(db.volumeInstanceId),
+      }).toEqual({ service: "gone", volume: "gone" });
+    }).pipe(Effect.ensuring(stack.destroy().pipe(Effect.ignore)), logLevel),
   {
     tags: [
       "provider:railway",
+      "provider:railway:function",
       "provider:railway:mongo",
-      "provider:railway:project",
       "provider:railway:projectenvironment",
       "provider:railway:service",
-      "provider:railway:variable",
       "live",
     ],
-    timeout: 300_000,
+    timeout: 420_000,
   },
 );
 
-test.provider(
-  "adopts a mongo created outside the stack only when told to",
+const clusterOf = (environmentId: string, rootId: string) =>
+  readEnvironmentConfig(environmentId).pipe(
+    Effect.map(({ config }) => {
+      const services = config?.services ?? {};
+      const members = Object.entries(services).filter(
+        ([id, service]) =>
+          id !== rootId && service?.isDeleted !== true && service?.parentServiceId === rootId,
+      );
+      return {
+        rootRole: services[rootId]?.clusterRole ?? null,
+        replicas: members
+          .filter(([, service]) => service.clusterRole === "replica")
+          .map(([id]) => id)
+          .sort(),
+        proxies: members.filter(([, service]) => service.clusterRole === "edge").map(([id]) => id),
+      };
+    }),
+  );
+
+const liveGroups = (environmentId: string) =>
+  readEnvironmentConfig(environmentId).pipe(
+    Effect.map(({ config }) =>
+      Object.entries(config?.groups ?? {})
+        .filter(([, group]) => group?.isDeleted !== true)
+        .map(([id]) => id)
+        .sort(),
+    ),
+  );
+
+inPartition.skipIf(!!process.env.FAST)(
+  "converting mongo to highAvailability and back in a user group keeps documents, claims the cluster, and cleans up",
   (stack) =>
     Effect.gen(function* () {
       yield* stack.destroy();
 
-      const { environment } = yield* stack.deploy(suitePartition);
-      const foreign = yield* createForeignDatabase({
-        projectId: environment.projectId,
-        environmentId: environment.environmentId,
-        image: Railway.DEFAULT_MONGO_IMAGE,
-        mountPath: Railway.MONGO_MOUNT_PATH,
-        variables: {
-          MONGO_INITDB_ROOT_USERNAME: "mongo",
-          MONGO_INITDB_ROOT_PASSWORD: crypto.randomUUID().replaceAll("-", ""),
-        },
-      });
-      const { name } = foreign;
-      const { MONGO_INITDB_ROOT_PASSWORD: password } = yield* readServiceVariables(
-        environment.projectId,
-        environment.environmentId,
-        foreign.serviceId,
-      );
-      assert(password !== undefined && password.length > 0);
-
-      const program = (allowAdoption: boolean) =>
+      const program = (options: {
+        withDb: boolean;
+        highAvailability?: Railway.MongoProps["highAvailability"];
+      }) =>
         Effect.gen(function* () {
-          const { project, environment } = yield* suitePartition;
-          return yield* Railway.mongo("Foreign", { project, environment, name }).pipe(
-            adopt(allowAdoption),
-          );
+          const { project, environment } = yield* sharedPartition;
+          const keep = yield* Railway.Service("Keep", {
+            project,
+            environment,
+            image: "hashicorp/http-echo",
+            port: 5678,
+            publicDomain: false,
+          });
+          const db = options.withDb
+            ? yield* Railway.Mongo("HaLifecycle", {
+                project,
+                environment,
+                public: true,
+                ...(options.highAvailability !== undefined
+                  ? { highAvailability: options.highAvailability }
+                  : {}),
+              })
+            : undefined;
+          const probe =
+            db !== undefined
+              ? yield* Railway.Function("HaLifecycleProbe", {
+                  project,
+                  environment,
+                  main: `${import.meta.dirname}/fixtures/mongo-ha.ts`,
+                  build: { install: ["mongodb"] },
+                  env: { MONGO_URL: db.connectionUri },
+                })
+              : undefined;
+          const group = yield* Railway.Group("Backend", {
+            project,
+            environment,
+            resources: db === undefined ? [keep] : [keep, db],
+          });
+          return { keep, db, group, url: probe?.url };
         });
-      const denied = yield* Effect.result(stack.deploy(program(false)));
-      expect(Result.isFailure(denied)).toBe(true);
-      if (Result.isFailure(denied)) {
-        expect(denied.failure).toBeInstanceOf(OwnedBySomeoneElse);
-      }
 
-      const adopted = yield* stack.deploy(program(true));
-      expect(adopted.serviceId).toEqual(foreign.serviceId);
-      expect(adopted.volumeId).toEqual(foreign.volumeId);
-      expect(hostOf(adopted.connectionUri)).toEqual(`${name}.railway.internal`);
-      const { MONGO_INITDB_ROOT_PASSWORD: kept } = yield* readServiceVariables(
-        adopted.projectId,
-        adopted.environmentId,
-        adopted.serviceId,
+      const plain = yield* stack.deploy(program({ withDb: true }));
+      const plainDb = plain.db!;
+      expect(plainDb.highAvailability).toBeUndefined();
+      expect([...plain.group.serviceIds].sort()).toEqual(
+        [plain.keep.serviceId, plainDb.serviceId].sort(),
       );
-      expect(kept === password).toBe(true);
-      yield* expectSealedRow(stack, "Foreign", password);
-      expect((yield* stack.plan(program(true))).resources.Foreign?.action).toEqual("noop");
+      expect(yield* probeJson(plain.url!, "/hello")).toEqual({ setName: null, primary: true });
+      expect(yield* probeJson(plain.url!, "/write?id=before-ha&value=standalone")).toEqual({
+        ok: true,
+      });
+      expect(yield* probeJson(plain.url!, "/read?rows=1")).toEqual({
+        rows: [{ id: "before-ha", value: "standalone" }],
+      });
+
+      const converted = yield* stack.deploy(program({ withDb: true, highAvailability: true }));
+      const db = converted.db!;
+      const haGroupId = db.highAvailability?.groupId;
+      expect(haGroupId).toBeDefined();
+      expect(haGroupId).not.toEqual(converted.group.groupId);
+
+      const cluster = yield* clusterOf(db.environmentId, db.serviceId);
+      const proxyName =
+        db.highAvailability !== undefined
+          ? (yield* readService(db.highAvailability.proxyServiceId)).name
+          : undefined;
+      const entryProxy =
+        db.highAvailability !== undefined
+          ? (yield* readTcpProxies(db.environmentId, db.highAvailability.proxyServiceId)).find(
+              (proxy) => proxy.deletedAt == null && proxy.syncStatus !== "DELETED",
+            )
+          : undefined;
+      expect({
+        sameService: db.serviceId === plainDb.serviceId,
+        sameVolume: db.volumeId === plainDb.volumeId,
+        cluster: { ...cluster, replicaCount: cluster.replicas.length },
+        uriHost: redactedHost(db.connectionUri),
+        publicHost: redactedHost(db.publicConnectionUri),
+        userGroupMembers: [...converted.group.serviceIds].sort(),
+      }).toEqual({
+        sameService: true,
+        sameVolume: true,
+        cluster: {
+          rootRole: "root",
+          replicas: cluster.replicas,
+          proxies: [db.highAvailability?.proxyServiceId],
+          replicaCount: 2,
+        },
+        uriHost: `${proxyName}.railway.internal`,
+        publicHost: entryProxy?.domain,
+        userGroupMembers: [plain.keep.serviceId, plainDb.serviceId].sort(),
+      });
+      expect(yield* probeJson(converted.url!, "/hello")).toEqual({ setName: "rs0", primary: true });
+      expect(yield* probeJson(converted.url!, "/rs-status")).toEqual({
+        set: "rs0",
+        primaries: 1,
+        secondaries: 2,
+        total: 3,
+      });
+      expect(yield* probeJson(converted.url!, "/read?rows=1")).toEqual({
+        rows: [{ id: "before-ha", value: "standalone" }],
+      });
+      expect(yield* probeJson(converted.url!, "/write?id=during-ha&value=replica-set")).toEqual({
+        ok: true,
+      });
+      expect(yield* probeJson(converted.url!, "/read?rows=1")).toEqual({
+        rows: [
+          { id: "before-ha", value: "standalone" },
+          { id: "during-ha", value: "replica-set" },
+        ],
+      });
+      expect((yield* ping(db.publicConnectionUri)).ok).toEqual(1);
+
+      const provider = yield* Provider.findProvider(Railway.Mongo);
+      const listedIds = (yield* provider.list()).map((row) => row.serviceId);
+      expect({
+        rootListed: listedIds.includes(db.serviceId),
+        membersListed: [...cluster.proxies, ...cluster.replicas].filter((id) =>
+          listedIds.includes(id),
+        ),
+      }).toEqual({ rootListed: true, membersListed: [] });
+
+      const allVolumes = yield* listVolumes(db.environmentId, db.projectId);
+
+      const keepHaPlan = yield* stack.plan(program({ withDb: true, highAvailability: true }));
+      expect(keepHaPlan.resources.HaLifecycle?.action).toEqual("noop");
+
+      const resized = yield* stack
+        .deploy(program({ withDb: true, highAvailability: { replicas: 4 } }))
+        .pipe(Effect.flip);
+      expect({
+        resized: resized instanceof Railway.MongoHighAvailabilityReplicasImmutable,
+        replicasAfter: (yield* clusterOf(db.environmentId, db.serviceId)).replicas.length,
+      }).toEqual({ resized: true, replicasAfter: 2 });
+
+      const memberIds = [...cluster.proxies, ...cluster.replicas];
+      const memberVolumeIds = allVolumes
+        .filter((row) => row.serviceId != null && memberIds.includes(row.serviceId))
+        .map((row) => row.volumeId);
+
+      const ha = db.highAvailability!;
+      const offHaPlan = yield* stack.plan(program({ withDb: true, highAvailability: false }));
+      expect(offHaPlan.resources.HaLifecycle).toMatchObject({
+        action: "update",
+        deletes: [
+          { name: ha.proxyServiceId, type: "Railway.Service" },
+          ...ha.replicaServiceIds.map((id) => ({ name: id, type: "Railway.Service" })),
+          ...ha.volumeIds.map((id) => ({ name: id, type: "Railway.Volume" })),
+        ],
+      });
+
+      const reverted = yield* stack.deploy(program({ withDb: true, highAvailability: false }));
+      const revertedDb = reverted.db!;
+      const leftVolumes = (yield* listVolumes(db.environmentId, db.projectId)).filter((row) =>
+        memberVolumeIds.includes(row.volumeId),
+      );
+      const groupsAfterRevert = yield* liveGroups(db.environmentId);
+      expect({
+        sameService: revertedDb.serviceId === db.serviceId,
+        highAvailability: revertedDb.highAvailability,
+        hello: yield* probeJson(reverted.url!, "/hello"),
+        rows: yield* probeJson(reverted.url!, "/read?rows=1"),
+        userGroupMembers: [...reverted.group.serviceIds].sort(),
+        userGroupLive: groupsAfterRevert.includes(reverted.group.groupId),
+        haGroupLive: groupsAfterRevert.includes(haGroupId!),
+        members: yield* Effect.forEach(memberIds, waitUntilServiceGone),
+        leftVolumes,
+        memberVolumes: memberVolumeIds.length,
+      }).toEqual({
+        sameService: true,
+        highAvailability: undefined,
+        hello: { setName: null, primary: true },
+        rows: {
+          rows: [
+            { id: "before-ha", value: "standalone" },
+            { id: "during-ha", value: "replica-set" },
+          ],
+        },
+        userGroupMembers: [plain.keep.serviceId, plainDb.serviceId].sort(),
+        userGroupLive: true,
+        haGroupLive: false,
+        members: ["gone", "gone", "gone"],
+        leftVolumes: [],
+        memberVolumes: 2,
+      });
+      expect((yield* ping(revertedDb.publicConnectionUri)).ok).toEqual(1);
+
+      const withoutDb = yield* stack.deploy(program({ withDb: false }));
+      const groupsAfterDbDelete = yield* liveGroups(db.environmentId);
+      expect({
+        dbService: yield* waitUntilServiceGone(db.serviceId),
+        dbVolume: yield* waitUntilVolumeGone(db.volumeInstanceId),
+        keepDeletedAt: (yield* readService(plain.keep.serviceId)).deletedAt,
+        userGroupId: withoutDb.group.groupId,
+        userGroupMembers: withoutDb.group.serviceIds,
+        userGroupLive: groupsAfterDbDelete.includes(withoutDb.group.groupId),
+      }).toEqual({
+        dbService: "gone",
+        dbVolume: "gone",
+        keepDeletedAt: null,
+        userGroupId: plain.group.groupId,
+        userGroupMembers: [plain.keep.serviceId],
+        userGroupLive: true,
+      });
 
       yield* stack.destroy();
-      expect(yield* waitUntilServiceGone(foreign.serviceId)).toEqual("gone");
-      expect(yield* waitUntilVolumeGone(adopted.volumeInstanceId)).toEqual("gone");
-    }).pipe(logLevel),
+      const remainingGroups = (yield* projectGroups(db.projectId, (group) => group.id)).filter(
+        (id) => id === plain.group.groupId || id === haGroupId,
+      );
+      expect({
+        keepService: yield* waitUntilServiceGone(plain.keep.serviceId),
+        remainingGroups,
+      }).toEqual({
+        keepService: "gone",
+        remainingGroups: [],
+      });
+    }).pipe(Effect.ensuring(stack.destroy().pipe(Effect.ignore)), logLevel),
+  {
+    tags: [
+      "provider:railway",
+      "provider:railway:function",
+      "provider:railway:group",
+      "provider:railway:mongo",
+      "provider:railway:projectenvironment",
+      "provider:railway:service",
+      "live",
+    ],
+    // Covers replica-set conversion, Function probe, revert, and cleanup deploys.
+    timeout: 1_200_000,
+  },
+);
+
+const STAGED_MARK = "RM_STAGED_MARK";
+
+const readStagedPatch = Query.fn((environmentId: string) => {
+  const staged = RailwayApi.environmentStagedChanges({ environmentId });
+  return { status: staged.status, patch: staged.patch };
+});
+
+const deleteSharedVariable = Query.fn((projectId: string, environmentId: string, name: string) =>
+  RailwayApi.variableDelete({ input: { projectId, environmentId, name } }),
+);
+
+const readSharedVariables = Query.fn((projectId: string, environmentId: string) =>
+  RailwayApi.variables({ projectId, environmentId, unrendered: true }),
+);
+
+const stagedMark = (environmentId: string) =>
+  readStagedPatch(environmentId).pipe(
+    Effect.map(({ status, patch }) =>
+      status === "STAGED" && patch.sharedVariables?.[STAGED_MARK] != null ? "staged" : "gone",
+    ),
+  );
+
+const removeStagedMark = (projectId: string, environmentId: string) =>
+  Effect.gen(function* () {
+    const { status, patch } = yield* readStagedPatch(environmentId);
+    if (status === "STAGED" && patch.sharedVariables?.[STAGED_MARK] != null) {
+      const { [STAGED_MARK]: _mark, ...sharedVariables } = patch.sharedVariables ?? {};
+      const { sharedVariables: _all, ...rest } = patch;
+      yield* stageChanges(
+        environmentId,
+        {
+          ...rest,
+          ...(Object.keys(sharedVariables).length > 0 ? { sharedVariables } : {}),
+        },
+        false,
+      );
+    }
+    yield* deleteSharedVariable(projectId, environmentId, STAGED_MARK).pipe(
+      Effect.catchTag("RailwayNotFound", () => Effect.void),
+    );
+  }).pipe(Effect.ignore);
+
+test.provider.skipIf(!!process.env.FAST)(
+  "converting mongo to highAvailability refuses when unrelated changes are staged and keeps them",
+  (stack) =>
+    Effect.gen(function* () {
+      yield* stack.destroy();
+
+      const program = (highAvailability?: boolean) =>
+        Effect.gen(function* () {
+          const { project, environment } = yield* suitePartition;
+          const db = yield* Railway.Mongo("StagedGuard", {
+            project,
+            environment,
+            ...(highAvailability !== undefined ? { highAvailability } : {}),
+          });
+          return { db };
+        });
+
+      const { db } = yield* stack.deploy(program());
+      const { environmentId, projectId } = db;
+
+      yield* Effect.gen(function* () {
+        yield* stageChanges(
+          environmentId,
+          { sharedVariables: { [STAGED_MARK]: { value: "kept" } } },
+          true,
+        );
+
+        const refused = yield* stack.deploy(program(true)).pipe(Effect.flip);
+        const rawShared = yield* readSharedVariables(projectId, environmentId);
+        const shared = Redacted.isRedacted(rawShared) ? Redacted.value(rawShared) : rawShared;
+        expect({
+          refused:
+            refused instanceof Railway.MongoStagedChangesPending ? refused._tag : String(refused),
+          mark: yield* stagedMark(environmentId),
+          committed: shared != null && typeof shared === "object" && STAGED_MARK in shared,
+        }).toEqual({
+          refused: "Railway.MongoStagedChangesPending",
+          mark: "staged",
+          committed: false,
+        });
+      }).pipe(Effect.ensuring(removeStagedMark(projectId, environmentId)));
+
+      yield* stack.destroy();
+      expect({
+        service: yield* waitUntilServiceGone(db.serviceId),
+        volume: yield* waitUntilVolumeGone(db.volumeInstanceId),
+      }).toEqual({ service: "gone", volume: "gone" });
+    }).pipe(Effect.ensuring(stack.destroy().pipe(Effect.ignore)), logLevel),
+  {
+    tags: ["provider:railway", "provider:railway:mongo", "live"],
+    timeout: 420_000,
+  },
+);
+
+const ExtrasProgram = (props: Pick<Railway.MongoProps, "backups" | "volumeSizeMB">) =>
+  Effect.gen(function* () {
+    const { project, environment } = yield* sharedPartition;
+    const db = yield* Railway.Mongo("Extras", { project, environment, ...props });
+    return { db };
+  });
+
+inPartition.skipIf(!!process.env.FAST)(
+  "backups set railway's schedules and volumeSizeMB grows the volume but never shrinks it",
+  (stack) =>
+    Effect.gen(function* () {
+      yield* stack.destroy();
+
+      const { db } = yield* stack.deploy(ExtrasProgram({ backups: ["daily", "weekly"] }));
+      const initial = (yield* readVolumeInstance(db.volumeInstanceId)).sizeMB;
+      expect([...(yield* readBackupKinds(db.volumeInstanceId))].sort()).toEqual([
+        "DAILY",
+        "WEEKLY",
+      ]);
+
+      const grown = initial * 2;
+      yield* stack.deploy(ExtrasProgram({ backups: [], volumeSizeMB: grown }));
+      expect({
+        kinds: yield* readBackupKinds(db.volumeInstanceId),
+        sizeMB: (yield* readVolumeInstance(db.volumeInstanceId)).sizeMB,
+      }).toEqual({ kinds: [], sizeMB: grown });
+
+      const shrunk = yield* stack
+        .deploy(ExtrasProgram({ volumeSizeMB: initial }))
+        .pipe(Effect.flip);
+      expect({
+        shrunk: shrunk instanceof Railway.MongoVolumeSizeCannotShrink,
+        sizeMB: (yield* readVolumeInstance(db.volumeInstanceId)).sizeMB,
+      }).toEqual({ shrunk: true, sizeMB: grown });
+
+      yield* stack.destroy();
+      expect({
+        service: yield* waitUntilServiceGone(db.serviceId),
+        volume: yield* waitUntilVolumeGone(db.volumeInstanceId),
+      }).toEqual({ service: "gone", volume: "gone" });
+    }).pipe(Effect.ensuring(stack.destroy().pipe(Effect.ignore)), logLevel),
+  {
+    tags: ["provider:railway", "provider:railway:mongo", "live"],
+    timeout: 420_000,
+  },
+);
+
+const EARLIER_USER = "mongo";
+const EARLIER_PASSWORD = "alchemy-earlier-provider";
+
+const createMongoImageService = Query.fn(
+  (input: {
+    projectId: string;
+    environmentId: string;
+    name: string;
+    image: string;
+    variables: Record<string, string>;
+  }) => ({
+    id: RailwayApi.serviceCreate({
+      input: {
+        projectId: input.projectId,
+        environmentId: input.environmentId,
+        name: input.name,
+        source: { image: input.image },
+        variables: Redacted.make(input.variables),
+      },
+    }).id,
+  }),
+);
+
+inPartition.skipIf(!!process.env.FAST)(
+  "a mongo the earlier provider made from a plain image fails with the migration error and is left unchanged",
+  (stack) =>
+    Effect.gen(function* () {
+      yield* stack.destroy();
+      const { project, environment } = yield* sharedPartition;
+      const name = testName("earlier-mongo");
+      const image = "mongo:8.0";
+
+      const earlier = yield* distilled(
+        createMongoImageService({
+          projectId: project.projectId,
+          environmentId: environment.environmentId,
+          name,
+          image,
+          variables: {
+            MONGO_INITDB_ROOT_USERNAME: EARLIER_USER,
+            MONGO_INITDB_ROOT_PASSWORD: EARLIER_PASSWORD,
+          },
+        }),
+      );
+
+      const observed = yield* Effect.gen(function* () {
+        const failed = yield* stack
+          .deploy(
+            Effect.gen(function* () {
+              const { project, environment } = yield* sharedPartition;
+              return yield* Railway.Mongo("Db", { project, environment, name }).pipe(adopt(true));
+            }),
+          )
+          .pipe(Effect.flip);
+        const service = yield* distilled(readService(earlier.id));
+        const after = yield* distilled(readServiceInstance(environment.environmentId, earlier.id));
+        yield* stack.destroy();
+        return {
+          error:
+            failed instanceof Railway.MongoTemplateMismatch ? failed.serviceId : String(failed),
+          deleted: service.deletedAt != null,
+          templateId: service.templateId ?? "",
+          image: after.image,
+        };
+      }).pipe(
+        Effect.ensuring(
+          distilled(
+            waitForPatches(environment.environmentId).pipe(
+              Effect.andThen(deleteService(earlier.id)),
+            ),
+          ).pipe(Effect.ignore),
+        ),
+      );
+      expect(yield* waitUntilServiceGone(earlier.id)).toEqual("gone");
+      expect(observed).toEqual({
+        error: earlier.id,
+        deleted: false,
+        templateId: "",
+        image,
+      });
+    }).pipe(Effect.ensuring(stack.destroy().pipe(Effect.ignore)), logLevel),
   {
     tags: [
       "provider:railway",
       "provider:railway:mongo",
-      "provider:railway:project",
       "provider:railway:projectenvironment",
+      "provider:railway:service",
       "live",
     ],
-    timeout: 300_000,
+    timeout: 240_000,
   },
 );
 
-// Runtime fixture failures must not prevent the independent resource lifecycle test.
-describe(
+describe.skipIf(!!process.env.FAST)(
   "ConnectMongo runtime integrations",
   {
     tags: [
@@ -405,28 +851,26 @@ describe(
     ],
   },
   () => {
-    const { test, beforeAll, afterAll, deploy, destroy } = Test.make({
-      limit: railwayApi,
+    const { test, beforeAll, afterAll, deploy, destroy } = makeRailwayTest({
       providers: Railway.providers(),
     });
 
-    // Db provisioning (32–60s) then the service build+deploy (58–90s+) run
-    // serially: 91–150s measured, so 120s timed out under full-suite load.
-    const fixture = beforeAll(deploy(FixtureStack), { timeout: 240_000 });
-    afterAll.skipIf(!!process.env.NO_DESTROY)(destroy(FixtureStack), { timeout: 120_000 });
+    // Db provisioning (32-60s) then the service build and deploy (58-90s+) run serially.
+    const fixture = beforeAll(deploy(FixtureStack), { timeout: 300_000 });
+    afterAll.skipIf(!!process.env.NO_DESTROY)(destroy(FixtureStack), { timeout: 240_000 });
 
     test(
       "a Service connects and pings through ConnectMongo",
       Effect.gen(function* () {
         const out = yield* fixture;
-        expect(out.serviceId).toEqual(expect.any(String));
         expect(out.serviceId.length).toBeGreaterThan(0);
-        expect(out.url).toEqual(expect.any(String));
         expect(out.url).toContain("up.railway.app");
 
         const fetched = yield* distilled(readService(out.serviceId));
-        expect(fetched.id).toEqual(out.serviceId);
-        expect(fetched.deletedAt).toBeNull();
+        expect({ id: fetched.id, deletedAt: fetched.deletedAt }).toEqual({
+          id: out.serviceId,
+          deletedAt: null,
+        });
 
         const vars = yield* distilled(
           readServiceVariables(out.projectId, out.environmentId, out.serviceId),
@@ -447,8 +891,9 @@ describe(
             ),
             Effect.retry({
               while: (e) =>
-                e._tag === "NotReady" &&
-                (e.status === 0 || e.status === 404 || e.status === 502 || e.status === 503),
+                e._tag === "HttpClientError" ||
+                (e._tag === "NotReady" &&
+                  (e.status === 0 || e.status === 404 || e.status === 502 || e.status === 503)),
               schedule: Schedule.exponential("500 millis").pipe(
                 Schedule.upTo({ duration: "45 seconds" }),
               ),
@@ -456,38 +901,11 @@ describe(
             }),
           );
 
-        const getText = client.get(out.url!).pipe(
-          Effect.timeoutOrElse({
-            duration: "8 seconds",
-            orElse: () => Effect.fail(new NotReady({ status: 0 })),
-          }),
-          Effect.flatMap((res) =>
-            res.status === 200
-              ? res.text.pipe(Effect.mapError(() => new NotReady({ status: res.status })))
-              : Effect.fail(new NotReady({ status: res.status })),
-          ),
-          Effect.retry({
-            while: (e) =>
-              e._tag === "NotReady" &&
-              (e.status === 0 || e.status === 404 || e.status === 502 || e.status === 503),
-            schedule: Schedule.exponential("500 millis").pipe(
-              Schedule.upTo({ duration: "45 seconds" }),
-            ),
-            times: 10,
-          }),
-        );
+        const pingBody = (yield* get("/ping")) as { ok?: boolean };
+        expect(pingBody.ok).toEqual(true);
 
-        if (out.mode === "effect") {
-          const pingBody = (yield* get("/ping")) as { ok?: boolean };
-          expect(pingBody.ok).toEqual(true);
-
-          const health = (yield* get("/health")) as { ok?: number };
-          expect(health.ok).toEqual(1);
-        } else {
-          const body = yield* getText;
-          expect(typeof body).toEqual("string");
-          expect(body.length).toBeGreaterThan(0);
-        }
+        const health = (yield* get("/health")) as { ok?: number };
+        expect(health.ok).toEqual(1);
 
         const pong = yield* ping(out.publicConnectionUri);
         expect(pong.ok).toEqual(1);

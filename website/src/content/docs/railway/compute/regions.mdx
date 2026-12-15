@@ -5,8 +5,9 @@ description: Where Railway Services, Volumes, Postgres, and Buckets live.
 
 A region is a Railway datacenter. [Services](/railway/compute/services),
 [Volumes](/railway/data/volumes), [Postgres](/railway/data/postgres),
-[MySQL](/railway/data/mysql), and [Mongo](/railway/data/mongo)
-take `region` as a Google-style code (`us-west2`, `us-east4`, …).
+[MySQL](/railway/data/mysql), [Mongo](/railway/data/mongo), and
+[Redis](/railway/data/redis) take `region` as a Google-style code
+(`us-west2`, `us-east4`, …).
 [Buckets](/railway/data/buckets) use a shorter set (`sjc`, `iad`,
 `ams`, `sin`). A [Project](/railway/compute/projects) is not pinned
 to a region.
@@ -34,10 +35,18 @@ export default class Api extends Railway.Service<Api>()(
 
 Updating `region` on a Service is in place.
 
-## Pin Postgres
+## Pin a database
 
-Postgres `region` is shared by the service instance and its Volume.
-Changing it **replaces** Postgres.
+The `region` of Postgres, MySQL, Mongo, and Redis is shared by the service
+instance and its Volume. Changing it moves the database in place:
+Railway migrates the Volume to the new region, with downtime while it
+copies. The service, the Volume and the data stay; `volumeInstanceId`
+changes, since the moved Volume is a new instance. A large Volume can
+outlast Alchemy's wait (about 90 s), which fails with
+`Railway.PostgresRegionMoveFailed`, `Railway.MySQLRegionMoveFailed`,
+`Railway.MongoRegionMoveFailed`, or `Railway.RedisRegionMoveFailed`; deploy
+again to pick the migration up. The database is never recreated to change its
+region.
 
 ```typescript
 const db = yield* Railway.Postgres("Db", {

@@ -10,3 +10,4 @@ export const Cache = Redis("Cache", {
 
 export const REDIS_KEY = "alchemy-marker";
 export const REDIS_VALUE = "hello-from-redis";
+export const SESSIONS_VALUE = "hello-from-sessions";

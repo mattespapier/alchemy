@@ -1,150 +1,93 @@
-import { randomBytes } from "node:crypto";
-import { Query, type UnwrapPlan } from "@distilled.cloud/core/query";
-import {
-  Railway,
-  type Service,
-  type ServiceCreateInput,
-  type ServiceInstance,
-  type ServiceInstanceUpdateInput,
-  type TCPProxy,
-  type TCPProxyCreateInput,
-  type VolumeCreateInput,
-  type VolumeInstance,
-  type VolumeInstanceUpdateInput,
-  type VolumeState,
-} from "@distilled.cloud/railway";
-import { Unowned, stripUnowned } from "alchemy/AdoptPolicy";
-import { isResolved } from "alchemy/Diff";
+import type { EnvironmentConfig } from "@distilled.cloud/railway";
+import { Unowned } from "alchemy/AdoptPolicy";
 import * as Provider from "alchemy/Provider";
 import { Resource } from "alchemy/Resource";
+import { unwrapRedacted } from "alchemy/Util/data";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import * as Redacted from "effect/Redacted";
 import * as Schedule from "effect/Schedule";
-import * as Stream from "effect/Stream";
 import {
-  addServiceInstance,
-  environmentServiceInstances,
-  environmentVolumes,
+  databaseFailureReason,
+  deleteServiceInEnvironment,
+  ownedProxyId,
+  projectGroups,
   projectServices,
-  sharedWithOtherEnvironments,
-  waitUntilDeleted,
 } from "./GraphQL.ts";
-import { createRailwayName, matchesAlchemyPhysicalName } from "./Metadata.ts";
-import { ownedProjects, type Project, type ProjectRef } from "./Project.ts";
+import {
+  cleanupRecordedHighAvailability,
+  clusterGroupName,
+  desiredClusterShape,
+  disableHighAvailability,
+  enableHighAvailability,
+  observeCluster,
+  observeDatabaseCluster,
+  type ObservedCluster,
+  readDatabaseCluster,
+  scaleClusterProxies,
+  syncDatabaseVolumeSize,
+  templateRoleOf,
+  waitForCluster,
+  withClusterMemberNames,
+  waitForWorkflow,
+} from "./internal/databaseCluster.ts";
+import {
+  deleteDatabaseGroups,
+  deleteDatabaseLifecycle,
+  discardStagedDatabaseChanges,
+  readOptionalStagedChanges,
+} from "./internal/databaseDelete.ts";
+import {
+  awaitDatabaseRedeployment,
+  clipDatabaseName,
+  type CloudAttributeInstance,
+  type CloudInstance,
+  type CloudProxy,
+  dataNodeVolumes,
+  databaseImageUpdatesFromConfig,
+  deployReady,
+  deployStandaloneDatabaseTemplate,
+  diffDatabaseCommonProps,
+  findDatabaseVolume,
+  findProxy,
+  getDatabaseInstance,
+  getVolumeByInstanceId,
+  listDatabase,
+  listVolumeInstances,
+  lookupDatabase,
+  namedGroupIdsIn,
+  normalizeDomain,
+  observedDatabaseBackups,
+  parseTemplateJson,
+  readDatabaseTarget,
+  readDatabaseVariables,
+  readOptionalEnvironmentConfig,
+  reconcileDatabaseCreate,
+  refuseDatabaseVolumeShrink,
+  resolveDatabasePlacement,
+  resolveDatabaseProps,
+  rotateDatabasePassword,
+  shouldDisableHighAvailability,
+  syncDatabaseBackups,
+  syncDatabaseImageUpdates,
+  syncDatabasePublicProxy,
+  syncDatabaseVolumeMove,
+  type TemplateConfig,
+  waitForDatabaseDeployment,
+  waitForDatabaseInstance,
+  waitForDatabaseVolume,
+} from "./internal/databaseService.ts";
+import { deleteVolumeInEnvironment } from "./internal/environmentVolume.ts";
+import { listLiveProjectServices } from "./internal/serviceQueries.ts";
+import { matchesAlchemyPhysicalName } from "./Metadata.ts";
+import type { Project, ProjectRef } from "./Project.ts";
 import type { Providers } from "./Providers.ts";
-import { waitOutVolumeCreateThrottle, withEnvironmentConfigLock } from "./transient.ts";
-
-const serviceFields = <E>(service: Query<Service, E>) => ({
-  id: service.id,
-  name: service.name,
-  deletedAt: service.deletedAt,
-});
-const attributeInstanceFields = <E>(instance: Query<ServiceInstance, E>) => ({
-  source: instance.source.pipe(Query.map((source) => ({ image: source.image }))),
-  region: instance.region,
-  latestDeployment: instance.latestDeployment.pipe(
-    Query.map((deployment) => ({ id: deployment.id, status: deployment.status })),
-  ),
-});
-const instanceFields = <E>(instance: Query<ServiceInstance, E>) => ({
-  ...attributeInstanceFields(instance),
-  deletedAt: instance.deletedAt,
-  sleepApplication: instance.sleepApplication,
-  startCommand: instance.startCommand,
-});
-const volumeFields = <E>(instance: Query<VolumeInstance, E>) => ({
-  id: instance.id,
-  volumeId: instance.volumeId,
-  environmentId: instance.environmentId,
-  serviceId: instance.serviceId,
-  deletedAt: instance.deletedAt,
-  isPendingDeletion: instance.isPendingDeletion,
-  state: instance.state,
-  mountPath: instance.mountPath,
-  volume: { id: instance.volume.id, name: instance.volume.name },
-});
-const proxyFields = <E>(proxy: Query<TCPProxy, E>) => ({
-  id: proxy.id,
-  applicationPort: proxy.applicationPort,
-  deletedAt: proxy.deletedAt,
-  syncStatus: proxy.syncStatus,
-  domain: proxy.domain,
-  proxyPort: proxy.proxyPort,
-});
-type CloudService = UnwrapPlan<ReturnType<typeof serviceFields>>;
-type CloudAttributeInstance = UnwrapPlan<ReturnType<typeof attributeInstanceFields>>;
-type ServiceInstanceResponse = UnwrapPlan<ReturnType<typeof instanceFields>>;
-type CloudInstance = UnwrapPlan<ReturnType<typeof volumeFields>>;
-type CloudProxy = UnwrapPlan<ReturnType<typeof proxyFields>>;
-
-const readService = Query.fn((id: string) => serviceFields(Railway.service({ id })));
-const readServiceInstance = Query.fn((environmentId: string, serviceId: string) =>
-  instanceFields(Railway.serviceInstance({ environmentId, serviceId })),
-);
-const readVolumeInstance = Query.fn((id: string) => volumeFields(Railway.volumeInstance({ id })));
-const readProxies = Query.fn((environmentId: string, serviceId: string) =>
-  Railway.tcpProxies({ environmentId, serviceId }).pipe(Query.map(proxyFields)),
-);
-const readVariables = Query.fn((projectId: string, environmentId: string, serviceId: string) =>
-  Railway.variables({ projectId, environmentId, serviceId, unrendered: true }),
-);
-const liveEnvironments = (projectId: string) =>
-  Query.items(
-    Railway.environments({ projectId, first: 50 }).pipe(
-      Query.map((env) => ({ id: env.id, deletedAt: env.deletedAt })),
-    ),
-  );
-const serviceCreate = Query.fn((args: { input: ServiceCreateInput }) =>
-  serviceFields(Railway.serviceCreate(args)),
-);
-const serviceUpdate = Query.fn((args: { id: string; input: { name: string } }) =>
-  serviceFields(Railway.serviceUpdate(args)),
-);
-const serviceInstanceUpdate = Query.fn(
-  (args: { environmentId: string; serviceId: string; input: ServiceInstanceUpdateInput }) =>
-    Railway.serviceInstanceUpdate(args),
-);
-const serviceInstanceDeployV2 = Query.fn((args: { environmentId: string; serviceId: string }) =>
-  Railway.serviceInstanceDeployV2(args),
-);
-const deploymentCancel = Query.fn((args: { id: string }) => Railway.deploymentCancel(args));
-// Railway keeps one service per project with an instance per environment.
-// Scoping by `environmentId` removes only that instance; Railway drops the
-// service once no instances remain. Omitting it deletes every environment.
-const serviceDelete = Query.fn((id: string, environmentId: string | undefined) =>
-  Railway.serviceDelete({ id, environmentId }),
-);
-const createVolume = Query.fn((args: { input: VolumeCreateInput }) => {
-  const volume = Railway.volumeCreate(args);
-  return { id: volume.id, name: volume.name };
-});
-const volumeCreate = (args: { input: VolumeCreateInput }) =>
-  waitOutVolumeCreateThrottle(createVolume(args));
-const volumeUpdate = Query.fn((volumeId: string, name: string) => ({
-  id: Railway.volumeUpdate({ volumeId, input: { name } }).id,
-}));
-const volumeInstanceUpdate = Query.fn(
-  (args: { volumeId: string; environmentId: string; input: VolumeInstanceUpdateInput }) =>
-    Railway.volumeInstanceUpdate(args),
-);
-const volumeDelete = Query.fn((args: { volumeId: string }) => Railway.volumeDelete(args));
-const tcpProxyCreate = Query.fn((args: { input: TCPProxyCreateInput }) =>
-  proxyFields(Railway.tcpProxyCreate(args)),
-);
-const tcpProxyDelete = Query.fn((id: string) => Railway.tcpProxyDelete({ id }));
-const variableUpsert = Query.fn(
-  (input: {
-    projectId: string;
-    environmentId: string;
-    serviceId: string;
-    name: string;
-    value: string;
-  }) =>
-    Railway.variableUpsert({
-      input: { ...input, value: Redacted.make(input.value), skipDeploys: true },
-    }),
-);
+import {
+  validateImageUpdates,
+  type ImageUpdates,
+  type ObservedImageUpdates,
+} from "./ServiceImageUpdates.ts";
+import { readServicePlacement } from "./ServiceRegion.ts";
 
 /**
  * A resource-valued prop: the resource itself, or an Effect that produces
@@ -152,19 +95,19 @@ const variableUpsert = Query.fn(
  */
 type Ref<T> = T | Effect.Effect<T, never, Providers>;
 
-export const DEFAULT_MONGO_IMAGE = "mongo:8";
-export const DEFAULT_MONGO_USER = "mongo";
-export const DEFAULT_MONGO_DATABASE = "railway";
+/** Railway's Mongo template, the one `railway add --database mongo` deploys. */
+const MONGO_TEMPLATE_CODE = "mongo";
+/** Railway's Mongo HA template, the one the dashboard's Convert to HA deploys. */
+const MONGO_CLUSTER_TEMPLATE_CODE = "mongo-ha";
+const MONGO_CLUSTER_IMAGE_REPOSITORY = "ghcr.io/railwayapp-templates/mongo-ha/mongo";
+/**
+ * The image a new Mongo boots on: the one Railway's Revert to Standalone
+ * leaves, which runs plain standalone `mongod`.
+ */
+const MONGO_CLUSTER_IMAGE = `${MONGO_CLUSTER_IMAGE_REPOSITORY}:8.0`;
 export const MONGO_PORT = 27017;
-export const MONGO_MOUNT_PATH = "/data/db";
 export const MONGO_URL_SECRET = "MONGO_URL";
 export const MONGO_PUBLIC_URL_SECRET = "MONGO_PUBLIC_URL";
-/**
- * Official Mongo image must bind IPv6 so `{name}.railway.internal` works.
- * `docker-entrypoint.sh` is required so `MONGO_INITDB_ROOT_*` still runs.
- */
-export const MONGO_START_COMMAND =
-  "docker-entrypoint.sh mongod --ipv6 --bind_ip ::,0.0.0.0 --setParameter diagnosticDataCollectionEnabled=false";
 
 /**
  * Environment identity Mongo is deployed into. Accepts a
@@ -173,63 +116,142 @@ export const MONGO_START_COMMAND =
  */
 export type MongoEnvironment = { readonly environmentId: string };
 
+/** Size of a high-availability Mongo, from Railway's Convert to HA options. */
+export interface MongoHighAvailabilityOptions {
+  /**
+   * Replica data nodes added beside the primary. The replica set has one more
+   * member than this (3, 5 or 7). Fixed once converted: a change fails with
+   * {@link MongoHighAvailabilityReplicasImmutable}.
+   *
+   * @default 2
+   */
+  replicas?: 2 | 4 | 6;
+  /**
+   * HAProxy instances that route connections to the primary. Trial workspaces
+   * allow 1. A change applies in place.
+   *
+   * @default 2
+   */
+  proxies?: 1 | 2;
+}
+
+/** A scheduled volume backup Railway takes of every data node. */
+export type MongoBackupSchedule = "daily" | "weekly" | "monthly";
+
 export interface MongoProps {
   /**
-   * Parent Railway Project. Accepts a `Railway.Project` or an Effect
-   * that produces one. Changing the Project replaces Mongo.
+   * Parent Railway Project: a `Railway.Project`, an Effect that produces one, or
+   * a `{ projectId, environmentId }` ref for a project Alchemy does not manage.
+   * Changing it replaces Mongo.
    */
   project: Ref<Project | ProjectRef>;
   /**
    * Environment to deploy into. Accepts a `Railway.Project` (primary
    * environment), a `Railway.Environment`, or `{ environmentId }`.
-   * Defaults to the project's primary environment. Changing it replaces
-   * Mongo.
+   * Changing it replaces Mongo and deletes the old instance with its data.
+   *
+   * @default the project's primary environment, or the supplied `ProjectRef.environmentId`
    */
   environment?: Ref<MongoEnvironment>;
   /**
    * Service name. Unique per Project. If omitted, a unique name is
    * generated from the stack, stage and logical ID. Used as the private
-   * hostname `{name}.railway.internal`. Changing it updates in place.
+   * hostname `{name}.railway.internal`. A rename keeps that hostname.
+   *
+   * @default generated from the stack, stage and logical ID
    */
   name?: string;
   /**
-   * MongoDB image. Default is the official `mongo:8` tag.
-   *
-   * @default "mongo:8"
-   */
-  image?: string;
-  /**
    * Region for the service instance and volume (`us-west2`, `us-east4`,
-   * …). If omitted, Railway picks the default. Changing it replaces
-   * Mongo.
+   * …). Changing it moves the database in place: Railway migrates the volume,
+   * which causes downtime, and keeps its data. Take a backup first.
+   *
+   * @default Railway's default region
    */
   region?: string;
   /**
-   * Root username. Create-only (used at `MONGO_INITDB_ROOT_USERNAME`).
+   * Rotation trigger. Changing it regenerates the root password through Railway's
+   * Regenerate and redeploys every service that references it. On create and on
+   * adoption the value is only recorded. Services holding a copied connection
+   * string keep the old password until they redeploy.
    *
-   * @default "mongo"
+   * @default no rotation
    */
-  user?: string;
-  /**
-   * Root password. Wrap with `Redacted.make(...)`. If omitted, a
-   * password is generated on first create and stored as
-   * `MONGO_INITDB_ROOT_PASSWORD`. Create-only.
-   */
-  password?: Redacted.Redacted<string> | string;
-  /**
-   * Initial database name (`MONGO_INITDB_DATABASE`). Create-only.
-   *
-   * @default "railway"
-   */
-  database?: string;
+  passwordRotation?: string | number;
   /**
    * Expose Mongo on a public TCP proxy (`*.proxy.rlwy.net`) for
-   * laptop access. In-service connections always use
-   * `{name}.railway.internal`.
+   * laptop access. In-service connections always use the private
+   * hostname in `connectionUri`.
    *
-   * @default true
+   * When unset the database is private, and a proxy Mongo made is deleted.
+   * A separate `Railway.TcpProxy` on the port is left alone. On an HA Mongo
+   * the proxy is on its HAProxy service.
+   *
+   * @default false
    */
   public?: boolean;
+  /**
+   * Run Mongo as Railway's high-availability replica set. The service becomes the
+   * primary, Railway adds replica nodes and HAProxy, and HAProxy routes every
+   * connection to the primary. `true` uses Railway's defaults (2 replicas, 2
+   * HAProxy instances).
+   *
+   * Setting it converts the database in place and keeps its data, after a
+   * best-effort volume backup. Connections drop once, and both URIs move to
+   * HAProxy. Setting it to `false`, or removing a value the previous props
+   * set, reverts to a standalone Mongo on the primary's data:
+   * the replica and HAProxy services and their volumes are deleted, since the
+   * replicas only copied the primary and kept volumes would go on billing.
+   * The conversion and the revert fail with {@link MongoStagedChangesPending}
+   * when the environment holds other staged changes.
+   *
+   * @default unset: Railway's setting is left as it is, unless the previous props set it
+   */
+  highAvailability?: boolean | MongoHighAvailabilityOptions;
+  /**
+   * Scheduled volume backups, set on every data node. `[]` clears them, and so
+   * does removing a value the previous props set. Unset otherwise leaves
+   * whatever schedule the volume has. For a one-off backup use
+   * `Railway.VolumeBackup`.
+   *
+   * @default unchanged
+   */
+  backups?: ReadonlyArray<MongoBackupSchedule>;
+  /**
+   * Volume size in MB, for every data node. Railway only grows a volume: a
+   * smaller value fails with {@link MongoVolumeSizeCannotShrink} before anything
+   * is changed.
+   *
+   * @default the template's size
+   */
+  volumeSizeMB?: number;
+  /**
+   * Image update policy (`source.autoUpdates`): which new versions of the
+   * database image Railway takes, how it compares tags, and the weekly UTC
+   * windows in which it may apply them.
+   *
+   * Omit to leave the current policy alone. Fields you set are converged;
+   * fields you leave out keep Railway's value. To clear a schedule (apply
+   * updates at any time) pass `schedule: []`. Changing the policy does not
+   * redeploy the database.
+   */
+  imageUpdates?: ImageUpdates;
+}
+
+/** The HA cluster around an HA Mongo. */
+export interface MongoCluster {
+  /** The Railway group holding the cluster, if Railway made one. */
+  readonly groupId: string | undefined;
+  /** The HAProxy service clients connect through. */
+  readonly proxyServiceId: string;
+  /** Name of the HAProxy service; its private hostname is in `connectionUri`. */
+  readonly proxyName: string;
+  /** HAProxy instances. */
+  readonly proxies: number;
+  /** Replica data-node services, beside the primary (`serviceId`). */
+  readonly replicaServiceIds: ReadonlyArray<string>;
+  /** The volumes of the HAProxy and replica services. */
+  readonly volumeIds: ReadonlyArray<string>;
 }
 
 export type Mongo = Resource<
@@ -238,42 +260,49 @@ export type Mongo = Resource<
   {
     /** Railway service id for the Mongo container. */
     serviceId: string;
-    /** Physical service name. Private hostname is `{name}.railway.internal`. */
+    /** Physical service name. Private hostname defaults to `{name}.railway.internal`. */
     name: string;
     /** Parent Railway project id. */
     projectId: string;
     /** Environment the instance is deployed in. */
     environmentId: string;
-    /** Observed `source.image`. */
+    /** Observed `source.image`, which Railway's template sets. */
     image: string | undefined;
+    /**
+     * Observed image update policy (`source.autoUpdates`), schedule sorted
+     * by day and hour. `undefined` when Railway has none or when the
+     * environment config could not be read.
+     */
+    imageUpdates: ObservedImageUpdates | undefined;
     /** Observed region, if Railway reported one. */
     region: string | undefined;
     /** Volume id holding `/data/db`. */
     volumeId: string;
     /** Volume instance id in the target environment. */
     volumeInstanceId: string;
+    /** Observed size of the primary data volume in megabytes, if known. */
+    volumeSizeMB: number | undefined;
+    /** Observed backup schedules on the primary data volume, if known. */
+    backups: ReadonlyArray<MongoBackupSchedule> | undefined;
+    /** The service holding the connection variables: HAProxy on HA, otherwise the database. */
+    frontServiceId: string;
     /** TCP proxy id, when `public` is enabled. */
     tcpProxyId: string | undefined;
     /** Public proxy hostname (`*.proxy.rlwy.net`). */
     tcpProxyDomain: string | undefined;
     /** Public proxy port. Pair with `tcpProxyDomain`. */
     tcpProxyPort: number | undefined;
-    /** Root username. */
+    /** Root username, from the template's `MONGOUSER`. */
     user: string;
-    /** Database name. */
-    database: string;
     /**
-     * Private Mongo URI (`{name}.railway.internal:27017`). Prefer
-     * {@link ConnectMongo} from a {@link Service}.
+     * Private Mongo URI, the template's `MONGO_URL`, password included.
+     * Prefer {@link ConnectMongo} from a {@link Service}.
      */
     connectionUri: Redacted.Redacted<string>;
-    /**
-     * Public TCP-proxy URI. Empty when `public` is false. Use this from
-     * the laptop.
-     */
+    /** Public TCP-proxy URI, password included. Empty unless `public` is true. */
     publicConnectionUri: Redacted.Redacted<string>;
-    /** Latest deployment id, if one exists. */
-    deploymentId: string | undefined;
+    /** The HA cluster when `highAvailability` is set. Both URIs then point at its HAProxy service. */
+    highAvailability: MongoCluster | undefined;
   },
   never,
   Providers,
@@ -293,62 +322,55 @@ export interface MongoLookup {
   serviceId: string;
 }
 
-const resolveMongoProps = (
-  props: MongoProps | Effect.Effect<MongoProps, never, Providers>,
-): Effect.Effect<MongoProps, never, Providers> =>
-  Effect.gen(function* () {
-    const resolved = Effect.isEffect(props) ? yield* props : props;
-    if (globalThis.__ALCHEMY_RUNTIME__) return resolved;
-    const project = Effect.isEffect(resolved.project)
-      ? yield* resolved.project as Effect.Effect<Project | ProjectRef, never, Providers>
-      : resolved.project;
-    const environment =
-      resolved.environment === undefined
-        ? undefined
-        : Effect.isEffect(resolved.environment)
-          ? yield* resolved.environment as Effect.Effect<MongoEnvironment, never, Providers>
-          : resolved.environment;
-    return { ...resolved, project, environment };
-  });
-
 const MongoResource = Resource<Mongo>("Railway.Mongo");
 
 /**
- * A Railway.Mongo is MongoDB-as-a-Service: the official `mongo` image, a
- * Volume at `/data/db`, `MONGO_*` / `MONGO_URL` variables, IPv6 bind for
- * the private network, and an optional TCP proxy for the public URL.
+ * A Railway.Mongo is Railway's own MongoDB template, deployed as
+ * `railway add --database mongo` deploys it: Railway owns the image, the
+ * credentials, the `MONGO*` and `MONGO_URL` variables and the volume at
+ * `/data/db`, so its dashboard and CLI flows keep working on it. Alchemy adds
+ * the name, region, an optional TCP proxy, high availability, backup schedules,
+ * volume size and password rotation.
  *
- * Private hostname is `{name}.railway.internal`. From a
- * {@link Service}, yield {@link ConnectMongo}. From a laptop, use
- * `publicConnectionUri`. The IaC helper is {@link mongo}.
+ * The service boots on `ghcr.io/railwayapp-templates/mongo-ha/mongo:8.0`, the
+ * image Railway's Revert to Standalone leaves, with no start command. That is
+ * the image Railway's HA conversion accepts.
  *
- * @see https://docs.railway.com/databases/mongodb
+ * Private hostname defaults to `{name}.railway.internal`, and to
+ * HAProxy's with `highAvailability`. From a {@link Service}, yield
+ * {@link ConnectMongo}. From a laptop, use `publicConnectionUri`. The IaC
+ * helper is {@link mongo}. See Railway's
+ * [MongoDB guide](https://docs.railway.com/databases/mongodb).
  *
  * ### Create Mongo
- * Pass a Project. Alchemy generates a unique name, password, volume,
- * and a public TCP proxy.
+ * Pass a Project. Railway's template generates the user, password and volume.
+ * The database is private unless `public: true`.
  *
  * **Example:** Generated name
  * ```typescript
  * const site = yield* Railway.Project("Site");
- * const db = yield* Railway.mongo("Db", { project: site });
+ * const db = yield* Railway.Mongo("Db", { project: site });
  * ```
  *
- * :::caution[Changing `project` replaces Mongo]
- * A new service + volume are created in the new Project. The old
- * service and volume are deleted. Data is not copied.
+ * :::caution[Changing `project` or `environment` replaces Mongo]
+ * A new service and volume are created and the old ones are deleted. Data is
+ * not copied.
  * :::
  *
  * ### Connect from a Service
  * Yield `ConnectMongo` inside init. Provide
  * {@link ConnectMongoHttp}. Pass `conn.connectionString` to the
  * MongoDB driver (or {@link pingMongo}). The binding packs the private
- * URI (`{name}.railway.internal`).
+ * URI (`{name}.railway.internal` by default, HAProxy's with `highAvailability`).
  *
  * **Example:** Bind and ping
  * ```typescript
+ * import * as Railway from "@alchemy.run/railway";
+ * import * as Effect from "effect/Effect";
  * import * as HttpServerResponse from "effect/http/HttpServerResponse";
- * import * as Redacted from "effect/Redacted";
+ *
+ * export const Site = Railway.Project("Site");
+ * export const Db = Railway.Mongo("Db", { project: Site });
  *
  * export default class Api extends Railway.Service<Api>()(
  *   "Api",
@@ -358,8 +380,8 @@ const MongoResource = Resource<Mongo>("Railway.Mongo");
  *     return {
  *       fetch: Effect.gen(function* () {
  *         const url = yield* conn.connectionString;
- *         const ping = yield* Railway.pingMongo(Redacted.value(url));
- *         return HttpServerResponse.json(ping);
+ *         const ping = yield* Railway.pingMongo(url);
+ *         return yield* HttpServerResponse.json(ping);
  *       }),
  *     };
  *   }).pipe(Effect.provide(Railway.ConnectMongoHttp)),
@@ -367,14 +389,14 @@ const MongoResource = Resource<Mongo>("Railway.Mongo");
  * ```
  *
  * ### Public TCP
- * `public` (default `true`) creates a TCP proxy on 27017.
+ * `public: true` creates a TCP proxy on 27017.
  * `publicConnectionUri` is `{domain}:{proxyPort}` for laptop access.
  *
- * **Example:** Private only
+ * **Example:** Public TCP proxy
  * ```typescript
- * const db = yield* Railway.mongo("Db", {
+ * const db = yield* Railway.Mongo("Db", {
  *   project: site,
- *   public: false,
+ *   public: true,
  * });
  * ```
  *
@@ -389,7 +411,7 @@ const MongoResource = Resource<Mongo>("Railway.Mongo");
  * const ping = yield* Railway.Function("Ping", {
  *   project: site,
  *   main: "./src/ping.ts",
- *   env: { MONGO_URL: db.connectionUri }, // a plain string in process.env
+ *   env: { MONGO_URL: db.connectionUri },
  * });
  * ```
  *
@@ -401,16 +423,126 @@ const MongoResource = Resource<Mongo>("Railway.Mongo");
  * const url = db.publicConnectionUri.pipe(Output.map(Redacted.value));
  * ```
  *
- * ### Image
- * Default is official Mongo 8. Pass `image` to pin another tag.
+ * ### Region
+ * `region` places the service and its volume. Changing it moves the database
+ * in place: Railway migrates the volume, and the database is down meanwhile.
+ * If Railway does not finish the move, the deploy fails with
+ * `MongoRegionMoveFailed` and the database is not recreated.
  *
- * **Example:** Mongo 7
+ * **Example:** Pin a region
  * ```typescript
- * const db = yield* Railway.mongo("Db", {
+ * const db = yield* Railway.Mongo("Db", {
  *   project: site,
- *   image: "mongo:7",
+ *   region: "europe-west4-drams3a",
  * });
  * ```
+ *
+ * ### High availability
+ * `highAvailability` runs Mongo as Railway's replica set behind HAProxy, and
+ * `connectionUri` points at HAProxy. Turning it on converts the database in
+ * place and keeps its data; connections drop once. `proxies` changes in place.
+ * `replicas` is fixed once converted: a change fails with
+ * `MongoHighAvailabilityReplicasImmutable`.
+ *
+ * **Example:** A replica set of three with one HAProxy
+ * ```typescript
+ * const db = yield* Railway.Mongo("Db", {
+ *   project: site,
+ *   highAvailability: { replicas: 2, proxies: 1 },
+ * });
+ * ```
+ *
+ * Removing `highAvailability` reverts to a standalone Mongo on the primary's
+ * data, as
+ * Railway's Revert to Standalone does. Alchemy then deletes the replica and
+ * HAProxy services and their volumes: the replicas only copied the primary,
+ * and Railway would keep billing for the volumes it leaves behind. Railway
+ * refuses a revert while the primary is not the cluster's leader.
+ *
+ * ### Backups and volume size
+ * `backups` sets Railway's scheduled volume backups on every data node.
+ * `volumeSizeMB` grows every data node's volume, in MB. Railway cannot shrink a
+ * volume, so a smaller value fails with `MongoVolumeSizeCannotShrink`.
+ *
+ * **Example:** Daily backups on a 10 GB volume
+ * ```typescript
+ * const db = yield* Railway.Mongo("Db", {
+ *   project: site,
+ *   backups: ["daily"],
+ *   volumeSizeMB: 10_000,
+ * });
+ * ```
+ *
+ * ### Image update policy
+ * `imageUpdates` sets which new versions of the database image Railway takes
+ * (`source.autoUpdates`): `type` is `disabled`, `patch` or `minor`, `tagMode`
+ * is `semver` or `sha`, and `schedule` lists the weekly UTC windows (`day` 0
+ * is Sunday, `endHour` is exclusive). Omit it to leave Railway's current
+ * policy alone; changing it does not redeploy the database.
+ *
+ * **Example:** Patch updates on Saturday mornings
+ * ```typescript
+ * const db = yield* Railway.Mongo("Db", {
+ *   project: site,
+ *   imageUpdates: {
+ *     type: "patch",
+ *     tagMode: "semver",
+ *     schedule: [{ day: 6, startHour: 2, endHour: 6 }],
+ *   },
+ * });
+ * ```
+ *
+ * ### Rotate the password
+ * Change `passwordRotation` to have Railway generate a new root password and
+ * redeploy the services that reference it.
+ *
+ * **Example:** Rotate
+ * ```typescript
+ * const db = yield* Railway.Mongo("Db", {
+ *   project: site,
+ *   passwordRotation: "2026-11",
+ * });
+ * ```
+ *
+ * ### Protecting the data
+ * Moving a Mongo to another project or environment replaces it, and the old
+ * one is deleted with its data. `RemovalPolicy.protect()` (from
+ * `alchemy/RemovalPolicy`) fails any plan that would replace or delete it.
+ * `RemovalPolicy.retain()` keeps the database on Railway when the stack stops
+ * managing it.
+ *
+ * **Example:** Protect it in production
+ * ```typescript
+ * const db = yield* Railway.Mongo("Db", { project: site }).pipe(
+ *   RemovalPolicy.protect(stack.stage === "prod"),
+ * );
+ * ```
+ *
+ * ### Migrating from an earlier alchemy Railway.Mongo <!-- api-prose -->
+ * A Mongo created by an earlier version of alchemy's provider, which deployed
+ * a plain image instead of Railway's Mongo template, is not upgraded in place:
+ * `reconcile` refuses it with `Railway.MongoTemplateMismatch` before making
+ * any cloud write, leaving data and existing proxies untouched, while `read`
+ * and `lookup` keep working.
+ *
+ * **Recommended path (before upgrading):** Add `RemovalPolicy.retain()` to
+ * the existing database and run `alchemy deploy` while still on the prior
+ * release. Then upgrade, remove the old declaration (referencing it via
+ * `Railway.Mongo.lookup({ projectId, environmentId, serviceId })` if
+ * services still need its URI during cutover), deploy a new managed
+ * `Railway.Mongo` under a new logical id, copy the data with `mongodump`
+ * and `mongorestore`, switch your bindings to the new database, and delete
+ * the old service in Railway.
+ *
+ * **If you already upgraded first:** Add `RemovalPolicy.retain()` to the
+ * existing database and run `alchemy deploy`. Alchemy persists the retain
+ * policy before `reconcile` fails with `Railway.MongoTemplateMismatch` and
+ * makes no cloud writes. On the next deploy, remove the old declaration
+ * (referencing it with `Railway.Mongo.lookup({ projectId, environmentId, serviceId })`
+ * during cutover if needed) so Alchemy drops it from state without deleting
+ * the database, then deploy the new `Railway.Mongo` under a new logical id,
+ * copy data with `mongodump` and `mongorestore`, switch bindings, and delete
+ * the old service in Railway.
  *
  * ### Module-scope declarations
  * Resource-valued props accept the resource or an Effect producing it.
@@ -421,8 +553,14 @@ const MongoResource = Resource<Mongo>("Railway.Mongo");
  * import * as Railway from "@alchemy.run/railway";
  *
  * export const Site = Railway.Project("Site");
- * export const Db = Railway.mongo("Db", { project: Site });
+ * export const Db = Railway.Mongo("Db", { project: Site });
  * ```
+ *
+ * ### Destroying needs project Admin <!-- api-prose -->
+ * Only a project Admin can delete a Railway service. A "Can edit" member can
+ * deploy and update this Mongo, but destroy fails with
+ * `Railway.DeleteNeedsAdmin` and the Mongo stays in state. Destroy again with
+ * an Admin token.
  *
  * ### Looking up an existing MongoDB service
  * `Mongo.lookup` references a MongoDB service Alchemy doesn't manage (created in
@@ -443,455 +581,389 @@ const MongoResource = Resource<Mongo>("Railway.Mongo");
  */
 export const Mongo: typeof MongoResource = Object.assign(
   (id: string, props: MongoProps | Effect.Effect<MongoProps, never, Providers>) =>
-    MongoResource(id, resolveMongoProps(props)),
+    MongoResource(id, resolveDatabaseProps(props)),
   MongoResource,
 );
 
-/**
- * IaC helper matching Railway's `mongo()`. Same resource as {@link Mongo}.
- */
+/** Alias of {@link Mongo}, matching Railway's `mongo()` helper. */
 export const mongo = Mongo;
 
 export class MongoNotCreated extends Data.TaggedError("Railway.MongoNotCreated")<{
   resourceName: string;
   projectId: string;
-}> {}
+}> {
+  override get message(): string {
+    return `Railway did not return a Mongo service named "${this.resourceName}" from its template in project ${this.projectId} after deploying it.`;
+  }
+}
 
 export class MongoProjectRequired extends Data.TaggedError("Railway.MongoProjectRequired")<{
   message: string;
 }> {}
 
+/**
+ * The Mongo service was created by an earlier version of alchemy's
+ * Railway.Mongo, which deployed a plain image instead of Railway's Mongo
+ * template. Nothing was changed.
+ */
+export class MongoTemplateMismatch extends Data.TaggedError("Railway.MongoTemplateMismatch")<{
+  /** The existing Railway service. */
+  serviceId: string;
+  /** The existing service's name. */
+  resourceName: string;
+}> {
+  override get message(): string {
+    return `Railway.Mongo "${this.resourceName}" (service ${this.serviceId}) was created by an earlier version of alchemy's Railway.Mongo, which deployed a plain image instead of Railway's Mongo template. Upgrading it in place could lose its data, so nothing was changed. Follow the migration steps in the changelog.`;
+  }
+}
+
+/** Railway's template no longer has the shape Alchemy deploys. Nothing was deployed. */
+export class MongoTemplateUnsupported extends Data.TaggedError("Railway.MongoTemplateUnsupported")<{
+  code: string;
+  detail: string;
+}> {
+  override get message(): string {
+    return `Railway's "${this.code}" template cannot be deployed as Alchemy expects: ${this.detail}`;
+  }
+}
+
+/** A Railway workflow that a Mongo step waits on ended in an error, or never ended. */
+export class MongoWorkflowFailed extends Data.TaggedError("Railway.MongoWorkflowFailed")<{
+  /** The step that started the workflow, such as `deploying the mongo template`. */
+  workflow: string;
+  workflowId?: string;
+  error: string;
+}> {
+  override get message(): string {
+    return `Railway workflow${this.workflowId !== undefined ? ` ${this.workflowId}` : ""} (${this.workflow}) failed: ${this.error}`;
+  }
+}
+
 export class MongoDeployFailed extends Data.TaggedError("Railway.MongoDeployFailed")<{
   serviceId: string;
   status: string;
   deploymentId: string | undefined;
-}> {}
+  /** The errors Railway recorded in the deployment's events, or else the last lines of its log. */
+  reason?: string;
+}> {
+  override get message(): string {
+    const summary = `Railway Mongo service ${this.serviceId} did not deploy successfully (deployment ${this.deploymentId ?? "none"}, status ${this.status})`;
+    return this.reason === undefined ? `${summary}.` : `${summary}: ${this.reason}`;
+  }
+}
 
 export class MongoVolumeNotCreated extends Data.TaggedError("Railway.MongoVolumeNotCreated")<{
-  resourceName: string;
   serviceId: string;
-}> {}
+}> {
+  override get message(): string {
+    return `Railway's Mongo template left no volume on service ${this.serviceId}.`;
+  }
+}
 
 export class MongoCommandError extends Data.TaggedError("Railway.MongoCommandError")<{
   cause: unknown;
 }> {
-  override get message() {
+  override get message(): string {
+    if (this.cause instanceof Error) return this.cause.message;
+    if (
+      typeof this.cause === "object" &&
+      this.cause !== null &&
+      "message" in this.cause &&
+      typeof this.cause.message === "string"
+    ) {
+      return this.cause.message;
+    }
     return String(this.cause);
   }
 }
 
-class MongoPending extends Data.TaggedError("Railway.MongoPending")<{
+/**
+ * Railway did not finish moving the Mongo volume to the requested region. The
+ * database is not recreated.
+ */
+export class MongoRegionMoveFailed extends Data.TaggedError("Railway.MongoRegionMoveFailed")<{
+  /** Railway service id of the Mongo container. */
   serviceId: string;
-  status: string;
-}> {}
-
-class MongoDeployPending extends Data.TaggedError("Railway.MongoDeployPending")<{
-  serviceId: string;
-  status: string;
-}> {}
-
-class VolumePending extends Data.TaggedError("Railway.MongoVolumePending")<{
+  /** Volume id of the volume that was being moved. */
   volumeId: string;
-  state: string;
-}> {}
-
-const projectIdOf = (value: unknown): string | undefined => {
-  if (value === null || typeof value !== "object") return undefined;
-  const rec = value as { projectId?: unknown };
-  return typeof rec.projectId === "string" && rec.projectId.length > 0 ? rec.projectId : undefined;
-};
-
-const environmentIdOf = (value: unknown): string | undefined => {
-  if (value === null || typeof value !== "object") return undefined;
-  const rec = value as { environmentId?: unknown };
-  return typeof rec.environmentId === "string" && rec.environmentId.length > 0
-    ? rec.environmentId
-    : undefined;
-};
-
-const unwrapSecret = (value: Redacted.Redacted<string> | string): string =>
-  Redacted.isRedacted(value) ? Redacted.value(value) : value;
-
-const generatePassword = Effect.sync(() => {
-  const bytes = randomBytes(24);
-  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
-});
-
-const isGoneService = (service: CloudService | undefined) =>
-  service === undefined || service.deletedAt != null;
-
-const isGoneInstance = (instance: ServiceInstanceResponse | undefined) =>
-  instance === undefined || instance.deletedAt != null;
-
-const goneVolumeState = (state: VolumeState | null | undefined) =>
-  state === "DELETED" || state === "DELETING";
-
-const transientVolumeState = (state: VolumeState | null | undefined) =>
-  state === "UPDATING" ||
-  state === "MIGRATING" ||
-  state === "MIGRATION_PENDING" ||
-  state === "RESTORING";
-
-const isGoneVolume = (instance: CloudInstance | undefined) =>
-  instance === undefined ||
-  instance.deletedAt != null ||
-  instance.isPendingDeletion ||
-  goneVolumeState(instance.state);
-
-const isGoneProxy = (proxy: CloudProxy | undefined) =>
-  proxy === undefined || proxy.deletedAt != null || proxy.syncStatus === "DELETED";
-
-const normalizeDomain = (domain: string) => domain.replace(/\.+$/, "");
-
-const sameImage = (observed: string | null | undefined, desired: string) => {
-  if (observed == null || observed.length === 0) return false;
-  if (observed === desired) return true;
-  if (observed === `${desired}:latest` || desired === `${observed}:latest`) {
-    return true;
+  /** Region the volume was asked to move to. */
+  region: string;
+  /** Region Railway last reported for the volume. */
+  observed: string | undefined;
+  /** Volume state Railway last reported, such as `MIGRATING`. */
+  state: string | undefined;
+  /** The errors Railway recorded in the migrating deployment's events. */
+  reason?: string;
+}> {
+  override get message(): string {
+    const summary = `Railway Mongo volume ${this.volumeId} did not move to ${this.region} (it is ${this.state ?? "unknown"} in ${this.observed ?? "no region"})`;
+    return this.reason === undefined ? `${summary}.` : `${summary}: ${this.reason}`;
   }
-  return observed.endsWith(`/${desired}`) || observed.endsWith(`/${desired}:latest`);
-};
+}
 
-const normalizeStart = (value: string | null | undefined) =>
-  (value ?? "").replace(/\s+/g, " ").trim();
+/**
+ * The environment holds changes someone else staged, which committing
+ * Alchemy's change would deploy with it. Nothing was committed. A refusal
+ * during a conversion comes after Alchemy has staged the cluster, which it then
+ * discards.
+ */
+export class MongoStagedChangesPending extends Data.TaggedError(
+  "Railway.MongoStagedChangesPending",
+)<{
+  environmentId: string;
+  serviceId: string;
+}> {
+  override get message(): string {
+    return `Railway environment ${this.environmentId} holds staged changes, which committing Alchemy's change to Mongo service ${this.serviceId} would deploy. Deploy or discard them in Railway, then deploy again.`;
+  }
+}
+
+/**
+ * A Mongo cannot become or stay the high-availability cluster asked for.
+ * `size` means the template does not offer the size, `image` that it does not
+ * support the image, and `proxies` that the HAProxy service has no region to
+ * scale. Nothing is committed.
+ */
+export class MongoHighAvailabilityNotEligible extends Data.TaggedError(
+  "Railway.MongoHighAvailabilityNotEligible",
+)<{
+  serviceId: string;
+  reason: "size" | "image" | "proxies";
+  detail: string;
+}> {
+  override get message(): string {
+    return `Railway Mongo service ${this.serviceId} cannot become the high-availability cluster asked for (${this.reason}): ${this.detail}`;
+  }
+}
+
+/**
+ * The props ask a high-availability Mongo for another number of replicas.
+ * Railway has no mutation that resizes a cluster, so Alchemy does not change
+ * it. Nothing was changed.
+ */
+export class MongoHighAvailabilityReplicasImmutable extends Data.TaggedError(
+  "Railway.MongoHighAvailabilityReplicasImmutable",
+)<{
+  serviceId: string;
+  observed: number;
+  desired: number;
+}> {
+  override get message(): string {
+    return `Railway Mongo service ${this.serviceId} is a high-availability cluster with ${this.observed} replicas, and the props ask for ${this.desired}. Railway cannot resize a cluster in place: restore ${this.observed}, remove \`highAvailability\` and set it again, or create a new Mongo under another logical id.`;
+  }
+}
+
+/** Railway did not finish the high-availability conversion or revert it accepted. */
+export class MongoHighAvailabilityConversionFailed extends Data.TaggedError(
+  "Railway.MongoHighAvailabilityConversionFailed",
+)<{
+  serviceId: string;
+  direction: "convert" | "revert";
+  reason: string;
+}> {
+  override get message(): string {
+    return this.direction === "convert"
+      ? `Railway Mongo service ${this.serviceId} did not finish converting to high availability: ${this.reason}`
+      : `Railway Mongo service ${this.serviceId} did not finish reverting to standalone: ${this.reason}`;
+  }
+}
+
+/** `volumeSizeMB` is smaller than a data node's volume. Railway only grows volumes. Nothing was changed. */
+export class MongoVolumeSizeCannotShrink extends Data.TaggedError(
+  "Railway.MongoVolumeSizeCannotShrink",
+)<{
+  serviceId: string;
+  volumeId: string;
+  /** The volume's size in MB. */
+  sizeMB: number;
+  /** The `volumeSizeMB` asked for, in MB. */
+  desiredMB: number;
+}> {
+  override get message(): string {
+    return `Railway Mongo volume ${this.volumeId} of service ${this.serviceId} holds ${this.sizeMB} MB, and \`volumeSizeMB\` asks for ${this.desiredMB} MB. Railway cannot shrink a volume: set \`volumeSizeMB\` to ${this.sizeMB} or more.`;
+  }
+}
+
+/** Waits for a workflow Railway started, as the CLI does after each template step. */
+const awaitWorkflow = (workflowId: string | null | undefined, step: string) =>
+  waitForWorkflow({
+    workflowId,
+    step,
+    onFailed: ({ workflowId, step, status, error }) =>
+      new MongoWorkflowFailed({
+        workflowId,
+        workflow: step,
+        error: status === "Error" ? (error ?? "failed") : "still running after 6 minutes",
+      }),
+  });
+
+/** Waits on the latest deployment, Railway's own on a new Mongo. Alchemy never deploys a fresh volume. */
+const waitForDeployed = (environmentId: string, serviceId: string) =>
+  waitForDatabaseDeployment("Railway.Mongo", environmentId, serviceId, undefined, {
+    times: 72,
+  }).pipe(
+    Effect.flatMap(
+      Effect.fnUntraced(function* (deployed) {
+        if (!deployReady(deployed.status)) {
+          const reason = yield* databaseFailureReason(deployed.deploymentId);
+          return yield* new MongoDeployFailed({
+            serviceId,
+            status: deployed.status ?? "none",
+            deploymentId: deployed.deploymentId,
+            reason,
+          });
+        }
+        return deployed.instance;
+      }),
+    ),
+  );
+
+/** Waits for the deployment a committed change starts, after the one before it. */
+const requireRedeployed = Effect.fn(function* (
+  environmentId: string,
+  serviceId: string,
+  previousId: string | undefined,
+) {
+  const redeployed = yield* awaitDatabaseRedeployment(
+    "Railway.Mongo",
+    environmentId,
+    serviceId,
+    previousId,
+    { times: 30, interval: "2 seconds", waitTimes: 72 },
+  );
+  if (redeployed === undefined) {
+    return yield* waitForDeployed(environmentId, serviceId);
+  }
+  if (!deployReady(redeployed.status)) {
+    const reason = yield* databaseFailureReason(redeployed.deploymentId);
+    return yield* new MongoDeployFailed({
+      serviceId,
+      status: redeployed.status ?? "none",
+      deploymentId: redeployed.deploymentId,
+      reason,
+    });
+  }
+  return redeployed.instance;
+});
 
 const isMongoImage = (image: string | null | undefined) =>
   image != null && /(^|\/)mongo(:|$)/i.test(image);
 
-const deployReady = (status: string | undefined) => status === "SUCCESS";
+const publicUri = (
+  user: string | undefined,
+  password: string | undefined,
+  domain: string,
+  port: number,
+) =>
+  user === undefined || password === undefined
+    ? ""
+    : `mongodb://${encodeURIComponent(user)}:${encodeURIComponent(password)}@${domain}:${port}`;
 
-const deployFailed = (status: string | undefined) =>
-  status === "FAILED" || status === "CRASHED" || status === "REMOVED";
-
-const resolveName = (id: string, name: string | undefined, existing?: string) =>
-  Effect.gen(function* () {
-    if (name !== undefined) return name;
-    if (existing !== undefined) return existing;
-    return yield* createRailwayName(id);
-  });
-
-const encodePart = (value: string) => encodeURIComponent(value);
-
-const privateConnectionUri = (input: {
-  user: string;
-  password: string;
-  name: string;
-  database: string;
-}): string =>
-  `mongodb://${encodePart(input.user)}:${encodePart(input.password)}@${input.name}.railway.internal:${MONGO_PORT}/${encodePart(input.database)}?authSource=admin&directConnection=true`;
-
-const publicConnectionUri = (input: {
-  user: string;
-  password: string;
-  domain: string;
-  port: number;
-  database: string;
-}): string =>
-  `mongodb://${encodePart(input.user)}:${encodePart(input.password)}@${input.domain}:${input.port}/${encodePart(input.database)}?authSource=admin&directConnection=true`;
-
-const desiredVariables = (input: {
-  user: string;
-  password: string;
-  database: string;
-}): Record<string, string> => ({
-  MONGO_INITDB_ROOT_USERNAME: input.user,
-  MONGO_INITDB_ROOT_PASSWORD: input.password,
-  MONGO_INITDB_DATABASE: input.database,
-  MONGOUSER: "${{MONGO_INITDB_ROOT_USERNAME}}",
-  MONGOPASSWORD: "${{MONGO_INITDB_ROOT_PASSWORD}}",
-  MONGOHOST: "${{RAILWAY_PRIVATE_DOMAIN}}",
-  MONGOPORT: String(MONGO_PORT),
-  [MONGO_URL_SECRET]:
-    "mongodb://${{MONGO_INITDB_ROOT_USERNAME}}:${{MONGO_INITDB_ROOT_PASSWORD}}@${{RAILWAY_PRIVATE_DOMAIN}}:27017",
-  [MONGO_PUBLIC_URL_SECRET]:
-    "mongodb://${{MONGO_INITDB_ROOT_USERNAME}}:${{MONGO_INITDB_ROOT_PASSWORD}}@${{RAILWAY_TCP_PROXY_DOMAIN}}:${{RAILWAY_TCP_PROXY_PORT}}",
-});
-
+/**
+ * `root` holds the template's credentials; `front` is the service clients reach,
+ * HAProxy on an HA Mongo, which Railway moves `MONGO_URL` and `MONGO_PUBLIC_URL` to.
+ */
 const toAttrs = (input: {
-  service: CloudService;
+  service: { readonly id: string; readonly name: string };
   instance: CloudAttributeInstance | undefined;
+  imageUpdates: ObservedImageUpdates | undefined;
   volume: CloudInstance | undefined;
+  backups: ReadonlyArray<MongoBackupSchedule> | undefined;
   proxy: CloudProxy | undefined;
   projectId: string;
   environmentId: string;
-  user: string;
-  password: string;
-  database: string;
+  region: string | undefined;
+  root: Readonly<Record<string, string>>;
+  front: Readonly<Record<string, string>>;
+  highAvailability: MongoCluster | undefined;
 }): Mongo["Attributes"] => {
-  const name = input.service.name;
+  const user = input.root.MONGOUSER ?? input.root.MONGO_INITDB_ROOT_USERNAME;
+  const password = input.root.MONGOPASSWORD ?? input.root.MONGO_INITDB_ROOT_PASSWORD;
   const domain = input.proxy !== undefined ? normalizeDomain(input.proxy.domain) : undefined;
-  const proxyPort = input.proxy?.proxyPort;
+  const port = input.proxy?.proxyPort;
   return {
     serviceId: input.service.id,
-    name,
+    name: input.service.name,
     projectId: input.projectId,
     environmentId: input.environmentId,
     image: input.instance?.source?.image ?? undefined,
-    region: input.instance?.region ?? undefined,
+    imageUpdates: input.imageUpdates,
+    region: input.region,
     volumeId: input.volume?.volumeId || input.volume?.volume.id || "",
     volumeInstanceId: input.volume?.id ?? "",
+    volumeSizeMB: input.volume?.sizeMB,
+    backups: input.backups,
+    frontServiceId: input.highAvailability?.proxyServiceId ?? input.service.id,
     tcpProxyId: input.proxy?.id,
     tcpProxyDomain: domain,
-    tcpProxyPort: proxyPort,
-    user: input.user,
-    database: input.database,
+    tcpProxyPort: port,
+    user: user ?? "",
     connectionUri: Redacted.make(
-      input.password.length > 0
-        ? privateConnectionUri({
-            user: input.user,
-            password: input.password,
-            name,
-            database: input.database,
-          })
-        : "",
+      input.front[MONGO_URL_SECRET] ?? input.root[MONGO_URL_SECRET] ?? "",
     ),
     publicConnectionUri: Redacted.make(
-      input.password.length > 0 &&
-        domain !== undefined &&
-        domain.length > 0 &&
-        proxyPort !== undefined
-        ? publicConnectionUri({
-            user: input.user,
-            password: input.password,
-            domain,
-            port: proxyPort,
-            database: input.database,
-          })
-        : "",
+      domain === undefined || domain.length === 0 || port === undefined
+        ? ""
+        : (input.front[MONGO_PUBLIC_URL_SECRET] ?? "").length > 0
+          ? input.front[MONGO_PUBLIC_URL_SECRET]!
+          : publicUri(user, password, domain, port),
     ),
-    deploymentId: input.instance?.latestDeployment?.id,
+    highAvailability: input.highAvailability,
   };
 };
 
-const getById = (serviceId: string) =>
-  readService(serviceId).pipe(
-    Effect.map((service) => (isGoneService(service) ? undefined : service)),
-    Effect.catchTag("RailwayNotFound", () => Effect.undefined),
-  );
-
-const getInstance = (environmentId: string, serviceId: string) =>
-  readServiceInstance(environmentId, serviceId).pipe(
-    Effect.map((instance) => (isGoneInstance(instance) ? undefined : instance)),
-    Effect.catchTag("RailwayNotFound", () => Effect.undefined),
-  );
-
-const listProjectServices = (projectId: string) =>
-  projectServices(projectId, serviceFields).pipe(
-    Effect.map((services) => services.filter((node) => !isGoneService(node))),
-    Effect.catchTag("RailwayNotFound", () => Effect.succeed([] as CloudService[])),
-  );
-
-const findByName = (projectId: string, name: string) =>
-  listProjectServices(projectId).pipe(
-    Effect.map((services) => services.find((service) => service.name === name)),
-  );
-
-const getVolumeByInstanceId = (volumeInstanceId: string) =>
-  readVolumeInstance(volumeInstanceId).pipe(
-    Effect.map((instance) => (isGoneVolume(instance) ? undefined : instance)),
-    Effect.catchTag("RailwayNotFound", () => Effect.undefined),
-  );
-
-const listVolumeInstances = (environmentId: string, projectId: string) =>
-  environmentVolumes(environmentId, projectId, volumeFields).pipe(
-    Effect.map((instances) => instances.filter((node) => !isGoneVolume(node))),
-    Effect.catchTag("RailwayNotFound", () => Effect.succeed([] as CloudInstance[])),
-  );
-
-const findVolume = (
-  environmentId: string,
-  projectId: string,
-  match: (instance: CloudInstance) => boolean,
-) =>
-  listVolumeInstances(environmentId, projectId).pipe(
-    Effect.map((instances) => instances.find(match)),
-  );
-
-const listProxies = (environmentId: string, serviceId: string) =>
-  readProxies(environmentId, serviceId).pipe(
-    Effect.map((items) => items.filter((proxy) => !isGoneProxy(proxy))),
-    Effect.catchTag("RailwayNotFound", () => Effect.succeed([] as CloudProxy[])),
-  );
-
-const findProxy = (environmentId: string, serviceId: string, applicationPort: number) =>
-  listProxies(environmentId, serviceId).pipe(
-    Effect.map((items) => items.find((proxy) => proxy.applicationPort === applicationPort)),
-  );
-
-/**
- * Delete a TCP proxy, riding out Railway's per-environment mutation lock: a
- * delete racing an in-flight deploy fails with "Cannot delete TCP proxy: an
- * operation is already in progress". Already-gone proxies are a no-op.
- */
-const deleteProxy = (id: string) =>
-  tcpProxyDelete(id).pipe(
-    Effect.retry({
-      while: (e) => e._tag === "RailwayOperationInProgress",
-      schedule: Schedule.spaced("3 seconds"),
-      times: 10,
-    }),
-    Effect.catchTag("RailwayNotFound", () => Effect.void),
-    Effect.asVoid,
-  );
-
-const asVariableMap = (variables: unknown): Record<string, string> => {
-  // distilled marks the variables map sensitive, so it arrives as Redacted.
-  const value = Redacted.isRedacted(variables) ? Redacted.value(variables) : variables;
-  if (value === null || typeof value !== "object" || Array.isArray(value)) {
-    return {};
-  }
-  const out: Record<string, string> = {};
-  for (const [key, item] of Object.entries(value)) {
-    if (typeof item === "string") {
-      out[key] = item;
-    }
-  }
-  return out;
-};
-
-const listVariableMap = (projectId: string, environmentId: string, serviceId: string) =>
-  readVariables(projectId, environmentId, serviceId).pipe(
-    Effect.map(asVariableMap),
-    Effect.catchTag("RailwayNotFound", () => Effect.succeed({} as Record<string, string>)),
-  );
-
-const upsertVariable = (input: {
-  projectId: string;
-  environmentId: string;
-  serviceId: string;
-  name: string;
-  value: string;
-}) => variableUpsert(input);
-
-const syncEnv = Effect.fn(function* (input: {
-  projectId: string;
-  environmentId: string;
-  serviceId: string;
-  desired: Record<string, string>;
-}) {
-  const observed = yield* listVariableMap(input.projectId, input.environmentId, input.serviceId);
-  let changed = false;
-  for (const [name, value] of Object.entries(input.desired)) {
-    if (observed[name] !== value) {
-      yield* upsertVariable({
-        projectId: input.projectId,
-        environmentId: input.environmentId,
-        serviceId: input.serviceId,
-        name,
-        value,
-      });
-      changed = true;
-    }
-  }
-  return changed;
-});
-
-const waitForInstance = (environmentId: string, serviceId: string) =>
-  getInstance(environmentId, serviceId).pipe(
-    Effect.flatMap((instance) => {
-      if (instance === undefined) {
-        return Effect.fail(new MongoPending({ serviceId, status: "creating" }));
-      }
-      return Effect.succeed(instance);
-    }),
-    Effect.retry({
-      while: (e) => e._tag === "Railway.MongoPending",
-      // serviceCreate fans the instance out to each environment
-      // asynchronously; wait a bounded interval for it to appear.
-      times: 10,
-      schedule: Schedule.spaced("2 seconds"),
-    }),
-    Effect.catchTag("Railway.MongoPending", () => getInstance(environmentId, serviceId)),
-  );
-
-/**
- * Wait for the instance {@link addServiceInstance} added. A new environment
- * gets many at once, so this waits longer than for a created service's, and
- * fails rather than continue without one.
- */
-const waitForAddedInstance = (environmentId: string, serviceId: string) =>
-  getInstance(environmentId, serviceId).pipe(
-    Effect.flatMap((instance) =>
-      instance === undefined
-        ? Effect.fail(new MongoPending({ serviceId, status: "creating" }))
-        : Effect.succeed(instance),
-    ),
-    Effect.retry({
-      while: (e) => e._tag === "Railway.MongoPending",
-      times: 40,
-      schedule: Schedule.spaced("2 seconds"),
-    }),
-  );
-
-const waitForDeployment = (environmentId: string, serviceId: string) =>
-  getInstance(environmentId, serviceId).pipe(
-    Effect.flatMap((instance) => {
-      const latest = instance?.latestDeployment;
-      const status = latest?.status;
-      if (instance !== undefined && deployReady(status)) {
-        return Effect.succeed(instance);
-      }
-      return Effect.fail(new MongoDeployPending({ serviceId, status: status ?? "pending" }));
-    }),
-    Effect.retry({
-      while: (e) => e._tag === "Railway.MongoDeployPending",
-      times: 10,
-      schedule: Schedule.spaced("5 seconds"),
-    }),
-    Effect.catchTag("Railway.MongoDeployPending", () => getInstance(environmentId, serviceId)),
-  );
-
-const waitForVolume = (
-  environmentId: string,
-  projectId: string,
-  volumeId: string,
-  volumeInstanceId?: string,
-) => {
-  const observe =
-    volumeInstanceId !== undefined && volumeInstanceId.length > 0
-      ? getVolumeByInstanceId(volumeInstanceId)
-      : findVolume(environmentId, projectId, (instance) => instance.volumeId === volumeId);
-  return observe.pipe(
-    Effect.flatMap((instance) => {
-      if (instance === undefined || transientVolumeState(instance.state)) {
-        return Effect.fail(new VolumePending({ volumeId, state: instance?.state ?? "creating" }));
-      }
-      return Effect.succeed(instance);
-    }),
-    Effect.retry({
-      while: (e) => e._tag === "Railway.MongoVolumePending",
-      // A new environment creates many volumes, which sync slowly.
-      times: 18,
-      schedule: Schedule.spaced("5 seconds"),
-    }),
-    Effect.catchTag("Railway.MongoVolumePending", () => observe),
-  );
-};
-
-const stampVolumeName = (volumeId: string, name: string) => volumeUpdate(volumeId, name);
-
 /**
  * Ping a MongoDB deployment. Used from tests over the public TCP proxy
- * and from a {@link Service} with {@link ConnectMongo}.
+ * and from a {@link Service} with {@link ConnectMongo}. Accepts the
+ * `Redacted` URI. Needs the `mongodb` package.
+ *
+ * **Example:** Ping over a connection URI
+ * ```typescript
+ * import * as Config from "effect/Config";
+ * import * as Railway from "@alchemy.run/railway";
+ *
+ * const url = yield* Config.Redacted("MONGO_PUBLIC_URL");
+ * const { ok } = yield* Railway.pingMongo(url);
+ * ```
  */
-export const pingMongo = (url: string): Effect.Effect<{ ok: number }, MongoCommandError> =>
+export const pingMongo = (
+  url: string | Redacted.Redacted<string>,
+): Effect.Effect<{ ok: number }, MongoCommandError> =>
   Effect.tryPromise({
-    try: async () => {
-      const { MongoClient } = await import("mongodb");
-      const client = new MongoClient(url, {
-        directConnection: true,
-        serverSelectionTimeoutMS: 8000,
-      });
-      try {
-        await client.connect();
-        const result = await client.db("admin").command({ ping: 1 });
-        return { ok: Number(result.ok) };
-      } finally {
-        await client.close().catch(() => {});
-      }
-    },
+    try: () => import("mongodb"),
     catch: (cause) => new MongoCommandError({ cause }),
-  });
+  }).pipe(
+    Effect.flatMap(({ MongoClient }) =>
+      Effect.acquireUseRelease(
+        Effect.try({
+          try: () =>
+            new MongoClient(unwrapRedacted(url), {
+              directConnection: true,
+              serverSelectionTimeoutMS: 8000,
+            }),
+          catch: (cause) => new MongoCommandError({ cause }),
+        }),
+        (client) =>
+          Effect.tryPromise({
+            try: () => client.connect(),
+            catch: (cause) => new MongoCommandError({ cause }),
+          }).pipe(
+            Effect.flatMap(() =>
+              Effect.tryPromise({
+                try: () => client.db("admin").command({ ping: 1 }),
+                catch: (cause) => new MongoCommandError({ cause }),
+              }),
+            ),
+            Effect.map((result) => ({ ok: Number(result.ok) })),
+          ),
+        (client) =>
+          Effect.tryPromise({
+            try: () => client.close(),
+            catch: (cause) => new MongoCommandError({ cause }),
+          }).pipe(Effect.ignore),
+      ),
+    ),
+  );
 
 /**
  * Observe a Mongo from its last known attributes or its props. `lookup`
@@ -901,61 +973,573 @@ const readMongoAttributes = Effect.fn(function* ({
   id,
   olds,
   output,
+  previous,
 }: {
   id: string;
   olds?: MongoProps;
   output?: Partial<Mongo["Attributes"]>;
+  previous?: Partial<Mongo["Attributes"]>;
 }) {
-  const projectId =
-    output?.projectId ?? (olds !== undefined ? projectIdOf(olds.project) : undefined);
-  const environmentId =
-    output?.environmentId ??
-    (olds !== undefined
-      ? (environmentIdOf(olds.environment) ?? environmentIdOf(olds.project))
-      : undefined);
-  const name = yield* resolveName(id, olds?.name, output?.name);
-  const byId =
-    output?.serviceId !== undefined && output.serviceId.length > 0
-      ? yield* getById(output.serviceId)
-      : undefined;
-  const found = byId ?? (projectId !== undefined ? yield* findByName(projectId, name) : undefined);
-  if (found === undefined) return undefined;
-  const resolvedProjectId = projectIdOf(found) ?? projectId ?? "";
-  const resolvedEnvId =
-    environmentId ?? environmentIdOf(olds?.project) ?? output?.environmentId ?? "";
-  const instance =
-    resolvedEnvId.length > 0 ? yield* getInstance(resolvedEnvId, found.id) : undefined;
-  const volume =
-    output?.volumeInstanceId !== undefined && output.volumeInstanceId.length > 0
-      ? yield* getVolumeByInstanceId(output.volumeInstanceId)
-      : resolvedEnvId.length > 0 && resolvedProjectId.length > 0
-        ? yield* findVolume(
-            resolvedEnvId,
-            resolvedProjectId,
-            (row) =>
-              (row.serviceId ?? undefined) === found.id ||
-              (output?.volumeId !== undefined && row.volumeId === output.volumeId),
-          )
-        : undefined;
+  const target = yield* readDatabaseTarget({ id, olds, output });
+  if (target === undefined) return undefined;
+  const {
+    projectId: resolvedProjectId,
+    environmentId: resolvedEnvId,
+    service: found,
+    instance,
+  } = target;
+  if (
+    output === undefined &&
+    previous?.serviceId === found.id &&
+    previous.environmentId === resolvedEnvId
+  ) {
+    return undefined;
+  }
+  const volume = yield* findDatabaseVolume({
+    environmentId: resolvedEnvId,
+    projectId: resolvedProjectId,
+    serviceId: found.id,
+    volumeInstanceId: output?.volumeInstanceId,
+    volumeId: output?.volumeId,
+  });
+  const placement = yield* readServicePlacement({
+    environmentId: resolvedEnvId,
+    projectId: resolvedProjectId,
+    serviceId: found.id,
+    legacy: instance.region,
+  });
+  const observedCluster = yield* observeDatabaseCluster(resolvedEnvId, found.id, placement.config);
+  const cluster = observedCluster.resolved;
+  const frontId = cluster?.proxyServiceId ?? found.id;
+  const wantProxy =
+    olds === undefined || olds.public === true || ownedProxyId(olds, output) !== undefined;
+  const portProxy = wantProxy ? yield* findProxy(resolvedEnvId, frontId, MONGO_PORT) : undefined;
   const proxy =
-    resolvedEnvId.length > 0 ? yield* findProxy(resolvedEnvId, found.id, MONGO_PORT) : undefined;
-  const vars =
-    resolvedProjectId.length > 0 && resolvedEnvId.length > 0
-      ? yield* listVariableMap(resolvedProjectId, resolvedEnvId, found.id)
-      : {};
+    portProxy !== undefined &&
+    (olds === undefined || olds.public === true || portProxy.id === ownedProxyId(olds, output))
+      ? portProxy
+      : undefined;
+  const root = yield* readDatabaseVariables(resolvedProjectId, resolvedEnvId, found.id);
+  const front =
+    frontId !== found.id
+      ? yield* readDatabaseVariables(resolvedProjectId, resolvedEnvId, frontId)
+      : root;
+  const backups =
+    volume !== undefined && volume.id.length > 0
+      ? yield* observedDatabaseBackups(volume.id)
+      : undefined;
   const attrs = toAttrs({
     service: found,
     instance,
+    imageUpdates: databaseImageUpdatesFromConfig(
+      observedCluster.config ?? placement.config,
+      found.id,
+    ),
     volume,
+    backups,
     proxy,
     projectId: resolvedProjectId,
     environmentId: resolvedEnvId,
-    user: vars.MONGO_INITDB_ROOT_USERNAME ?? output?.user ?? DEFAULT_MONGO_USER,
-    password: vars.MONGO_INITDB_ROOT_PASSWORD ?? "",
-    database: vars.MONGO_INITDB_DATABASE ?? output?.database ?? DEFAULT_MONGO_DATABASE,
+    region: placement.region,
+    root,
+    front,
+    highAvailability: cluster,
   });
   if (output !== undefined) return attrs;
   return matchesAlchemyPhysicalName(found.name) ? attrs : Unowned(attrs);
+});
+
+/**
+ * The `major.minor` series the cluster pins its images to. A bare major, such as
+ * `mongo:8`, floats across minors, so it has no series.
+ */
+const mongoClusterSeries = (image: string | null | undefined) => {
+  if (image == null) return undefined;
+  const match =
+    /^(?:(?:docker\.io\/)?(?:library\/)?mongo|ghcr\.io\/railwayapp-templates\/mongo-ha\/mongo):(\d+)\.(\d+)(?:\.\d+)?$/.exec(
+      image,
+    );
+  return match === null
+    ? undefined
+    : { major: Number(match[1]), series: `${match[1]}.${match[2]}` };
+};
+
+const clusterMemberNames = (rootName: string): ReadonlySet<string> =>
+  new Set([
+    clipDatabaseName(rootName, "-ha"),
+    ...Array.from({ length: 8 }, (_, index) => clipDatabaseName(rootName, `-${index + 2}`)),
+  ]);
+
+/**
+ * The `mongo-ha` template config as the dashboard sends it back. Every member is
+ * named after the root so two clusters in one project never collide.
+ */
+const conversionConfig = (input: {
+  serviceId: string;
+  config: TemplateConfig;
+  rootName: string;
+  shape: MongoHighAvailabilityOptions;
+  major: number;
+  series: string;
+}) =>
+  Effect.gen(function* () {
+    const unsupported = (reason: MongoHighAvailabilityNotEligible["reason"], detail: string) =>
+      new MongoHighAvailabilityNotEligible({ serviceId: input.serviceId, reason, detail });
+    const serviceList = Object.values(input.config.services);
+    const root = serviceList.find((service) => templateRoleOf(service) === "root");
+    const edge = serviceList.find((service) => templateRoleOf(service) === "edge");
+    const hasReplica = serviceList.some((service) => templateRoleOf(service) === "replica");
+    if (root === undefined || edge === undefined || !hasReplica) {
+      return yield* new MongoTemplateUnsupported({
+        code: MONGO_CLUSTER_TEMPLATE_CODE,
+        detail: "it no longer has a root, replica and edge service",
+      });
+    }
+    const majors = root.haConversionConfig?.supportedImageMajorVersions ?? undefined;
+    if (majors !== undefined && !majors.includes(input.major)) {
+      return yield* unsupported(
+        "image",
+        `Railway's cluster supports MongoDB ${majors.join(", ")}, not ${input.major}`,
+      );
+    }
+
+    const services = yield* withClusterMemberNames(input.config.services, {
+      serviceId: input.serviceId,
+      rootName: input.rootName,
+      numberedRoles: ["replica"],
+      restampOrder: "afterRename",
+      replicas: input.shape.replicas ?? 2,
+      proxies: input.shape.proxies ?? 2,
+      onInvalidSize: ({ field, allowed, desired }) =>
+        unsupported(
+          "size",
+          `Railway offers ${allowed.join(", ")} ${field === "proxies" ? "HAProxy instances" : field}, not ${desired}`,
+        ),
+    });
+
+    const image = `${MONGO_CLUSTER_IMAGE_REPOSITORY}:${input.series}`;
+    const replicaNames = Object.values(services)
+      .filter((service) => templateRoleOf(service) === "replica")
+      .map((service) => service.name ?? "")
+      .filter((name) => name.length > 0)
+      .sort((a, b) => a.localeCompare(b, "en", { numeric: true }));
+    const nodes = [input.rootName, ...replicaNames]
+      .map((name) => `\${{${name}.RAILWAY_PRIVATE_DOMAIN}}:\${{${input.rootName}.MONGO_PORT}}`)
+      .join(",");
+
+    const configured = Object.entries(services).map(([key, service]) => {
+      const role = templateRoleOf(service);
+      const variables =
+        service.variables == null
+          ? undefined
+          : Object.fromEntries(
+              Object.entries(service.variables).map(([name, variable]) => [
+                name,
+                (name === "RS_SEEDS" || name === "MONGO_NODES") && variable?.defaultValue != null
+                  ? { ...variable, defaultValue: nodes }
+                  : variable,
+              ]),
+            );
+      return [
+        key,
+        {
+          ...service,
+          ...(role === "root" || role === "replica"
+            ? { source: { ...service.source, image } }
+            : {}),
+          ...(role === "root" ? { deploy: { ...service.deploy, startCommand: null } } : {}),
+          ...(variables !== undefined ? { variables } : {}),
+        },
+      ] as const;
+    });
+    return { ...input.config, services: Object.fromEntries(configured) } satisfies TemplateConfig;
+  });
+
+const failUnreadyMember = (
+  unready: ReadonlyArray<{
+    readonly id: string;
+    readonly deploymentId: string | undefined;
+    readonly status: string;
+  }>,
+) =>
+  Effect.gen(function* () {
+    const failed = unready[0]!;
+    const reason = yield* databaseFailureReason(failed.deploymentId);
+    return yield* new MongoDeployFailed({
+      serviceId: failed.id,
+      status: failed.status,
+      deploymentId: failed.deploymentId,
+      reason,
+    });
+  });
+
+/**
+ * Converts a standalone Mongo to Railway's HA replica set, as the dashboard's
+ * Convert to HA does: back the volume up, stage the `mongo-ha` template on the
+ * service, name its group, commit, wait for the commit to apply, and wait for
+ * every cluster member to deploy.
+ */
+const enableCluster = (input: {
+  /** The name the staged group takes, by which a stopped run's group is found. */
+  groupName: string;
+  projectId: string;
+  environmentId: string;
+  serviceId: string;
+  rootName: string;
+  volumeId: string;
+  volumeInstanceId: string;
+  image: string | null | undefined;
+  startCommand: string | null | undefined;
+  rootDeploymentBefore: string | undefined;
+  shape: MongoHighAvailabilityOptions;
+}) => {
+  const { environmentId, serviceId } = input;
+  return enableHighAvailability({
+    engine: "Mongo",
+    projectId: input.projectId,
+    environmentId,
+    serviceId,
+    groupName: input.groupName,
+    templateCode: MONGO_CLUSTER_TEMPLATE_CODE,
+    volumeId: input.volumeId,
+    volumeInstanceId: input.volumeInstanceId,
+    startCommand: input.startCommand,
+    rootDeploymentBefore: input.rootDeploymentBefore,
+    commitMessage: `Alchemy: convert ${input.rootName} to HA`,
+    commitStep: "committing the HA conversion",
+    pollStagedConversion: true,
+    buildConfig: (serializedConfig) =>
+      Effect.gen(function* () {
+        const series = mongoClusterSeries(input.image);
+        if (series === undefined) {
+          return yield* new MongoHighAvailabilityNotEligible({
+            serviceId,
+            reason: "image",
+            detail: `it runs ${input.image ?? "no image"}, and Railway pins a cluster to a mongo image's major.minor series.`,
+          });
+        }
+        const parsedTemplate = yield* parseTemplateJson(
+          serializedConfig,
+          (detail) => new MongoTemplateUnsupported({ code: MONGO_CLUSTER_TEMPLATE_CODE, detail }),
+        );
+        return yield* conversionConfig({
+          serviceId,
+          config: parsedTemplate,
+          rootName: input.rootName,
+          shape: input.shape,
+          major: series.major,
+          series: series.series,
+        });
+      }),
+    awaitWorkflow,
+    onBackupWorkflowFailed: ({ workflowId, error }) =>
+      new MongoWorkflowFailed({
+        ...(workflowId !== undefined ? { workflowId } : {}),
+        workflow: "backing the volume up before HA",
+        error,
+      }),
+    onForeignStaged: () => new MongoStagedChangesPending({ environmentId, serviceId }),
+    onNothingStaged: () =>
+      new MongoHighAvailabilityConversionFailed({
+        serviceId,
+        direction: "convert",
+        reason: "Railway did not stage the cluster within a minute of accepting the template",
+      }),
+    onClusterTimeout: () =>
+      new MongoHighAvailabilityConversionFailed({
+        serviceId,
+        direction: "convert",
+        reason:
+          'after 60 seconds the committed environment config holds no HAProxy member (clusterRole "edge")',
+      }),
+    readCluster: readDatabaseCluster(environmentId, serviceId).pipe(
+      Effect.map((cluster) =>
+        cluster !== undefined && cluster.proxyServiceId !== undefined ? cluster : undefined,
+      ),
+    ),
+    memberIdsOf: (cluster) => [
+      ...(cluster.proxyServiceId !== undefined ? [cluster.proxyServiceId] : []),
+      ...cluster.replicaServiceIds,
+    ],
+    onUnready: failUnreadyMember,
+    customRollback: ({
+      existingGroupIds,
+      existingServiceIds,
+      preserveVolumeIds,
+      templateGroup,
+      stagedNewServiceIds,
+      stagedNewVolumeIds,
+      stagedGroupIds,
+    }) =>
+      rollBackStagedConversion({
+        rootName: input.rootName,
+        groupName: input.groupName,
+        projectId: input.projectId,
+        environmentId,
+        serviceId,
+        templateGroup,
+        existingGroupIds,
+        existingServiceIds,
+        preserveVolumeIds,
+        stagedNewServiceIds,
+        stagedNewVolumeIds,
+        stagedGroupIds,
+      }),
+  });
+};
+
+/**
+ * Reverts an HA Mongo to standalone, as Railway's Revert to Standalone and the
+ * CLI do: stage `templateRevert`, commit, wait for the config to stop being a
+ * cluster, then delete the members' services and their detached volumes by id
+ * from a snapshot taken before the revert. The root keeps the cluster image and
+ * its data.
+ */
+const disableCluster = (input: {
+  projectId: string;
+  environmentId: string;
+  serviceId: string;
+  rootName: string;
+  cluster: ObservedCluster;
+  config: EnvironmentConfig | undefined;
+  groupName: string;
+}) => {
+  const { environmentId, serviceId, cluster } = input;
+  const memberIds = [
+    ...(cluster.proxyServiceId !== undefined ? [cluster.proxyServiceId] : []),
+    ...cluster.replicaServiceIds,
+  ];
+  const groupIds = [
+    ...new Set([
+      ...(cluster.groupId !== undefined ? [cluster.groupId] : []),
+      ...namedGroupIdsIn(input.config, input.groupName),
+    ]),
+  ];
+  return disableHighAvailability({
+    resourceType: "Mongo",
+    projectId: input.projectId,
+    environmentId,
+    serviceId,
+    templateCode: MONGO_CLUSTER_TEMPLATE_CODE,
+    memberIds,
+    clusterVolumeIds: cluster.memberVolumeIds,
+    step: "staging the HA revert",
+    commitMessage: `Alchemy: revert ${input.rootName} to standalone`,
+    commitStep: "committing the HA revert",
+    verifyStaged: {
+      onNothingStaged: () =>
+        new MongoWorkflowFailed({
+          workflow: "reverting HA",
+          error: "Railway accepted the change but staged nothing",
+        }),
+    },
+    applied: readDatabaseCluster(environmentId, serviceId).pipe(
+      Effect.map((live) => live === undefined),
+    ),
+    awaitWorkflow,
+    onForeignStaged: () => new MongoStagedChangesPending({ environmentId, serviceId }),
+    onRevertTimeout: () =>
+      new MongoHighAvailabilityConversionFailed({
+        serviceId,
+        direction: "revert",
+        reason: "three minutes after the commit, the environment config still shows the cluster",
+      }),
+    volumeLabel: () => `volume of a reverted HA member of ${input.rootName}`,
+    groupIds,
+    awaitGroupWorkflow: (workflowId) => awaitWorkflow(workflowId, "deleting the HA group"),
+  });
+};
+
+// A commit still applying, such as one an interrupted run sent, adds its cluster after
+// a delete reads the environment.
+const awaitPatchApplied = (projectId: string, environmentId: string) =>
+  Effect.suspend(() => {
+    let waited = false;
+    return readOptionalStagedChanges(projectId, environmentId).pipe(
+      Effect.repeat({
+        schedule: Schedule.max([Schedule.spaced("2 seconds"), Schedule.during("2 minutes")]),
+        while: (latest) => {
+          const applying = latest?.status === "APPLYING";
+          if (applying) waited = true;
+          return applying;
+        },
+      }),
+      Effect.map((staged) => ({ waited, staged })),
+    );
+  });
+
+const emptyGroupIds = Effect.fn(function* (
+  environmentId: string,
+  projectId: string,
+  candidateGroupIds: ReadonlyArray<string>,
+  knownConfig?: EnvironmentConfig,
+) {
+  if (candidateGroupIds.length === 0) return [] as ReadonlyArray<string>;
+  const config = knownConfig ?? (yield* readOptionalEnvironmentConfig(environmentId));
+  const occupied = new Set<string>();
+  for (const service of Object.values(config?.services ?? {})) {
+    if (service != null && service.isDeleted !== true && service.groupId != null) {
+      occupied.add(service.groupId);
+    }
+  }
+  const remaining = candidateGroupIds.filter((groupId) => !occupied.has(groupId));
+  if (remaining.length === 0 || projectId.length === 0) return remaining;
+  const services = yield* projectServices(projectId, (service) => ({
+    id: service.id,
+    deletedAt: service.deletedAt,
+    groupId: service.groupId,
+  })).pipe(Effect.catchTag("RailwayNotFound", () => Effect.succeed([])));
+  for (const service of services) {
+    if (service.deletedAt != null) continue;
+    if (service.groupId != null) occupied.add(service.groupId);
+  }
+  return remaining.filter((groupId) => !occupied.has(groupId));
+});
+
+// The staged members' services go with the discard; their volumes and any newly created
+// empty group stay in the project unless deleted explicitly.
+const rollBackStagedConversion = Effect.fn(function* (input: {
+  rootName: string;
+  groupName: string;
+  projectId: string;
+  environmentId: string;
+  serviceId: string;
+  templateGroup: ((groupId: string) => boolean) | undefined;
+  existingGroupIds?: ReadonlySet<string>;
+  existingServiceIds?: ReadonlySet<string>;
+  preserveVolumeIds?: ReadonlySet<string>;
+  stagedNewServiceIds?: ReadonlyArray<string>;
+  stagedNewVolumeIds?: ReadonlyArray<string>;
+  stagedGroupIds?: ReadonlyArray<string>;
+}) {
+  const { projectId, environmentId } = input;
+  const discard = yield* discardStagedDatabaseChanges({
+    engine: "Mongo",
+    projectId,
+    environmentId,
+    serviceId: input.serviceId,
+    groupName: input.groupName,
+    extraServiceIds: input.stagedNewServiceIds,
+    extraVolumeIds: input.stagedNewVolumeIds,
+    extraGroupIds: input.stagedGroupIds,
+    ownsGroup: input.templateGroup,
+    deleteCreatedResources: false,
+  });
+  if (discard === "applying") {
+    return;
+  }
+  const staged = typeof discard === "object" ? discard.discarded : undefined;
+  const currentConfig = yield* readOptionalEnvironmentConfig(environmentId);
+  if (currentConfig === undefined) {
+    return;
+  }
+  // Never delete a live committed cluster if Railway already accepted the commit.
+  if (observeCluster(currentConfig.services, input.serviceId) !== undefined) {
+    return;
+  }
+  const memberNames = clusterMemberNames(input.rootName);
+  const allServices =
+    input.existingServiceIds !== undefined && projectId.length > 0
+      ? yield* listLiveProjectServices(projectId)
+      : [];
+  const orphanServices =
+    input.existingServiceIds !== undefined
+      ? allServices.filter(
+          (service) =>
+            service.id !== input.serviceId &&
+            !input.existingServiceIds!.has(service.id) &&
+            (memberNames.has(service.name) ||
+              currentConfig?.services?.[service.id]?.parentServiceId === input.serviceId),
+        )
+      : [];
+  yield* Effect.forEach(
+    orphanServices,
+    (member) =>
+      deleteServiceInEnvironment({
+        serviceId: member.id,
+        environmentId,
+        projectId,
+        resourceType: "Mongo",
+        resourceName: member.name,
+      }),
+    { concurrency: 4 },
+  );
+  const orphanServiceIds = new Set(orphanServices.map((service) => service.id));
+  const preserveVolumes = input.preserveVolumeIds ?? new Set<string>();
+  const stagedVolumeSet = new Set(staged?.volumeIds ?? []);
+  const liveOrphanVolumes =
+    (orphanServiceIds.size > 0 || stagedVolumeSet.size > 0) && projectId.length > 0
+      ? (yield* listVolumeInstances(environmentId, projectId)).filter(
+          (row) =>
+            !preserveVolumes.has(row.volumeId) &&
+            ((row.serviceId != null && orphanServiceIds.has(row.serviceId)) ||
+              stagedVolumeSet.has(row.volumeId)),
+        )
+      : [];
+  const volumeIds = [
+    ...new Set([...(staged?.volumeIds ?? []), ...liveOrphanVolumes.map((row) => row.volumeId)]),
+  ].filter((volumeId) => !preserveVolumes.has(volumeId));
+  yield* Effect.forEach(
+    volumeIds,
+    (volumeId) => {
+      const live = liveOrphanVolumes.find((row) => row.volumeId === volumeId);
+      return deleteVolumeInEnvironment({
+        volumeId,
+        volumeInstanceId: live?.id ?? "",
+        environmentId,
+        projectId,
+        label: `staged HA volume ${volumeId}`,
+      });
+    },
+    { concurrency: 4 },
+  );
+  const groupsFromProject =
+    projectId.length > 0 &&
+    (input.existingGroupIds !== undefined || (staged?.groupIds.length ?? 0) > 0)
+      ? yield* projectGroups(projectId, (group) => ({
+          id: group.id,
+          name: group.name,
+        })).pipe(Effect.catchTag("RailwayNotFound", () => Effect.succeed([])))
+      : [];
+  const committedGroups = Object.entries(currentConfig?.groups ?? {})
+    .filter(([, group]) => group != null && group.isDeleted !== true)
+    .map(([id, group]) => ({ id, name: group?.name ?? null }));
+  const liveGroups = [...groupsFromProject, ...committedGroups];
+  const createdEmptyGroupIds =
+    input.stagedGroupIds !== undefined
+      ? input.stagedGroupIds
+      : input.existingGroupIds !== undefined
+        ? liveGroups
+            .filter(
+              (group) =>
+                !input.existingGroupIds!.has(group.id) &&
+                (group.name === "Mongo HA" || group.name === input.groupName),
+            )
+            .map((group) => group.id)
+        : [];
+  const candidateGroupIds = [
+    ...new Set([
+      ...(staged?.groupIds ?? []).filter((id) => !input.existingGroupIds?.has(id)),
+      ...createdEmptyGroupIds,
+    ]),
+  ];
+  if (candidateGroupIds.length === 0) return;
+  const removableGroupIds = yield* emptyGroupIds(
+    environmentId,
+    projectId,
+    candidateGroupIds,
+    orphanServices.length === 0 ? currentConfig : undefined,
+  );
+  const liveGroupIds = new Set(liveGroups.map((group) => group.id));
+  const deletableGroupIds = removableGroupIds.filter((groupId) => liveGroupIds.has(groupId));
+  yield* deleteDatabaseGroups({
+    projectId,
+    environmentId,
+    groupIds: deletableGroupIds,
+    commitMessage: "Alchemy: delete the Mongo HA group",
+    skipPresentCheck: true,
+    awaitWorkflow: (workflowId) => awaitWorkflow(workflowId, "deleting the HA group"),
+  });
 });
 
 export const MongoProvider = () =>
@@ -963,415 +1547,545 @@ export const MongoProvider = () =>
     stables: ["serviceId", "projectId", "environmentId", "volumeId"],
     nuke: { dependsOn: ["Railway.Project"] },
 
-    diff: Effect.fn(function* ({ news, output }) {
-      if (news === undefined || !isResolved(news)) return undefined;
-      if (output === undefined) return undefined;
-      const nextProject = projectIdOf(news.project);
-      const projectChanged = nextProject !== undefined && nextProject !== output.projectId;
-      const nextEnv = environmentIdOf(news.environment);
-      const environmentChanged = nextEnv !== undefined && nextEnv !== output.environmentId;
-      const regionChanged = news.region !== undefined && news.region !== output.region;
-      if (projectChanged || environmentChanged || regionChanged) {
-        return { action: "replace" as const };
-      }
-      // State written before the URIs were Redacted holds them as plain
-      // strings, password included. Re-observe so they are stored Redacted.
-      if (
-        !Redacted.isRedacted(output.connectionUri) ||
-        !Redacted.isRedacted(output.publicConnectionUri)
-      ) {
-        return { action: "update" as const };
-      }
-      return undefined;
+    diff: Effect.fn(function* ({ id, news, olds, output }) {
+      return yield* diffDatabaseCommonProps({
+        id,
+        news,
+        olds,
+        output,
+        redactedFields:
+          output === undefined ? [] : [output.connectionUri, output.publicConnectionUri],
+        resolveCluster: (resolved) => ({
+          desired: desiredClusterShape(resolved.highAvailability),
+          disable: shouldDisableHighAvailability(resolved.highAvailability, olds?.highAvailability),
+        }),
+      });
     }),
 
-    lookup: ({ projectId, environmentId, serviceId }) =>
-      // The ids find it; an empty name only stops `read` deriving a physical
-      // name, which needs a deploy's resource context. Railway answers an id
-      // it doesn't know with Not Authorized, so that is a miss too.
-      readMongoAttributes({
-        id: serviceId,
-        output: { projectId, environmentId, serviceId, name: "" },
-      }).pipe(
-        Effect.map((attrs) => (attrs === undefined ? undefined : stripUnowned(attrs))),
-        Effect.catchTag("RailwayForbidden", () => Effect.undefined),
-      ),
+    lookup: lookupDatabase(readMongoAttributes),
 
     read: readMongoAttributes,
 
-    list: Effect.fn(function* () {
-      const projects = yield* ownedProjects();
-      const rows = yield* Effect.forEach(projects, (project) =>
-        Effect.gen(function* () {
-          const services = new Map(
-            (yield* listProjectServices(project.projectId))
-              .filter((service) => matchesAlchemyPhysicalName(service.name))
-              .map((service) => [service.id, service]),
-          );
-          if (services.size === 0) return [];
-          const envIds = yield* liveEnvironments(project.projectId).pipe(
-            Stream.filter((env) => env.deletedAt == null),
-            Stream.map((env) => env.id),
-            Stream.runCollect,
-            Effect.catchTag("RailwayNotFound", () => Effect.succeed([])),
-          );
-          const items = yield* Effect.forEach(envIds, (environmentId) =>
-            Effect.gen(function* () {
-              const instances = (yield* environmentServiceInstances(
-                environmentId,
-                project.projectId,
-                (instance) => ({
-                  ...attributeInstanceFields(instance),
-                  serviceId: instance.serviceId,
-                  deletedAt: instance.deletedAt,
-                }),
-              )).filter(
-                (instance) =>
-                  instance.deletedAt == null &&
-                  services.has(instance.serviceId) &&
-                  isMongoImage(instance.source?.image),
-              );
-              if (instances.length === 0) return [];
-              const volumes = yield* listVolumeInstances(environmentId, project.projectId);
-              return instances.flatMap((instance) => {
-                const service = services.get(instance.serviceId);
-                return service === undefined
-                  ? []
-                  : [
-                      toAttrs({
-                        service,
-                        instance,
-                        projectId: project.projectId,
-                        environmentId,
-                        volume: volumes.find((row) => row.serviceId === service.id),
-                        proxy: undefined,
-                        user: DEFAULT_MONGO_USER,
-                        password: "",
-                        database: DEFAULT_MONGO_DATABASE,
-                      }),
-                    ];
-              });
-            }),
-          );
-          return items.flat();
-        }),
-      );
-      return rows.flat();
-    }),
+    list: () =>
+      listDatabase({
+        isImage: isMongoImage,
+        toAttrs: ({
+          service,
+          instance,
+          volume,
+          envConfig,
+          serviceNamesById,
+          projectId,
+          environmentId,
+        }) => {
+          const cluster = observeCluster(envConfig?.services, service.id);
+          const highAvailability =
+            cluster?.proxyServiceId !== undefined
+              ? {
+                  groupId: cluster.groupId,
+                  proxyServiceId: cluster.proxyServiceId,
+                  proxyName:
+                    serviceNamesById.get(cluster.proxyServiceId) ??
+                    clipDatabaseName(service.name, "-ha"),
+                  proxies: cluster.proxies,
+                  replicaServiceIds: [...cluster.replicaServiceIds],
+                  volumeIds: [...cluster.memberVolumeIds],
+                }
+              : undefined;
+          return toAttrs({
+            service,
+            instance,
+            imageUpdates: databaseImageUpdatesFromConfig(envConfig, service.id),
+            projectId,
+            environmentId,
+            volume,
+            backups: undefined,
+            proxy: undefined,
+            region: undefined,
+            root: {},
+            front: {},
+            highAvailability,
+          });
+        },
+      }),
 
-    reconcile: Effect.fn(function* ({ id, news, output }) {
-      const props = news ?? ({} as MongoProps);
-      const projectId = projectIdOf(props.project) ?? output?.projectId;
-      if (projectId === undefined) {
-        return yield* new MongoProjectRequired({
-          message: "Mongo requires a resolved Railway.Project",
-        });
-      }
-      const environmentId =
-        environmentIdOf(props.environment) ??
-        environmentIdOf(props.project) ??
-        output?.environmentId;
-      if (environmentId === undefined) {
-        return yield* new MongoProjectRequired({
-          message:
-            "Mongo requires a Railway environment (pass environment or a Project with environmentId)",
-        });
-      }
-      const name = yield* resolveName(id, props.name, output?.name);
-      const sourceImage = props.image ?? DEFAULT_MONGO_IMAGE;
-      const wantPublic = props.public !== false;
-      const volumeName = yield* createRailwayName(`${id}-data`);
-
-      let current: CloudService | undefined =
-        output?.serviceId !== undefined && output.serviceId.length > 0
-          ? yield* getById(output.serviceId)
+    reconcile: Effect.fn(function* ({ id, fqn, news, olds, output }) {
+      const props = news;
+      const desiredImageUpdates =
+        props.imageUpdates !== undefined
+          ? yield* validateImageUpdates(props.imageUpdates)
           : undefined;
-      if (current === undefined) {
-        current = yield* findByName(projectId, name);
-      }
+      const { projectId, environmentId, name } = yield* resolveDatabasePlacement({
+        id,
+        engine: "Mongo",
+        project: props.project,
+        environment: props.environment,
+        name: props.name,
+        output,
+        onProjectRequired: (message) => new MongoProjectRequired({ message }),
+      });
 
-      const existingVars =
-        current !== undefined ? yield* listVariableMap(projectId, environmentId, current.id) : {};
-      const user = existingVars.MONGO_INITDB_ROOT_USERNAME ?? props.user ?? DEFAULT_MONGO_USER;
-      const database =
-        existingVars.MONGO_INITDB_DATABASE ?? props.database ?? DEFAULT_MONGO_DATABASE;
-      const password =
-        existingVars.MONGO_INITDB_ROOT_PASSWORD ??
-        (props.password !== undefined ? unwrapSecret(props.password) : undefined) ??
-        (yield* generatePassword);
-      const variables = desiredVariables({ user, password, database });
-
-      const existed = current !== undefined;
-
-      if (current === undefined) {
-        const created = yield* serviceCreate({
-          input: {
+      const {
+        service,
+        instance: existingInstance,
+        created,
+      } = yield* reconcileDatabaseCreate({
+        id,
+        fqn,
+        resourceType: "Railway.Mongo",
+        projectId,
+        environmentId,
+        name,
+        propsName: props.name,
+        output,
+        onTemplateMismatch: (candidate) =>
+          new MongoTemplateMismatch({ serviceId: candidate.id, resourceName: candidate.name }),
+        beforeExisting: (existing) =>
+          props.volumeSizeMB === undefined
+            ? Effect.void
+            : Effect.gen(function* () {
+                const existingCluster = yield* readDatabaseCluster(environmentId, existing.id);
+                const existingVolumes = yield* dataNodeVolumes({
+                  environmentId,
+                  projectId,
+                  serviceIds: [existing.id, ...(existingCluster?.replicaServiceIds ?? [])],
+                });
+                yield* refuseDatabaseVolumeShrink({
+                  serviceId: existing.id,
+                  volumes: existingVolumes,
+                  desiredMB: props.volumeSizeMB!,
+                  onShrink: (info) => new MongoVolumeSizeCannotShrink(info),
+                });
+              }),
+        deployTemplate: () =>
+          deployStandaloneDatabaseTemplate({
+            resourceType: "Mongo",
+            templateCode: MONGO_TEMPLATE_CODE,
             projectId,
             environmentId,
             name,
-            source: { image: sourceImage },
-            variables: Redacted.make(variables),
-          },
-        }).pipe(Effect.catchTag("RailwayValidationError", () => Effect.undefined));
-        current = created ?? (yield* findByName(projectId, name));
-      }
-
-      if (current === undefined || isGoneService(current)) {
-        return yield* new MongoNotCreated({ resourceName: name, projectId });
-      }
-
-      if (current.name !== name) {
-        current = yield* serviceUpdate({ id: current.id, input: { name } });
-      }
-
-      // Railway doesn't fan an existing service out to other environments: a
-      // database another environment created has no instance in this one.
-      const added = existed && (yield* getInstance(environmentId, current.id)) === undefined;
-      if (added) yield* addServiceInstance(environmentId, current.id, sourceImage);
-      let instance = added
-        ? yield* waitForAddedInstance(environmentId, current.id)
-        : yield* waitForInstance(environmentId, current.id);
-      let needsDeploy = false;
-
-      const observedImage = instance?.source?.image ?? undefined;
-      const imageChanged = sourceImage !== undefined && !sameImage(observedImage, sourceImage);
-      const observedRegion = instance?.region ?? undefined;
-      const regionChanged = props.region !== undefined && props.region !== observedRegion;
-      const sleepOn = instance?.sleepApplication !== false;
-      const startChanged =
-        normalizeStart(instance?.startCommand) !== normalizeStart(MONGO_START_COMMAND);
-      if (imageChanged || regionChanged || sleepOn || startChanged) {
-        yield* withEnvironmentConfigLock(
-          environmentId,
-          serviceInstanceUpdate({
-            environmentId,
-            serviceId: current.id,
-            input: {
-              ...(imageChanged ? { source: { image: sourceImage } } : {}),
-              ...(regionChanged ? { region: props.region } : {}),
-              ...(sleepOn ? { sleepApplication: false } : {}),
-              ...(startChanged ? { startCommand: MONGO_START_COMMAND } : {}),
-            },
+            region: props.region,
+            requireSingleService: true,
+            requireTemplateLink: "exact",
+            customizeRoot: (root) => ({
+              ...root,
+              source: { ...root.source, image: MONGO_CLUSTER_IMAGE },
+              deploy: { ...root.deploy, startCommand: null },
+            }),
+            onUnsupported: (detail) =>
+              new MongoTemplateUnsupported({ code: MONGO_TEMPLATE_CODE, detail }),
+            awaitWorkflow: (workflowId) =>
+              awaitWorkflow(workflowId, "deploying the mongo template"),
           }),
-        );
-        needsDeploy = true;
-        instance = (yield* getInstance(environmentId, current.id)) ?? instance;
-      }
+        onNotCreated: () => new MongoNotCreated({ resourceName: name, projectId }),
+      });
+      const serviceId = service.id;
 
-      const envChanged = yield* syncEnv({
+      // Sync region.
+      let instance = created
+        ? yield* waitForDeployed(environmentId, serviceId)
+        : (existingInstance ?? (yield* waitForDatabaseInstance(environmentId, serviceId)));
+      let volume = yield* waitForDatabaseVolume({
+        environmentId,
+        projectId,
+        serviceId,
+        times: 30,
+        interval: "3 seconds",
+        onNotCreated: () => new MongoVolumeNotCreated({ serviceId }),
+      });
+      const moved = yield* syncDatabaseVolumeMove({
+        resource: "Railway.Mongo",
         projectId,
         environmentId,
-        serviceId: current.id,
-        desired: variables,
-      });
-      if (envChanged) needsDeploy = true;
-
-      let volume: CloudInstance | undefined =
-        output?.volumeInstanceId !== undefined && output.volumeInstanceId.length > 0
-          ? yield* getVolumeByInstanceId(output.volumeInstanceId)
-          : undefined;
-      if (volume === undefined && output?.volumeId !== undefined) {
-        volume = yield* findVolume(
-          environmentId,
-          projectId,
-          (row) => row.volumeId === output.volumeId,
-        );
-      }
-      if (volume === undefined) {
-        // An earlier, interrupted run's volume can be listed only a while after
-        // it was created: when the service already had its instance here, wait
-        // for it rather than create a second one.
-        const mayBeUnlisted = existed && !added;
-        volume = yield* findVolume(
-          environmentId,
-          projectId,
-          (row) => (row.serviceId ?? undefined) === current!.id || row.volume.name === volumeName,
-        ).pipe(
-          Effect.repeat({
-            until: (found) => found !== undefined || !mayBeUnlisted,
-            times: 6,
-            schedule: Schedule.spaced("5 seconds"),
-          }),
-        );
-      }
-      if (volume === undefined) {
-        const created = yield* volumeCreate({
-          input: {
-            projectId,
-            environmentId,
-            mountPath: MONGO_MOUNT_PATH,
-            serviceId: current.id,
-            ...(props.region !== undefined ? { region: props.region } : {}),
-          },
-        });
-        if (created.name !== volumeName) {
-          yield* stampVolumeName(created.id, volumeName);
-        }
-        volume = yield* waitForVolume(environmentId, projectId, created.id);
-      }
-      if (volume === undefined || isGoneVolume(volume)) {
-        return yield* new MongoVolumeNotCreated({
-          resourceName: volumeName,
-          serviceId: current.id,
-        });
-      }
-      if (volume.volume.name !== volumeName) {
-        yield* stampVolumeName(volume.volumeId, volumeName);
-      }
-      const observedMount = volume.mountPath;
-      const observedServiceId = volume.serviceId ?? undefined;
-      const mountChanged = observedMount !== MONGO_MOUNT_PATH;
-      const attached = observedServiceId === current.id;
-      if (mountChanged || !attached) {
-        yield* volumeInstanceUpdate({
-          volumeId: volume.volumeId,
-          environmentId,
-          input: {
-            ...(mountChanged ? { mountPath: MONGO_MOUNT_PATH } : {}),
-            ...(!attached ? { serviceId: current.id } : {}),
-          },
-        });
-        volume = (yield* waitForVolume(environmentId, projectId, volume.volumeId)) ?? volume;
-        needsDeploy = true;
-      }
-
-      let proxy = yield* findProxy(environmentId, current.id, MONGO_PORT);
-      if (wantPublic && proxy === undefined) {
-        const created = yield* tcpProxyCreate({
-          input: { applicationPort: MONGO_PORT, environmentId, serviceId: current.id },
-        }).pipe(Effect.catchTag("RailwayValidationError", () => Effect.undefined));
-        proxy =
-          created !== undefined && !isGoneProxy(created)
-            ? created
-            : yield* findProxy(environmentId, current.id, MONGO_PORT);
-      }
-      if (!wantPublic && proxy !== undefined) {
-        yield* deleteProxy(proxy.id);
-        proxy = undefined;
-      }
-
-      if (needsDeploy || instance?.latestDeployment == null) {
-        yield* serviceInstanceDeployV2({ environmentId, serviceId: current.id }).pipe(
-          Effect.catchTag("RailwayValidationError", () => Effect.void),
-        );
-      }
-
-      instance = (yield* waitForDeployment(environmentId, current.id)) ?? instance;
-      let finalStatus = instance?.latestDeployment?.status;
-      // A deployment can wedge in DEPLOYING and never reach SUCCESS — the
-      // container may serve, but Railway keeps its per-environment operation
-      // lock and the TCP proxy's routing is not committed. Converge: cancel
-      // the wedged deployment, redeploy once, and insist on SUCCESS.
-      if (!deployFailed(finalStatus) && !deployReady(finalStatus)) {
-        const wedged = instance?.latestDeployment?.id;
-        if (wedged != null && wedged.length > 0) {
-          yield* deploymentCancel({ id: wedged }).pipe(
-            Effect.catchTag("RailwayNotFound", () => Effect.void),
-          );
-        }
-        yield* serviceInstanceDeployV2({ environmentId, serviceId: current.id }).pipe(
-          Effect.catchTag("RailwayValidationError", () => Effect.void),
-        );
-        instance = (yield* waitForDeployment(environmentId, current.id)) ?? instance;
-        finalStatus = instance?.latestDeployment?.status;
-      }
-      if (deployFailed(finalStatus) || !deployReady(finalStatus)) {
-        return yield* new MongoDeployFailed({
-          serviceId: current.id,
-          status: finalStatus ?? "failed",
-          deploymentId: instance?.latestDeployment?.id,
-        });
-      }
-
-      return toAttrs({
-        service: current,
-        instance,
+        serviceId,
+        region: props.region,
+        legacy: instance?.region,
         volume,
+        onMoveFailed: (failure) => new MongoRegionMoveFailed(failure),
+      });
+      volume = moved.volume;
+      instance = moved.instance ?? instance;
+
+      // HA convert and revert.
+      const wantCluster = desiredClusterShape(props.highAvailability);
+      let serviceMutated = moved.patched && !moved.moved;
+      let clusterConfig: EnvironmentConfig | undefined =
+        moved.config ?? (yield* readOptionalEnvironmentConfig(environmentId));
+      const cluster = observeCluster(clusterConfig?.services, serviceId);
+      if (wantCluster !== undefined && cluster === undefined) {
+        const rootDeploymentBefore = instance?.latestDeployment?.id;
+        const groupName = yield* clusterGroupName(id);
+        yield* enableCluster({
+          groupName,
+          projectId,
+          environmentId,
+          serviceId,
+          rootName: service.name,
+          volumeId: volume.volumeId,
+          volumeInstanceId: volume.id,
+          image: instance?.source?.image,
+          startCommand: instance?.startCommand,
+          rootDeploymentBefore,
+          shape: wantCluster,
+        });
+        serviceMutated = true;
+        clusterConfig = undefined;
+      } else if (wantCluster !== undefined && cluster !== undefined) {
+        if (
+          wantCluster.replicas !== undefined &&
+          cluster.replicaServiceIds.length !== wantCluster.replicas
+        ) {
+          return yield* new MongoHighAvailabilityReplicasImmutable({
+            serviceId,
+            observed: cluster.replicaServiceIds.length,
+            desired: wantCluster.replicas,
+          });
+        }
+        if (wantCluster.proxies !== undefined) {
+          if (cluster.proxyServiceId === undefined) {
+            return yield* new MongoHighAvailabilityNotEligible({
+              serviceId,
+              reason: "proxies",
+              detail: "the cluster has no HAProxy service to scale",
+            });
+          }
+          if (cluster.proxies !== wantCluster.proxies) {
+            const proxyServiceId = cluster.proxyServiceId;
+            const proxies = wantCluster.proxies;
+            yield* scaleClusterProxies({
+              engine: "Mongo",
+              environmentId,
+              serviceId,
+              proxyServiceId,
+              proxyRegions: cluster.proxyRegions,
+              proxies,
+              step: `scale HAProxy to ${proxies}`,
+              commitMessage: `Alchemy: scale HAProxy to ${proxies}`,
+              applied: readDatabaseCluster(environmentId, serviceId).pipe(
+                Effect.map((live) => live?.proxies === proxies),
+              ),
+              awaitWorkflow,
+              onNoRegion: () =>
+                new MongoHighAvailabilityNotEligible({
+                  serviceId,
+                  reason: "proxies",
+                  detail: `HAProxy service ${proxyServiceId} has no region to scale in`,
+                }),
+              onForeignStaged: () => new MongoStagedChangesPending({ environmentId, serviceId }),
+              onTimeout: () =>
+                new MongoWorkflowFailed({
+                  workflow: `scale HAProxy to ${proxies}`,
+                  error:
+                    "Railway committed the change, but the environment does not show it applied",
+                }),
+            });
+            serviceMutated = true;
+            clusterConfig = undefined;
+          }
+        }
+        // A retry after a failed conversion finds the cluster committed, and its
+        // members may still be deploying.
+        if (output?.highAvailability === undefined) {
+          const unready = yield* waitForCluster({
+            environmentId,
+            rootId: serviceId,
+            rootDeploymentBefore: undefined,
+            memberIds: [
+              ...(cluster.proxyServiceId !== undefined ? [cluster.proxyServiceId] : []),
+              ...cluster.replicaServiceIds,
+            ],
+          });
+          if (unready.length > 0) return yield* failUnreadyMember(unready);
+        }
+      } else if (
+        wantCluster === undefined &&
+        cluster !== undefined &&
+        shouldDisableHighAvailability(props.highAvailability, olds?.highAvailability)
+      ) {
+        const before = (yield* getDatabaseInstance(environmentId, serviceId))?.latestDeployment?.id;
+        const groupName = yield* clusterGroupName(id);
+        yield* disableCluster({
+          projectId,
+          environmentId,
+          serviceId,
+          rootName: service.name,
+          cluster,
+          config: clusterConfig,
+          groupName,
+        });
+        yield* requireRedeployed(environmentId, serviceId, before);
+        serviceMutated = true;
+        clusterConfig = undefined;
+      } else if (
+        wantCluster === undefined &&
+        cluster === undefined &&
+        shouldDisableHighAvailability(props.highAvailability, olds?.highAvailability) &&
+        output?.highAvailability !== undefined
+      ) {
+        const groupName = yield* clusterGroupName(id);
+        yield* cleanupRecordedHighAvailability({
+          resourceType: "Mongo",
+          projectId,
+          environmentId,
+          recorded: output.highAvailability,
+          config: clusterConfig,
+          groupName,
+          volumeLabel: () => `volume of a reverted HA member of ${service.name}`,
+          awaitGroupWorkflow: (workflowId) => awaitWorkflow(workflowId, "deleting the HA group"),
+        });
+        serviceMutated = true;
+        clusterConfig = yield* readOptionalEnvironmentConfig(environmentId);
+      }
+      const { resolved: resolvedCluster, config: finalConfig } =
+        wantCluster === undefined && cluster === undefined
+          ? { resolved: undefined, config: clusterConfig }
+          : yield* observeDatabaseCluster(environmentId, serviceId, clusterConfig);
+
+      // Extras: backups and volume size on every data node, then password rotation.
+      const frontId = resolvedCluster?.proxyServiceId ?? serviceId;
+      const dataNodeIds = [serviceId, ...(resolvedCluster?.replicaServiceIds ?? [])];
+      const backups = props.backups ?? (olds?.backups !== undefined ? [] : undefined);
+      const dataVolumes =
+        backups !== undefined || props.volumeSizeMB !== undefined
+          ? resolvedCluster === undefined
+            ? [volume]
+            : yield* dataNodeVolumes({ environmentId, projectId, serviceIds: dataNodeIds })
+          : [];
+      if (backups !== undefined) {
+        yield* syncDatabaseBackups(
+          dataVolumes.map((row) => row.id),
+          backups,
+        );
+      }
+      if (props.volumeSizeMB !== undefined) {
+        const step = `grow the Mongo volumes to ${props.volumeSizeMB} MB`;
+        const volumeGrew = yield* syncDatabaseVolumeSize({
+          engine: "Mongo",
+          environmentId,
+          serviceId,
+          volumes: dataVolumes,
+          desiredMB: props.volumeSizeMB,
+          step,
+          commitMessage: `Alchemy: ${step}`,
+          awaitWorkflow,
+          onShrink: (info) => new MongoVolumeSizeCannotShrink(info),
+          onForeignStaged: () => new MongoStagedChangesPending({ environmentId, serviceId }),
+          onPending: ({ volumeId, observedMB, desiredMB }) =>
+            new MongoWorkflowFailed({
+              workflow: `growing Mongo volume ${volumeId} to ${desiredMB} MB`,
+              error: `volume is still ${observedMB} MB after 2 minutes`,
+            }),
+        });
+        if (volumeGrew) {
+          serviceMutated = true;
+          if (volume.id.length > 0) {
+            volume = (yield* getVolumeByInstanceId(volume.id)) ?? volume;
+          }
+        }
+      }
+      const passwordRotated = yield* rotateDatabasePassword({
+        databaseType: "mongo",
+        projectId,
+        environmentId,
+        serviceId,
+        frontServiceId: frontId,
+        passwordRotation: props.passwordRotation,
+        previousPasswordRotation: olds?.passwordRotation,
+        hasOlds: !created && olds !== undefined,
+        recordedConnectionUri: output?.connectionUri,
+        extractLivePassword: (rootVars) =>
+          rootVars.MONGOPASSWORD ?? rootVars.MONGO_INITDB_ROOT_PASSWORD,
+        onDeployFailed: ({ serviceId: failedId, status, deploymentId, reason }) =>
+          new MongoDeployFailed({
+            serviceId: failedId,
+            status: status ?? "none",
+            deploymentId,
+            reason,
+          }),
+      });
+      if (passwordRotated) serviceMutated = true;
+
+      // Public TCP proxy, on HAProxy when HA is on: Railway moves it there on convert.
+      const proxy = yield* syncDatabasePublicProxy({
+        environmentId,
+        serviceId: frontId,
+        applicationPort: MONGO_PORT,
+        wantPublic: props.public === true,
+        ownedId: ownedProxyId(olds, output),
+        priorServiceId: output?.frontServiceId ?? output?.serviceId,
+      });
+
+      const settledConfig = yield* syncDatabaseImageUpdates({
+        projectId,
+        environmentId,
+        serviceId,
+        desired: desiredImageUpdates,
+        knownConfig: finalConfig,
+      });
+
+      // Outputs from the template's variables.
+      const root = yield* readDatabaseVariables(projectId, environmentId, serviceId);
+      const latestInstance =
+        serviceMutated || instance === undefined
+          ? ((yield* getDatabaseInstance(environmentId, serviceId)) ?? instance)
+          : instance;
+      const resolvedRegion =
+        props.region !== undefined && !moved.patched && !moved.moved
+          ? moved.region
+          : (yield* readServicePlacement({
+              environmentId,
+              projectId,
+              serviceId,
+              legacy: latestInstance?.region,
+              config: settledConfig,
+            })).region;
+      const front =
+        frontId === serviceId
+          ? root
+          : yield* readDatabaseVariables(projectId, environmentId, frontId);
+      const observedBackupSchedules =
+        volume.id.length > 0 ? yield* observedDatabaseBackups(volume.id) : undefined;
+      return toAttrs({
+        service,
+        instance: latestInstance,
+        imageUpdates: databaseImageUpdatesFromConfig(settledConfig, serviceId),
+        volume,
+        backups: observedBackupSchedules,
         proxy,
         projectId,
         environmentId,
-        user,
-        password,
-        database,
+        region: resolvedRegion,
+        root,
+        front,
+        highAvailability: resolvedCluster,
       });
     }),
 
-    delete: Effect.fn(function* ({ output }) {
-      const serviceId = output.serviceId;
-      const environmentId = output.environmentId;
-      // Cancel a still-running deployment first: it holds Railway's
-      // per-environment operation lock ("Cannot delete TCP proxy: an
-      // operation is already in progress") and can stall the service
-      // teardown indefinitely. A finished deployment makes this a no-op.
-      if (environmentId.length > 0 && serviceId.length > 0) {
-        const instance = yield* getInstance(environmentId, serviceId);
-        const latest = instance?.latestDeployment;
-        if (
-          latest?.id != null &&
-          latest.id.length > 0 &&
-          !deployReady(latest.status) &&
-          !deployFailed(latest.status)
-        ) {
-          yield* deploymentCancel({ id: latest.id }).pipe(
-            Effect.catchTag("RailwayNotFound", () => Effect.void),
-          );
-        }
-      }
-      // Delete the SERVICE next — its teardown cascades onto the proxies.
-      // Another environment may share it (see addServiceInstance), so delete
-      // only this environment's instance; Railway drops the service with its
-      // last instance.
-      const scoped = environmentId.length > 0;
-      if (serviceId.length > 0) {
-        yield* serviceDelete(serviceId, scoped ? environmentId : undefined).pipe(
-          Effect.catchTag("RailwayNotFound", () => Effect.void),
-        );
-        yield* waitUntilDeleted(
-          "Service",
-          serviceId,
-          scoped
-            ? getInstance(environmentId, serviceId).pipe(
-                Effect.map((instance) => instance === undefined),
-              )
-            : getById(serviceId).pipe(Effect.map((service) => service === undefined)),
-        );
-      }
-      // The volume is shared too: delete it only once no environment uses it.
-      const shared =
-        scoped &&
-        serviceId.length > 0 &&
-        (yield* sharedWithOtherEnvironments(serviceId, environmentId));
-      // Proxies usually disappear with the service; wait for the cascade
-      // instead of fighting the teardown's lock, then force-delete any
-      // survivor (which no-ops on NotFound).
-      if (environmentId.length > 0 && serviceId.length > 0) {
-        const leftover = yield* listProxies(environmentId, serviceId).pipe(
-          Effect.repeat({
-            schedule: Schedule.spaced("3 seconds"),
-            until: (rows) => rows.length === 0,
-            times: 10,
+    delete: Effect.fn(function* ({ id, output }) {
+      const { serviceId, environmentId, projectId } = output;
+      const volume =
+        !output.volumeId || !output.volumeInstanceId
+          ? yield* findDatabaseVolume({
+              environmentId,
+              projectId,
+              serviceId,
+              volumeInstanceId: output.volumeInstanceId,
+            })
+          : undefined;
+      const volumeId = output.volumeId || volume?.volumeId || "";
+      const volumeInstanceId = output.volumeInstanceId || volume?.id || "";
+      const recordedMemberIds =
+        output.highAvailability === undefined
+          ? []
+          : [output.highAvailability.proxyServiceId, ...output.highAvailability.replicaServiceIds];
+      let environmentMissing = false;
+      let inspectedCluster:
+        | {
+            readonly memberIds: ReadonlyArray<string>;
+            readonly mountedVolumeIds: ReadonlyArray<string>;
+            readonly groupIds: ReadonlyArray<string>;
+          }
+        | undefined;
+      yield* deleteDatabaseLifecycle({
+        id,
+        resourceType: "Mongo",
+        resourceName: output.name,
+        projectId,
+        environmentId,
+        serviceId,
+        frontServiceId: output.frontServiceId,
+        tcpProxyId: output.tcpProxyId,
+        rootVolume: { volumeId, volumeInstanceId },
+        recordedMemberIds,
+        recordedVolumeIds: output.highAvailability?.volumeIds ?? [],
+        recordedGroupId: output.highAvailability?.groupId,
+        memberVolumeLabel: (candidate, row) =>
+          row !== undefined ? `volume of ${row.volume.name}` : `staged HA volume ${candidate}`,
+        awaitGroupWorkflow: (workflowId) => awaitWorkflow(workflowId, "deleting the HA group"),
+        inspectCluster: (groupName) =>
+          Effect.gen(function* () {
+            const existing = yield* readOptionalEnvironmentConfig(environmentId);
+            if (existing === undefined) {
+              environmentMissing = true;
+              return { memberIds: [], mountedVolumeIds: [], groupIds: [] };
+            }
+            const cluster = observeCluster(existing.services, serviceId);
+            const leftGroups = namedGroupIdsIn(existing, groupName);
+            const inspected = {
+              memberIds: [
+                ...(cluster?.proxyServiceId !== undefined ? [cluster.proxyServiceId] : []),
+                ...(cluster?.replicaServiceIds ?? []),
+              ],
+              mountedVolumeIds: cluster?.memberVolumeIds ?? [],
+              groupIds: [
+                ...(cluster?.groupId !== undefined ? [cluster.groupId] : []),
+                ...leftGroups,
+              ],
+            };
+            inspectedCluster = inspected;
+            return inspected;
           }),
-        );
-        yield* Effect.forEach(leftover, (proxy) => deleteProxy(proxy.id), { concurrency: 4 });
-        yield* waitUntilDeleted(
-          "TcpProxy",
-          serviceId,
-          listProxies(environmentId, serviceId).pipe(Effect.map((proxies) => proxies.length === 0)),
-        );
-      } else if (output.tcpProxyId !== undefined && output.tcpProxyId.length > 0) {
-        yield* deleteProxy(output.tcpProxyId);
-      }
-      if (output.volumeId.length > 0 && !shared) {
-        yield* volumeDelete({ volumeId: output.volumeId }).pipe(
-          Effect.catchTag("RailwayNotFound", () => Effect.void),
-        );
-        const check =
-          output.volumeInstanceId.length > 0
-            ? getVolumeByInstanceId(output.volumeInstanceId).pipe(
-                Effect.map((instance) => instance === undefined),
-              )
-            : Effect.succeed(true);
-        yield* waitUntilDeleted("Volume", output.volumeId, check);
-      }
+        discardStaged: (groupName) =>
+          Effect.gen(function* () {
+            if (environmentMissing) return undefined;
+            const { waited, staged: latestStaged } = yield* awaitPatchApplied(
+              projectId,
+              environmentId,
+            );
+            if (latestStaged === undefined) return undefined;
+            const discard = yield* discardStagedDatabaseChanges({
+              engine: "Mongo",
+              projectId,
+              environmentId,
+              serviceId,
+              groupName,
+              extraServiceIds: [
+                ...new Set([...recordedMemberIds, ...(inspectedCluster?.memberIds ?? [])]),
+              ],
+              extraVolumeIds: [
+                ...new Set(
+                  [
+                    volumeId,
+                    ...(output.highAvailability?.volumeIds ?? []),
+                    ...(inspectedCluster?.mountedVolumeIds ?? []),
+                  ].filter(Boolean),
+                ),
+              ],
+              extraGroupIds: [
+                ...new Set(
+                  [
+                    ...(output.highAvailability?.groupId !== undefined
+                      ? [output.highAvailability.groupId]
+                      : []),
+                    ...(inspectedCluster?.groupIds ?? []),
+                  ].filter(Boolean),
+                ),
+              ],
+              deleteCreatedResources: false,
+              initialStaged: latestStaged,
+            });
+            const staged = typeof discard === "object" ? discard.discarded : undefined;
+            if (!waited && staged === undefined) return undefined;
+            const afterConfig = waited
+              ? yield* readOptionalEnvironmentConfig(environmentId)
+              : undefined;
+            const cluster = waited ? observeCluster(afterConfig?.services, serviceId) : undefined;
+            const leftGroups = waited ? namedGroupIdsIn(afterConfig, groupName) : [];
+            return {
+              memberIds: [
+                ...(cluster?.proxyServiceId !== undefined ? [cluster.proxyServiceId] : []),
+                ...(cluster?.replicaServiceIds ?? []),
+                ...(staged?.serviceIds ?? []),
+              ],
+              mountedVolumeIds: cluster?.memberVolumeIds ?? [],
+              detachedVolumeIds: staged?.volumeIds ?? [],
+              groupIds: [
+                ...(cluster?.groupId !== undefined ? [cluster.groupId] : []),
+                ...(staged?.createdGroupIds ?? []),
+                ...leftGroups,
+              ],
+            };
+          }),
+      });
     }),
   });

@@ -21,11 +21,6 @@ export interface DatabaseProps {
    * @default the workspace's default region
    */
   region?: string;
-  /**
-   * Postgres image.
-   * @default "ghcr.io/railwayapp-templates/postgres-ssl:16"
-   */
-  image?: string;
 }
 
 /**
@@ -77,7 +72,6 @@ export const Database = (id: string, props: DatabaseProps = {}) =>
         project,
         environment: props.environment,
         region: props.region,
-        image: props.image,
         public: false,
       });
       return {

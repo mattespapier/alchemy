@@ -71,7 +71,7 @@ export const deployFailed = (status: string | undefined) =>
 
 export const deployAwaitingApproval = (status: string | undefined) => status === "NEEDS_APPROVAL";
 
-const asVariableMap = (variables: unknown): Record<string, string> => {
+export const asVariableMap = (variables: unknown): Record<string, string> => {
   // distilled marks the variables map sensitive, so it arrives as Redacted.
   const value = Redacted.isRedacted(variables) ? Redacted.value(variables) : variables;
   if (value === null || typeof value !== "object" || Array.isArray(value)) {

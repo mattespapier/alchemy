@@ -12,6 +12,7 @@ export { Site };
 export const Db = Railway.MySQL("Db", {
   project: Site,
   environment: Partition,
+  public: true,
 });
 
 /**

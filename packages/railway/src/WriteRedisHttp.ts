@@ -4,7 +4,17 @@ import { makeWriteRedisClient } from "./RedisHttp.ts";
 import { WriteRedis } from "./WriteRedis.ts";
 
 /**
- * HTTP implementation of {@link WriteRedis}.
+ * Implementation of {@link WriteRedis} over the RESP protocol on TCP to the
+ * Redis service's private address (no HTTP is involved).
+ *
+ * ### Provide the layer
+ * **Example:** On a Function or Service
+ * ```typescript
+ * Effect.gen(function* () {
+ *   const cache = yield* Railway.WriteRedis(Cache);
+ *   yield* cache.set("marker", "hello");
+ * }).pipe(Effect.provide(Railway.WriteRedisHttp))
+ * ```
  *
  * @layer
  * @product Redis

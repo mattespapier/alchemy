@@ -113,28 +113,7 @@ const readRecentEnvironmentPatches = Query.fn((environmentId: string) =>
   ),
 );
 
-/**
- * Add an existing service's instance to an environment. Railway doesn't fan an
- * existing service out to other environments, so a database another
- * environment created can have no instance here; this adds one, as Railway's
- * own IaC does.
- */
-export const addServiceInstance = (environmentId: string, serviceId: string, image: string) =>
-  withEnvironmentConfigLock(
-    environmentId,
-    environmentPatchCommit({
-      environmentId,
-      commitMessage: "Add service instance",
-      patch: { services: { [serviceId]: { source: { image } } } },
-    }),
-  );
-
-/**
- * Whether an environment other than `environmentId` holds an instance of the
- * service. A database {@link addServiceInstance} shared with another
- * environment keeps its volume when this environment's copy is deleted.
- */
-export const sharedWithOtherEnvironments = (serviceId: string, environmentId: string) =>
+const sharedWithOtherEnvironments = (serviceId: string, environmentId: string) =>
   collect(
     Railway.service({ id: serviceId })
       .serviceInstances({ first: 50 })

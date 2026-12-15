@@ -290,7 +290,7 @@ export class TcpProxyPortManaged extends Data.TaggedError("Railway.TcpProxyPortM
   proxyId: string;
 }> {
   override get message(): string {
-    return `Port ${this.applicationPort} of service ${this.serviceId} already has a TCP proxy (${this.proxyId}) that this TcpProxy did not create. A Postgres, MySQL or Mongo with \`public: true\` manages its own proxy: use its public endpoint, or set \`public: false\` before adding a TcpProxy.`;
+    return `Port ${this.applicationPort} of service ${this.serviceId} already has a TCP proxy (${this.proxyId}) that this TcpProxy did not create. A Postgres, MySQL, Mongo, or Redis with \`public: true\` manages its own proxy: use its public endpoint, or leave \`public\` unset before adding a TcpProxy.`;
   }
 }
 

@@ -6,8 +6,9 @@ import { OwnedBySomeoneElse } from "alchemy/AdoptPolicy";
 import * as Effect from "effect/Effect";
 import { MinimumLogLevel } from "effect/References";
 import * as Schedule from "effect/Schedule";
+import { expectSettled } from "./expectSettled.ts";
 import { makeRailwayPartitionTest } from "./railwayTest.ts";
-import { deleteServiceAndWait } from "./serviceQueries.ts";
+import { deleteServiceAndWait, waitUntilGone as waitUntilServiceGone } from "./serviceQueries.ts";
 import { suiteProject } from "./suiteProject.ts";
 
 const {
@@ -476,5 +477,73 @@ inPartition(
       "live",
     ],
     timeout: 120_000,
+  },
+);
+
+// A database with `public` unset owns no proxy, so its reconcile and read must leave this one alone.
+const sharedPortProgram = (name?: string) =>
+  Effect.gen(function* () {
+    const { project, environment } = yield* sharedPartition;
+    const postgres = yield* Railway.Postgres("SharedPg", {
+      project,
+      environment,
+      ...(name !== undefined ? { name } : {}),
+    });
+    const postgresProxy = yield* Railway.TcpProxy("SharedPgProxy", {
+      postgres,
+      environment,
+      applicationPort: Railway.POSTGRES_PORT,
+    });
+    return { postgres, postgresProxy };
+  });
+
+interface SharedPort {
+  postgres: Railway.Postgres["Attributes"];
+  postgresProxy: Railway.TcpProxy["Attributes"];
+}
+
+const sharedPortExposure = (out: SharedPort) =>
+  listLive(out.postgres.environmentId, out.postgres.serviceId).pipe(
+    Effect.map((live) => ({
+      tcpProxyId: out.postgres.tcpProxyId,
+      live: live.map((proxy) => proxy.id),
+    })),
+  );
+
+const expectedExposure = (out: SharedPort) => ({
+  tcpProxyId: undefined,
+  live: [out.postgresProxy.id],
+});
+
+inPartition(
+  "a database without public keeps a separate tcp proxy on its port across redeploys",
+  (stack) =>
+    Effect.gen(function* () {
+      yield* stack.destroy();
+
+      const created = yield* stack.deploy(sharedPortProgram());
+      expect(yield* sharedPortExposure(created)).toEqual(expectedExposure(created));
+
+      // A rename runs the database's reconcile.
+      const renamed =
+        created.postgres.name.slice(0, -1) + (created.postgres.name.endsWith("z") ? "y" : "z");
+      const updated = yield* stack.deploy(sharedPortProgram(renamed));
+      expect(updated.postgres.name).toEqual(renamed);
+      expect(updated.postgresProxy.id).toEqual(created.postgresProxy.id);
+      expect(yield* sharedPortExposure(updated)).toEqual(expectedExposure(created));
+      yield* expectSettled(stack, sharedPortProgram(renamed));
+
+      yield* stack.destroy();
+      expect(yield* waitUntilServiceGone(created.postgres.serviceId)).toEqual("gone");
+    }).pipe(Effect.ensuring(stack.destroy().pipe(Effect.ignore)), logLevel),
+  {
+    tags: [
+      "provider:railway",
+      "provider:railway:projectenvironment",
+      "provider:railway:postgres",
+      "provider:railway:tcpproxy",
+      "live",
+    ],
+    timeout: 240_000,
   },
 );

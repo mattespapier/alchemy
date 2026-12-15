@@ -1,32 +1,39 @@
 ---
 title: Mongo
-description: Official MongoDB in a Project. Bind Railway.ConnectMongo and ping with the MongoDB driver.
+description: Railway's MongoDB template in a Project. Bind Railway.ConnectMongo and ping with the MongoDB driver.
 ---
 
-A [`Railway.Mongo`](/providers/railway/mongo) is MongoDB as a Service:
-the official `mongo` image, a Volume at `/data/db`, `MONGO_*` /
-`MONGO_URL` variables, IPv6 bind for the private network, and an
-optional TCP proxy for the public URL. The IaC helper is
-`Railway.mongo`.
+A [`Railway.Mongo`](/providers/railway/mongo) is Railway's own MongoDB
+template, deployed as `railway add --database mongo` deploys it. Railway
+owns the credentials, the `MONGO*` and `MONGO_URL` variables and the
+Volume at `/data/db`, so its dashboard and CLI keep working on it.
+Alchemy adds the name, region, an optional TCP proxy, high availability,
+backup schedules, disk size and password rotation. The service boots on
+`ghcr.io/railwayapp-templates/mongo-ha/mongo:8.0`, the image Railway's
+HA conversion accepts.
 
-Private hostname is `{name}.railway.internal`. From a
+Private hostname defaults to `{name}.railway.internal`, and to
+HAProxy's with `highAvailability`. From a
 [Service](/railway/compute/services), yield
 [`ConnectMongo`](/providers/railway/connectmongo). From a laptop, use
 `publicConnectionUri`.
 
 ## Create Mongo
 
-Pass a Project. Alchemy generates a unique name, password, volume,
-and a public TCP proxy.
+Pass a Project. Alchemy generates a unique name; Railway's template
+generates the user, password and volume.
+The database is private; set `public: true` for a public TCP proxy.
 
 ```typescript
 const site = yield* Railway.Project("Site");
-const db = yield* Railway.mongo("Db", { project: site });
+const db = yield* Railway.Mongo("Db", { project: site });
 ```
 
-:::caution[Changing `project` replaces Mongo]
-A new service + volume are created in the new Project. The old
-service and volume are deleted. Data is not copied.
+:::caution[Changing `project` or `environment` replaces Mongo]
+A new service + volume are created in the new Project or environment.
+The old service and volume are deleted. Data is not copied. Dropping
+`environment` counts as a change when Mongo was placed in another
+environment: it moves to the project's primary environment.
 :::
 
 ## Connect from a Service
@@ -37,7 +44,6 @@ Pass `conn.connectionString` to the MongoDB driver (or
 
 ```typescript
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
-import * as Redacted from "effect/Redacted";
 
 export default class Api extends Railway.Service<Api>()(
   "Api",
@@ -51,8 +57,8 @@ export default class Api extends Railway.Service<Api>()(
     return {
       fetch: Effect.gen(function* () {
         const url = yield* conn.connectionString;
-        const ping = yield* Railway.pingMongo(Redacted.value(url));
-        return HttpServerResponse.json(ping);
+        const ping = yield* Railway.pingMongo(url);
+        return yield* HttpServerResponse.json(ping);
       }),
     };
   }).pipe(Effect.provide(Railway.ConnectMongoHttp)),
@@ -66,15 +72,154 @@ resolved URI, pass [`Railway.ref`](/providers/railway/ref)
 
 ## Public TCP
 
-`public` (default `true`) creates a TCP proxy on 27017.
+`public: true` creates a TCP proxy on 27017. Without it the database
+is private, as Railway deploys databases: the proxy Mongo made is deleted,
+and a separate [`TcpProxy`](/railway/networking#tcp-proxies) on 27017 is
+left alone.
 `publicConnectionUri` is `{domain}:{proxyPort}` for laptop access.
 
+Both URIs carry the password, so `connectionUri` and
+`publicConnectionUri` are `Redacted`: plan, drift and log output show
+them masked, and configured state encryption seals them. Without state
+encryption, state stores the plain value inside a `Redacted` marker, so
+keep the [state store](/state-store) private or encrypted. Unwrap one with
+`Redacted.value` where a plain string is expected
+(`Output.map(db.publicConnectionUri, Redacted.value)`); `env:
+{ DATABASE_URL: db.connectionUri }` on a Service or Function needs no
+unwrap.
+
 ```typescript
-const db = yield* Railway.mongo("Db", {
+const db = yield* Railway.Mongo("Db", {
   project: site,
-  public: false,
+  public: true,
 });
 ```
+
+:::caution[`public` defaults to `false`]
+`public` used to default to `true`. On a template-linked Mongo (such as
+one adopted with `--adopt`) deployed without `public`, omitting `public`
+removes its TCP proxy on the next deploy and makes `publicConnectionUri`
+empty; set `public: true` before that deploy to keep the proxy. Plain-image
+Mongo services created by earlier versions of Alchemy fail upfront with
+`Railway.MongoTemplateMismatch` before touching the proxy.
+:::
+
+## Region
+
+Pass `region` to place the service and its Volume. Changing it later
+moves the database in place: Railway migrates the Volume, and the
+service, the Volume and the data stay. If Railway does not finish the
+move, the deploy fails with `MongoRegionMoveFailed` and the database
+is never recreated. See [Regions](/railway/compute/regions).
+
+```typescript
+const db = yield* Railway.Mongo("Db", {
+  project: site,
+  region: "europe-west4-drams3a",
+});
+```
+
+:::caution[A region move restarts Mongo]
+The database is down while Railway copies the Volume. Take a
+[`VolumeBackup`](/railway/data/volumes#backups) of `volumeId` first.
+:::
+
+## High availability
+
+`highAvailability: true` (or an options object) runs Mongo as Railway's replica
+set behind HAProxy, and both URIs point at HAProxy. Setting it converts the
+database in place after a best-effort volume backup, and keeps its data;
+connections drop once. `highAvailability.proxies` changes in place.
+`highAvailability.replicas` is fixed once converted: a change fails with
+`MongoHighAvailabilityReplicasImmutable`.
+
+```typescript
+const db = yield* Railway.Mongo("Db", {
+  project: site,
+  highAvailability: { replicas: 2, proxies: 1 },
+});
+```
+
+Setting `highAvailability: false` or removing `highAvailability` reverts to a
+standalone Mongo on the primary's data, as Railway's Revert to Standalone does.
+Alchemy then deletes the replica and HAProxy services and their volumes: the
+replicas only copied the primary, and the volumes Railway leaves behind would
+keep billing. The conversion and the revert fail with
+`MongoStagedChangesPending` while the environment holds other staged changes.
+
+## Backups and volume size
+
+`backups` sets Railway's scheduled volume backups on every data node;
+`[]` clears them. `volumeSizeMB` grows every data node's volume, in MB.
+Railway cannot shrink a volume, so a smaller value fails with
+`MongoVolumeSizeCannotShrink` before anything changes.
+
+```typescript
+const db = yield* Railway.Mongo("Db", {
+  project: site,
+  backups: ["daily"],
+  volumeSizeMB: 10_000,
+});
+```
+
+## Image updates
+
+`imageUpdates` configures Railway's image auto-update policy
+(`source.autoUpdates`): `type` (`disabled`, `patch`, or `minor`), `tagMode`
+(`semver` or `sha`), and weekly UTC `schedule` windows. Omitting
+`imageUpdates` leaves Railway's existing policy untouched, `schedule: []`
+clears scheduled windows, and policy changes apply without redeploying the
+database.
+
+```typescript
+const db = yield* Railway.Mongo("Db", {
+  project: site,
+  imageUpdates: {
+    type: "patch",
+    tagMode: "semver",
+    schedule: [{ day: 6, startHour: 2, endHour: 6 }],
+  },
+});
+```
+
+## Rotate the password
+
+Change `passwordRotation` to have Railway generate a new root password
+and redeploy the services that reference it.
+
+```typescript
+const db = yield* Railway.Mongo("Db", {
+  project: site,
+  passwordRotation: "2026-11",
+});
+```
+
+## Migrating from an earlier alchemy Railway.Mongo
+
+A Mongo created by an earlier version of alchemy's provider, which
+deployed a plain image instead of Railway's template, is not upgraded
+in place: `reconcile` refuses it with `Railway.MongoTemplateMismatch`
+before making any cloud write, leaving data and existing proxies
+untouched, while `read` and `lookup` keep working.
+
+**Recommended path (before upgrading):** Add `RemovalPolicy.retain()` to
+the existing database and run `alchemy deploy` while still on the prior
+release. Then upgrade, remove the old declaration (referencing it via
+`Railway.Mongo.lookup({ projectId, environmentId, serviceId })` if
+services still need its URI during cutover), deploy a new managed
+`Railway.Mongo` under a new logical id, copy the data with `mongodump`
+and `mongorestore`, switch your bindings to the new database, and delete
+the old service in Railway.
+
+**If you already upgraded first:** Add `RemovalPolicy.retain()` to the
+existing database and run `alchemy deploy`. Alchemy persists the retain
+policy before `reconcile` fails with `Railway.MongoTemplateMismatch`
+and makes no cloud writes. On the next deploy, remove the old declaration
+(referencing it with `Railway.Mongo.lookup({ projectId, environmentId, serviceId })`
+during cutover if needed) so Alchemy drops it from state without deleting
+the database, then deploy the new `Railway.Mongo` under a new logical
+id, copy data with `mongodump` and `mongorestore`, switch bindings, and
+delete the old service in Railway.
 
 ## Where next
 

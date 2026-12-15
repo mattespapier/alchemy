@@ -11,6 +11,15 @@ import {
   createRailwayHostedSupport,
 } from "@alchemy.run/railway/hosted";
 import {
+  isTransientRevertPrimaryElectionError,
+  observeCluster,
+  splitResumedHighAvailabilityChanges,
+} from "@alchemy.run/railway/internal/databaseCluster";
+import {
+  hasStagedPatchContent,
+  splitStagedChanges,
+} from "@alchemy.run/railway/internal/databaseDelete";
+import {
   matchesAlchemyEnvironmentName,
   matchesAlchemyPhysicalName,
 } from "@alchemy.run/railway/Metadata";
@@ -395,4 +404,384 @@ describe("Railway hosted build errors", { tags: unitTags }, () => {
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
     { exclusive: true },
   );
+});
+
+describe("Railway database HA staged patch splitting", { tags: unitTags }, () => {
+  it("claims Mongo HA staged entries when the root sits in a user group alongside a new Mongo HA group", () => {
+    const existingGroupIds = new Set(["grp-backend"]);
+    const existingServiceIds = new Set(["svc-mongo-root"]);
+    const volumesBefore = new Set(["vol-mongo-root"]);
+    const patch = {
+      services: {
+        "svc-mongo-root": {
+          clusterRole: "root" as const,
+          groupId: "grp-backend",
+          volumeMounts: { "vol-mongo-root": { mountPath: "/data/db" } },
+        },
+        "svc-mongo-replica": {
+          isCreated: true,
+          parentServiceId: "svc-mongo-root",
+          groupId: "grp-backend",
+          volumeMounts: { "vol-mongo-replica": { mountPath: "/data/db" } },
+        },
+        "svc-mongo-haproxy": {
+          isCreated: true,
+          clusterRole: "edge" as const,
+          groupId: "grp-mongo-ha",
+        },
+      },
+      volumes: {
+        "vol-mongo-replica": { isCreated: true },
+      },
+      groups: {
+        "grp-backend": { name: "Backend" },
+        "grp-mongo-ha": { name: "Mongo HA", isCreated: true },
+      },
+    };
+    const stagedNewServiceIds = Object.keys(patch.services).filter(
+      (id) => !existingServiceIds.has(id),
+    );
+    const stagedNewVolumeIds = Object.keys(patch.volumes).filter((id) => !volumesBefore.has(id));
+    const stagedGroupIds = Object.keys(patch.groups).filter((id) => !existingGroupIds.has(id));
+    const parts = splitStagedChanges(patch, "svc-mongo-root", {
+      groupName: "MongoCluster",
+      extraServiceIds: stagedNewServiceIds,
+      extraVolumeIds: stagedNewVolumeIds,
+      extraGroupIds: stagedGroupIds,
+      ownsGroup: (groupId) => !existingGroupIds.has(groupId),
+    });
+
+    expect(hasStagedPatchContent(parts.rest)).toBe(false);
+    expect(parts.serviceIds.sort()).toEqual([
+      "svc-mongo-haproxy",
+      "svc-mongo-replica",
+      "svc-mongo-root",
+    ]);
+    expect(parts.volumeIds).toEqual(["vol-mongo-replica"]);
+    expect(parts.groupIds.filter((id) => !existingGroupIds.has(id))).toEqual(["grp-mongo-ha"]);
+    expect(parts.createdGroupIds).toEqual(["grp-mongo-ha"]);
+  });
+
+  it("never includes pre-existing user groups or deleted groups in createdGroupIds", () => {
+    const patch = {
+      services: {
+        "svc-db-root": {
+          clusterRole: "root" as const,
+          groupId: "grp-backend",
+          volumeMounts: { "vol-db-root": { mountPath: "/data/db" } },
+        },
+        "svc-db-replica": {
+          isCreated: true,
+          parentServiceId: "svc-db-root",
+          groupId: "grp-ha-created",
+          volumeMounts: { "vol-db-replica": { mountPath: "/data/db" } },
+        },
+      },
+      volumes: {
+        "vol-db-replica": { isCreated: true },
+      },
+      groups: {
+        "grp-backend": { name: "Backend" },
+        "grp-ha-created": { name: "Database HA", isCreated: true },
+        "grp-ha-named": { name: "DbCluster" },
+        "grp-ha-deleted": { name: "DbCluster", isCreated: true, isDeleted: true },
+      },
+    };
+    const parts = splitStagedChanges(patch, "svc-db-root", {
+      groupName: "DbCluster",
+    });
+
+    expect(hasStagedPatchContent(parts.rest)).toBe(false);
+    expect(parts.groupIds.sort()).toEqual([
+      "grp-backend",
+      "grp-ha-created",
+      "grp-ha-deleted",
+      "grp-ha-named",
+    ]);
+    expect(parts.createdGroupIds.sort()).toEqual(["grp-ha-created", "grp-ha-named"]);
+  });
+
+  it("claims Postgres and Redis HA staged groups and proxy/etcd services without parentServiceId", () => {
+    const existingGroupIds = new Set<string>();
+    const existingServiceIds = new Set(["svc-pg-root"]);
+    const volumesBefore = new Set(["vol-pg-root"]);
+    const patch = {
+      services: {
+        "svc-pg-root": { clusterRole: "root" as const, groupId: "grp-pg-ha" },
+        "svc-pg-replica": {
+          isCreated: true,
+          parentServiceId: "svc-pg-root",
+          groupId: "grp-pg-ha",
+          volumeMounts: { "vol-pg-replica": { mountPath: "/var/lib/postgresql/data" } },
+        },
+        "svc-pg-haproxy": { isCreated: true, clusterRole: "edge" as const, groupId: "grp-pg-ha" },
+        "svc-pg-etcd": { isCreated: true, clusterRole: "internal" as const, groupId: "grp-pg-ha" },
+      },
+      volumes: {
+        "vol-pg-replica": { isCreated: true },
+        "vol-pg-etcd": { isCreated: true },
+      },
+      groups: {
+        "grp-pg-ha": { name: "PostgreSQL HA", isCreated: true },
+      },
+    };
+    const parts = splitStagedChanges(patch, "svc-pg-root", {
+      groupName: "PgCluster",
+      extraServiceIds: Object.keys(patch.services).filter((id) => !existingServiceIds.has(id)),
+      extraVolumeIds: Object.keys(patch.volumes).filter((id) => !volumesBefore.has(id)),
+      extraGroupIds: Object.keys(patch.groups).filter((id) => !existingGroupIds.has(id)),
+      ownsGroup: (groupId) => !existingGroupIds.has(groupId),
+    });
+
+    expect(hasStagedPatchContent(parts.rest)).toBe(false);
+    expect(parts.serviceIds.sort()).toEqual([
+      "svc-pg-etcd",
+      "svc-pg-haproxy",
+      "svc-pg-replica",
+      "svc-pg-root",
+    ]);
+    expect(parts.volumeIds.sort()).toEqual(["vol-pg-etcd", "vol-pg-replica"]);
+    expect(parts.groupIds).toEqual(["grp-pg-ha"]);
+  });
+
+  it("leaves a pre-existing foreign service modification in rest", () => {
+    const existingGroupIds = new Set(["grp-backend"]);
+    const existingServiceIds = new Set(["svc-redis-root", "svc-foreign-api"]);
+    const patch = {
+      services: {
+        "svc-redis-root": { clusterRole: "root" as const, groupId: "grp-redis-ha" },
+        "svc-redis-haproxy": {
+          isCreated: true,
+          clusterRole: "edge" as const,
+          groupId: "grp-redis-ha",
+        },
+        "svc-foreign-api": {
+          groupId: "grp-backend",
+          variables: { LOG_LEVEL: { value: "debug" } },
+        },
+      },
+      groups: {
+        "grp-redis-ha": { name: "Redis HA", isCreated: true },
+      },
+    };
+    const parts = splitStagedChanges(patch, "svc-redis-root", {
+      groupName: "RedisCluster",
+      extraServiceIds: Object.keys(patch.services).filter((id) => !existingServiceIds.has(id)),
+      extraVolumeIds: [],
+      extraGroupIds: Object.keys(patch.groups).filter((id) => !existingGroupIds.has(id)),
+      ownsGroup: (groupId) => !existingGroupIds.has(groupId),
+    });
+
+    expect(hasStagedPatchContent(parts.rest)).toBe(true);
+    expect(Object.keys(parts.rest.services ?? {})).toEqual(["svc-foreign-api"]);
+  });
+
+  it("leaves foreign newly created service, volume, and group in rest when resuming HA", () => {
+    const patch = {
+      services: {
+        "svc-pg-root": { clusterRole: "root" as const, groupId: "grp-pg-ha" },
+        "svc-pg-replica": {
+          isCreated: true,
+          parentServiceId: "svc-pg-root",
+          groupId: "grp-pg-ha",
+          volumeMounts: { "vol-pg-replica": { mountPath: "/var/lib/postgresql/data" } },
+        },
+        "svc-pg-haproxy": { isCreated: true, clusterRole: "edge" as const, groupId: "grp-pg-ha" },
+        "svc-foreign-new": {
+          isCreated: true,
+          groupId: "grp-foreign-new",
+          volumeMounts: { "vol-foreign-new": { mountPath: "/data" } },
+        },
+      },
+      volumes: {
+        "vol-pg-replica": { isCreated: true },
+        "vol-foreign-new": { isCreated: true },
+      },
+      groups: {
+        "grp-pg-ha": { name: "PostgreSQL HA", isCreated: true },
+        "grp-foreign-new": { name: "Foreign App", isCreated: true },
+      },
+    };
+    const parts = splitResumedHighAvailabilityChanges(patch, {
+      engine: "Postgres",
+      serviceId: "svc-pg-root",
+      groupName: "PgCluster",
+      configGroupIds: new Set<string>(),
+    });
+
+    expect(hasStagedPatchContent(parts.rest)).toBe(true);
+    expect(parts.serviceIds.sort()).toEqual(["svc-pg-haproxy", "svc-pg-replica", "svc-pg-root"]);
+    expect(parts.volumeIds).toEqual(["vol-pg-replica"]);
+    expect(parts.groupIds).toEqual(["grp-pg-ha"]);
+    expect(Object.keys(parts.rest.services ?? {})).toEqual(["svc-foreign-new"]);
+    expect(Object.keys(parts.rest.volumes ?? {})).toEqual(["vol-foreign-new"]);
+    expect(Object.keys(parts.rest.groups ?? {})).toEqual(["grp-foreign-new"]);
+  });
+
+  it("claims Mongo HA template group on resume while leaving foreign creates in root's existing group in rest", () => {
+    const patch = {
+      services: {
+        "svc-mongo-root": { clusterRole: "root" as const, groupId: "grp-backend" },
+        "svc-mongo-replica": {
+          isCreated: true,
+          parentServiceId: "svc-mongo-root",
+          groupId: "grp-backend",
+          volumeMounts: { "vol-mongo-replica": { mountPath: "/data/db" } },
+        },
+        "svc-mongo-haproxy": {
+          isCreated: true,
+          clusterRole: "edge" as const,
+          groupId: "grp-mongo-ha",
+        },
+        "svc-foreign-worker": {
+          isCreated: true,
+          groupId: "grp-backend",
+        },
+      },
+      volumes: {
+        "vol-mongo-replica": { isCreated: true },
+      },
+      groups: {
+        "grp-backend": { name: "Backend" },
+        "grp-mongo-ha": { name: "Mongo HA", isCreated: true },
+      },
+    };
+    const parts = splitResumedHighAvailabilityChanges(patch, {
+      engine: "Mongo",
+      serviceId: "svc-mongo-root",
+      groupName: "MongoCluster",
+      configGroupIds: new Set(["grp-backend"]),
+    });
+
+    expect(hasStagedPatchContent(parts.rest)).toBe(true);
+    expect(parts.serviceIds.sort()).toEqual([
+      "svc-mongo-haproxy",
+      "svc-mongo-replica",
+      "svc-mongo-root",
+    ]);
+    expect(parts.groupIds.sort()).toEqual(["grp-backend", "grp-mongo-ha"]);
+    expect(Object.keys(parts.rest.services ?? {})).toEqual(["svc-foreign-worker"]);
+
+    const { "svc-foreign-worker": _, ...cleanServices } = patch.services;
+    const cleanParts = splitResumedHighAvailabilityChanges(
+      { ...patch, services: cleanServices },
+      {
+        engine: "Mongo",
+        serviceId: "svc-mongo-root",
+        groupName: "MongoCluster",
+        configGroupIds: new Set(["grp-backend"]),
+      },
+    );
+    expect(hasStagedPatchContent(cleanParts.rest)).toBe(false);
+  });
+});
+
+describe("Railway HA revert transient primary-election retry matcher", { tags: unitTags }, () => {
+  it("matches Railway's primary-election refusal across all four database workflow errors", () => {
+    const wireError =
+      "Railway couldn't confirm which node is the primary of \"railway-xidfcge2qtqudkopl5xs6qbg\", so HA wasn't removed. Removing HA keeps this service and deletes the others, which could delete the current primary. Try again once all nodes are running.";
+    for (const tag of [
+      "Railway.PostgresWorkflowFailed",
+      "Railway.MySQLWorkflowFailed",
+      "Railway.RedisWorkflowFailed",
+      "Railway.MongoWorkflowFailed",
+    ] as const) {
+      expect(isTransientRevertPrimaryElectionError({ _tag: tag, error: wireError })).toBe(true);
+      expect(
+        isTransientRevertPrimaryElectionError({
+          _tag: tag,
+          error: "Railway couldn’t confirm which node is the primary of cluster-1",
+        }),
+      ).toBe(true);
+      expect(
+        isTransientRevertPrimaryElectionError({
+          _tag: tag,
+          error: "Try again once all nodes are running.",
+        }),
+      ).toBe(true);
+    }
+  });
+
+  it("rejects non-transient workflow failures and unrelated error types", () => {
+    expect(
+      isTransientRevertPrimaryElectionError({
+        _tag: "Railway.RedisWorkflowFailed",
+        error: 'Invalid service name: "bad-name"',
+      }),
+    ).toBe(false);
+    expect(
+      isTransientRevertPrimaryElectionError({
+        _tag: "Railway.PostgresWorkflowFailed",
+        error: "still Running after six minutes",
+      }),
+    ).toBe(false);
+    expect(
+      isTransientRevertPrimaryElectionError({
+        _tag: "Railway.RedisStagedChangesPending",
+        message: "Try again once all nodes are running.",
+      }),
+    ).toBe(false);
+    expect(
+      isTransientRevertPrimaryElectionError(new Error("Try again once all nodes are running.")),
+    ).toBe(false);
+    expect(isTransientRevertPrimaryElectionError(null)).toBe(false);
+  });
+});
+
+describe("Railway observeCluster", { tags: unitTags }, () => {
+  it("ignores replicas and proxies parented to another root in the same user group", () => {
+    const services = {
+      "root-a": { groupId: "grp-shared" },
+      "root-b": { groupId: "grp-shared" },
+      "replica-b": {
+        parentServiceId: "root-b",
+        groupId: "grp-shared",
+        clusterRole: "replica" as const,
+        volumeMounts: { "vol-b": { mountPath: "/data" } },
+      },
+      "proxy-b": {
+        parentServiceId: "root-b",
+        groupId: "grp-shared",
+        clusterRole: "edge" as const,
+      },
+    };
+    expect(observeCluster(services, "root-a")).toBeUndefined();
+    expect(observeCluster(services, "root-b")).toEqual({
+      groupId: "grp-shared",
+      proxyServiceId: "proxy-b",
+      proxies: 1,
+      proxyRegions: {},
+      replicaServiceIds: ["replica-b"],
+      memberVolumeIds: ["vol-b"],
+    });
+  });
+
+  it("includes unparented cluster members in the root's group without picking up foreign-parented ones", () => {
+    const services = {
+      "root-a": { groupId: "grp-a" },
+      "replica-a-unparented": {
+        groupId: "grp-a",
+        clusterRole: "replica" as const,
+        volumeMounts: { "vol-a": { mountPath: "/data" } },
+      },
+      "proxy-a-unparented": {
+        groupId: "grp-a",
+        clusterRole: "edge" as const,
+      },
+      "replica-other": {
+        parentServiceId: "root-b",
+        groupId: "grp-a",
+        clusterRole: "replica" as const,
+        volumeMounts: { "vol-other": { mountPath: "/data" } },
+      },
+    };
+    expect(observeCluster(services, "root-a")).toEqual({
+      groupId: "grp-a",
+      proxyServiceId: "proxy-a-unparented",
+      proxies: 1,
+      proxyRegions: {},
+      replicaServiceIds: ["replica-a-unparented"],
+      memberVolumeIds: ["vol-a"],
+    });
+  });
 });

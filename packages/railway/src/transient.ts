@@ -166,8 +166,6 @@ export const retryDeleteOnShortRateLimit =
     return attempt(0, 0);
   };
 
-export const waitOutVolumeCreateThrottle = retryVolumeCreateRateLimit;
-
 /**
  * One in-flight environment-config mutation per environment. Railway's
  * own IaC apply is a single `environmentPatchCommit` of the whole desired

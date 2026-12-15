@@ -2,16 +2,16 @@ import * as Railway from "@alchemy.run/railway";
 import * as Effect from "effect/Effect";
 import { HttpServerRequest } from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
-import * as Redacted from "effect/Redacted";
 import { Partition, Site } from "./suite-env.ts";
 
 export const MONGO_HTTP_PORT = 3000;
 
 export { Site };
 
-export const Db = Railway.mongo("Db", {
+export const Db = Railway.Mongo("Db", {
   project: Site,
   environment: Partition,
+  public: true,
 });
 
 /**
@@ -38,7 +38,7 @@ export default class MongoApi extends Railway.Service<MongoApi>()(
           return yield* HttpServerResponse.json({ ok: true });
         }
         const url = yield* conn.connectionString;
-        const ping = yield* Railway.pingMongo(Redacted.value(url));
+        const ping = yield* Railway.pingMongo(url);
         if (path === "/health" || path === "/") {
           return yield* HttpServerResponse.json(ping);
         }

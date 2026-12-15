@@ -1622,15 +1622,16 @@ describe("deployments", () => {
             });
             const pg = yield* Railway.Postgres("FreshPg", { project, environment, public: false });
             const redis = yield* Railway.Redis("FreshRedis", { project, environment });
-            return [service, pg, redis].map((resource) => ({
-              serviceId: resource.serviceId,
-              environmentId: resource.environmentId,
-              deploymentId: resource.deploymentId,
-            }));
+            return {
+              resources: [service, pg, redis].map((resource) => ({
+                serviceId: resource.serviceId,
+                environmentId: resource.environmentId,
+              })),
+            };
           }),
         );
 
-        for (const resource of created) {
+        for (const resource of created.resources) {
           // Railway's own deployment may land after the deploy returned, so read until it settles.
           const { latestDeployment } = yield* readLatestDeployment(
             resource.environmentId,
@@ -1646,7 +1647,7 @@ describe("deployments", () => {
         }
 
         yield* stack.destroy();
-        for (const resource of created) {
+        for (const resource of created.resources) {
           expect(yield* waitUntilGone(resource.serviceId)).toEqual("gone");
         }
       }).pipe(logLevel),

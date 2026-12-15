@@ -93,11 +93,11 @@ Keep `yield* Api` in the tutorial's Stack with `Railway.providers()`. This initi
 pnpm exec drizzle-kit migrate
 ```
 
-For an external CI runner, supply the database's `publicConnectionUri` as secret `DATABASE_URL`; the default `public: true` creates that TCP proxy. With `public: false`, run migrations inside the same Railway environment using `connectionUri` instead.
+For an external CI runner, supply the database's `publicConnectionUri` (a `Redacted` value; unwrap it with `Redacted.value`) as secret `DATABASE_URL`; `public: true` creates that TCP proxy. Without it the database is private: run migrations inside the same Railway environment using `connectionUri` instead.
 
 ## Review public TLS
 
-The generated Railway Postgres URLs currently include `sslmode=no-verify`; a public TCP proxy does not provide certificate verification. For production, configure a verifiable server certificate and migration-client trust, or run migrations within the private environment.
+Railway's Postgres template serves a self-signed certificate over the public TCP proxy, so public-proxy migrations connect over TLS without certificate verification. When strict certificate verification is required, configure a verifiable server certificate and migration-client trust, or run migrations within the private environment.
 
 ## Open the runtime client
 

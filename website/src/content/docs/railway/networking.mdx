@@ -111,10 +111,10 @@ Railway proxy id. There is no in-place update — changing `service`,
 the proxy.
 
 [`Railway.Postgres`](/railway/data/postgres),
-[`MySQL`](/railway/data/mysql), and [`Mongo`](/railway/data/mongo)
-already create one when `public` is true (the default). Use
-`TcpProxy` for Redis, or for a database created with `public:
-false`.
+[`MySQL`](/railway/data/mysql), [`Mongo`](/railway/data/mongo) and
+[`Redis`](/railway/data/redis) already create one when `public` is
+true. Use `TcpProxy` for a private database (no `public`, or
+`public: false`).
 
 ```typescript
 const site = yield* Railway.Project("Site");

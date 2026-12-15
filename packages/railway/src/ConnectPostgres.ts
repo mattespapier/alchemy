@@ -4,6 +4,7 @@ import type * as Config from "effect/Config";
 import * as Data from "effect/Data";
 import type * as Effect from "effect/Effect";
 import type * as Redacted from "effect/Redacted";
+import { databaseConnectEnvKeys } from "./internal/connectDatabaseBinding.ts";
 import type { Postgres } from "./Postgres.ts";
 
 /**
@@ -14,9 +15,32 @@ import type { Postgres } from "./Postgres.ts";
  * `ConnectPostgres` is the Context tag, the type, and the callable —
  * `yield* Railway.ConnectPostgres(Db)`. Provide {@link ConnectPostgresHttp}.
  *
+ * Railway does not issue runtime OIDC or workload identity tokens, so this
+ * binding injects the database's `Redacted` resource-scoped connection URI onto
+ * the host.
+ *
+ * Only a Railway host can reach the private `{name}.railway.internal` URI. On
+ * any other host nothing is bound. The client then reads `DATABASE_URL` or
+ * `DATABASE_PUBLIC_URL` from the host's own environment, and fails with
+ * `PostgresUrlMissing` only when neither is set.
+ *
+ * With `pooling` on the database, `connectionString` goes through PgBouncer
+ * and `directConnectionString` bypasses it. Without it the two are the same URI.
+ *
+ * `connectionUri` is written to `RAILWAY_POSTGRES_<ID>_POOLED` and
+ * `DATABASE_URL`, and `directConnectionUri` to `RAILWAY_POSTGRES_<ID>_DIRECT`
+ * and `DIRECT_DATABASE_URL`, where `<ID>` is the logical id upper-cased with
+ * other characters turned into `_`. Ids that differ only in punctuation share
+ * keys, so give such databases distinct ids.
+ *
+ * ### Bind Postgres
  * **Example:** Bind Postgres in a Function
  * ```typescript
  * import * as Drizzle from "@alchemy.run/drizzle/Postgres";
+ * import * as Railway from "@alchemy.run/railway";
+ * import * as Effect from "effect/Effect";
+ * import * as HttpServerResponse from "effect/http/HttpServerResponse";
+ * import { Db, Site } from "./stack.ts";
  *
  * export default class Query extends Railway.Function<Query>()(
  *   "Query",
@@ -79,23 +103,24 @@ export const ConnectPostgres = Binding.Service<ConnectPostgres>("Railway.Connect
 
 export const DATABASE_URL_SECRET = "DATABASE_URL";
 export const DATABASE_PUBLIC_URL_SECRET = "DATABASE_PUBLIC_URL";
+export const DIRECT_DATABASE_URL_SECRET = "DIRECT_DATABASE_URL";
 
-export const connectEnvKeys = (postgres: Pick<Postgres, "LogicalId">) => {
-  const id = postgres.LogicalId.replaceAll(/[^a-zA-Z0-9]/g, "_").toUpperCase();
-  return {
-    pooled: `RAILWAY_POSTGRES_${id}_POOLED`,
-    direct: `RAILWAY_POSTGRES_${id}_DIRECT`,
-  };
-};
+export const connectEnvKeys = (postgres: Pick<Postgres, "LogicalId">) =>
+  databaseConnectEnvKeys("POSTGRES", postgres);
 
 export class PostgresUrlMissing extends Data.TaggedError("Railway.PostgresUrlMissing")<{
   resourceName: string;
-}> {}
+}> {
+  override get message(): string {
+    return `No connection URL is available for Railway Postgres "${this.resourceName}".`;
+  }
+}
 
 export interface ConnectPostgresClient {
   /**
-   * Private (`{name}.railway.internal`) connection string. Pass this to
-   * {@link Drizzle.Postgres} or `SQL.Postgres` from a {@link Service}.
+   * Private connection string, through PgBouncer when the database has
+   * `pooling`. Pass this to `Drizzle.Postgres` or `SQL.Postgres` from a
+   * {@link Service}.
    * Fails with `PostgresUrlMissing` or `Config.ConfigError`.
    */
   connectionString: Effect.Effect<
@@ -104,8 +129,9 @@ export interface ConnectPostgresClient {
     RuntimeContext
   >;
   /**
-   * Same private URI — Railway Postgres has no PgBouncer split. Kept so
-   * callers matching the Fly `ConnectPostgres` shape keep working.
+   * Private connection string that bypasses PgBouncer, for migrations and
+   * session features a transaction pool does not keep. The same URI as
+   * `connectionString` without `pooling`.
    * Fails with `PostgresUrlMissing` or `Config.ConfigError`.
    */
   directConnectionString: Effect.Effect<

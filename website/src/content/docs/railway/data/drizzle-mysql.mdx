@@ -61,7 +61,7 @@ import { Site } from "./project.ts";
 export const Db = Railway.MySQL("Db", { project: Site });
 ```
 
-This creates the MySQL service, persistent volume, and a public TCP proxy by default; keep the database and application in the same Railway environment.
+This creates the MySQL service and persistent volume, private by default (`public: true` adds a TCP proxy); keep the database and application in the same Railway environment.
 
 ## Install the driver in the Service image
 
@@ -106,7 +106,7 @@ Keep `yield* Api` in the tutorial's Stack with `Railway.providers()`. The initia
 pnpm exec drizzle-kit migrate
 ```
 
-Supply `publicConnectionUri` as secret `DATABASE_URL` for an external runner, or run inside the same Railway environment with `connectionUri` when `public: false`. Configure and verify TLS for any public database traffic; do not disable certificate verification to make a migration connect.
+Supply `publicConnectionUri` (a `Redacted` value; unwrap it with `Redacted.value`) as secret `DATABASE_URL` for an external runner (it needs `public: true`), or run inside the same Railway environment with `connectionUri` on a private database.
 
 ## Open the runtime client
 

@@ -2035,5 +2035,861 @@ describe(
         expect(error).toBeInstanceOf(Railway.ServiceLimitsInvalid);
       }),
     );
+
+    test(
+      "keeps Postgres, MySQL, Mongo, and Redis at noop on in-place Project update and updates on passwordRotation",
+      Effect.gen(function* () {
+        const ref = { projectId: "proj-1", environmentId: "env-1", workspaceId: "ws-1" };
+        yield* seedStack(TEST_STACK, {
+          Project: projectSeed("initial"),
+          Pg: createdRow(
+            "Pg",
+            "Railway.Postgres",
+            { project: ref, name: "pg-1", public: false },
+            {
+              serviceId: "svc-pg",
+              name: "pg-1",
+              projectId: "proj-1",
+              environmentId: "env-1",
+              image: "ghcr.io/railwayapp-templates/postgres-ssl:16",
+              imageUpdates: undefined,
+              region: "us-west2",
+              volumeId: "vol-pg",
+              volumeInstanceId: "voli-pg",
+              volumeSizeMB: 5120,
+              backups: [],
+              highAvailability: undefined,
+              pooler: undefined,
+              frontServiceId: "svc-pg",
+              tcpProxyId: undefined,
+              tcpProxyDomain: undefined,
+              tcpProxyPort: undefined,
+              user: "postgres",
+              database: "railway",
+              connectionUri: Redacted.make("postgresql://u:p@pg-1.railway.internal:5432/railway"),
+              directConnectionUri: Redacted.make(
+                "postgresql://u:p@pg-1.railway.internal:5432/railway",
+              ),
+              publicConnectionUri: Redacted.make(""),
+              publicDirectConnectionUri: Redacted.make(""),
+              pointInTimeRecovery: false,
+              pointInTimeRecoveryBucketId: undefined,
+            },
+          ),
+          My: createdRow(
+            "My",
+            "Railway.MySQL",
+            { project: ref, name: "my-1", public: false },
+            {
+              serviceId: "svc-my",
+              name: "my-1",
+              projectId: "proj-1",
+              environmentId: "env-1",
+              image: "mysql:8",
+              imageUpdates: undefined,
+              region: "us-west2",
+              volumeId: "vol-my",
+              volumeInstanceId: "voli-my",
+              volumeSizeMB: 5120,
+              backups: [],
+              pointInTimeRecovery: false,
+              pointInTimeRecoveryBucketId: undefined,
+              highAvailability: undefined,
+              frontServiceId: "svc-my",
+              tcpProxyId: undefined,
+              tcpProxyDomain: undefined,
+              tcpProxyPort: undefined,
+              user: "root",
+              database: "railway",
+              connectionUri: Redacted.make("mysql://u:p@my-1.railway.internal:3306/railway"),
+              publicConnectionUri: Redacted.make(""),
+            },
+          ),
+          Mg: createdRow(
+            "Mg",
+            "Railway.Mongo",
+            { project: ref, name: "mg-1", public: false },
+            {
+              serviceId: "svc-mg",
+              name: "mg-1",
+              projectId: "proj-1",
+              environmentId: "env-1",
+              image: "mongo:8",
+              imageUpdates: undefined,
+              region: "us-west2",
+              volumeId: "vol-mg",
+              volumeInstanceId: "voli-mg",
+              volumeSizeMB: 5120,
+              backups: [],
+              frontServiceId: "svc-mg",
+              tcpProxyId: undefined,
+              tcpProxyDomain: undefined,
+              tcpProxyPort: undefined,
+              user: "mongo",
+              connectionUri: Redacted.make("mongodb://u:p@mg-1.railway.internal:27017"),
+              publicConnectionUri: Redacted.make(""),
+              highAvailability: undefined,
+            },
+          ),
+          Rd: createdRow(
+            "Rd",
+            "Railway.Redis",
+            { project: ref, name: "rd-1", public: false },
+            {
+              serviceId: "svc-rd",
+              name: "rd-1",
+              projectId: "proj-1",
+              environmentId: "env-1",
+              image: "redis:7",
+              imageUpdates: undefined,
+              region: "us-west2",
+              port: 6379,
+              privateHost: "rd-1.railway.internal",
+              frontServiceId: "svc-rd",
+              frontServiceName: "rd-1",
+              volumeId: "vol-rd",
+              volumeInstanceId: "voli-rd",
+              volumeSizeMB: 5120,
+              backups: [],
+              tcpProxyId: undefined,
+              tcpProxyDomain: undefined,
+              tcpProxyPort: undefined,
+              user: "default",
+              connectionUri: Redacted.make("redis://default:p@rd-1.railway.internal:6379"),
+              publicConnectionUri: Redacted.make(""),
+              highAvailability: undefined,
+            },
+          ),
+        });
+
+        const noopPlan = yield* runPlan(
+          TEST_STACK,
+          Effect.gen(function* () {
+            const project = yield* Railway.Project("Project", { description: "updated" });
+            yield* Railway.Postgres("Pg", { project, name: "pg-1" });
+            yield* Railway.MySQL("My", { project, name: "my-1" });
+            yield* Railway.Mongo("Mg", { project, name: "mg-1" });
+            yield* Railway.Redis("Rd", { project, name: "rd-1" });
+          }),
+        );
+        expect(noopPlan.resources.Project?.action).toBe("update");
+        expect(noopPlan.resources.Pg?.action).toBe("noop");
+        expect(noopPlan.resources.My?.action).toBe("noop");
+        expect(noopPlan.resources.Mg?.action).toBe("noop");
+        expect(noopPlan.resources.Rd?.action).toBe("noop");
+
+        const rotatePlan = yield* runPlan(
+          TEST_STACK,
+          Effect.gen(function* () {
+            const project = yield* Railway.Project("Project", { description: "initial" });
+            yield* Railway.Postgres("Pg", { project, name: "pg-1", passwordRotation: 1 });
+            yield* Railway.MySQL("My", { project, name: "my-1", passwordRotation: 1 });
+            yield* Railway.Mongo("Mg", { project, name: "mg-1", passwordRotation: 1 });
+            yield* Railway.Redis("Rd", { project, name: "rd-1", passwordRotation: 1 });
+          }),
+        );
+        expect(rotatePlan.resources.Pg?.action).toBe("update");
+        expect(rotatePlan.resources.My?.action).toBe("update");
+        expect(rotatePlan.resources.Mg?.action).toBe("update");
+        expect(rotatePlan.resources.Rd?.action).toBe("update");
+      }),
+    );
+
+    test(
+      "plans in-place update (never replace) for beta.88-shaped Postgres, MySQL, Mongo, and Redis state",
+      Effect.gen(function* () {
+        const ref = { projectId: "proj-1", environmentId: "env-1", workspaceId: "ws-1" };
+        yield* seedStack(TEST_STACK, {
+          Project: projectSeed("initial"),
+          Pg: createdRow(
+            "Pg",
+            "Railway.Postgres",
+            { project: ref, name: "pg-1" },
+            {
+              serviceId: "svc-pg",
+              name: "pg-1",
+              projectId: "proj-1",
+              environmentId: "env-1",
+              image: "postgres:16",
+              region: "us-west2",
+              volumeId: "vol-pg",
+              volumeInstanceId: "voli-pg",
+              tcpProxyId: "proxy-pg",
+              tcpProxyDomain: "pg.proxy.rlwy.net",
+              tcpProxyPort: 15432,
+              user: "postgres",
+              database: "railway",
+              connectionUri: "postgresql://postgres:secret@pg-1.railway.internal:5432/railway",
+              publicConnectionUri: "postgresql://postgres:secret@pg.proxy.rlwy.net:15432/railway",
+              deploymentId: "dep-pg",
+            },
+          ),
+          My: createdRow(
+            "My",
+            "Railway.MySQL",
+            { project: ref, name: "my-1" },
+            {
+              serviceId: "svc-my",
+              name: "my-1",
+              projectId: "proj-1",
+              environmentId: "env-1",
+              image: "mysql:8",
+              imageUpdates: undefined,
+              region: "us-west2",
+              volumeId: "vol-my",
+              volumeInstanceId: "voli-my",
+              tcpProxyId: "proxy-my",
+              tcpProxyDomain: "my.proxy.rlwy.net",
+              tcpProxyPort: 13306,
+              user: "root",
+              database: "railway",
+              connectionUri: "mysql://root:secret@my-1.railway.internal:3306/railway",
+              publicConnectionUri: "mysql://root:secret@my.proxy.rlwy.net:13306/railway",
+              deploymentId: "dep-my",
+            },
+          ),
+          Mg: createdRow(
+            "Mg",
+            "Railway.Mongo",
+            { project: ref, name: "mg-1" },
+            {
+              serviceId: "svc-mg",
+              name: "mg-1",
+              projectId: "proj-1",
+              environmentId: "env-1",
+              image: "mongo:8",
+              imageUpdates: undefined,
+              region: "us-west2",
+              volumeId: "vol-mg",
+              volumeInstanceId: "voli-mg",
+              tcpProxyId: "proxy-mg",
+              tcpProxyDomain: "mg.proxy.rlwy.net",
+              tcpProxyPort: 27017,
+              user: "mongo",
+              database: "railway",
+              connectionUri: "mongodb://mongo:secret@mg-1.railway.internal:27017/railway",
+              publicConnectionUri: "mongodb://mongo:secret@mg.proxy.rlwy.net:27017/railway",
+              deploymentId: "dep-mg",
+            },
+          ),
+          Rd: createdRow(
+            "Rd",
+            "Railway.Redis",
+            { project: ref, name: "rd-1" },
+            {
+              serviceId: "svc-rd",
+              name: "rd-1",
+              projectId: "proj-1",
+              environmentId: "env-1",
+              image: "redis:7",
+              imageUpdates: undefined,
+              region: "us-west2",
+              port: 6379,
+              privateHost: "rd-1.railway.internal",
+              deploymentId: "dep-rd",
+            },
+          ),
+        });
+
+        const upgradePlan = yield* runPlan(
+          TEST_STACK,
+          Effect.gen(function* () {
+            const project = yield* Railway.Project("Project", { description: "initial" });
+            yield* Railway.Postgres("Pg", { project, name: "pg-1", public: true });
+            yield* Railway.MySQL("My", { project, name: "my-1", public: true });
+            yield* Railway.Mongo("Mg", { project, name: "mg-1", public: true });
+            yield* Railway.Redis("Rd", { project, name: "rd-1" });
+          }),
+        );
+        expect(upgradePlan.resources.Pg?.action).toBe("update");
+        expect(upgradePlan.resources.My?.action).toBe("update");
+        expect(upgradePlan.resources.Mg?.action).toBe("update");
+        expect(upgradePlan.resources.Rd?.action).toBe("update");
+      }),
+    );
+
+    test(
+      "plans delete-first replace when moving a named database to a sibling environment in the same project",
+      Effect.gen(function* () {
+        const ref = { projectId: "proj-1", environmentId: "env-1", workspaceId: "ws-1" };
+        const siblingEnv = { environmentId: "env-2" };
+        const otherProject = { projectId: "proj-2", environmentId: "env-3", workspaceId: "ws-1" };
+        yield* seedStack(TEST_STACK, {
+          Project: projectSeed("initial"),
+          Pg: createdRow(
+            "Pg",
+            "Railway.Postgres",
+            { project: ref, name: "pg-1", public: false },
+            {
+              serviceId: "svc-pg",
+              name: "pg-1",
+              projectId: "proj-1",
+              environmentId: "env-1",
+              image: "ghcr.io/railwayapp-templates/postgres-ssl:16",
+              imageUpdates: undefined,
+              region: "us-west2",
+              volumeId: "vol-pg",
+              volumeInstanceId: "voli-pg",
+              volumeSizeMB: 5120,
+              backups: [],
+              highAvailability: undefined,
+              pooler: undefined,
+              frontServiceId: "svc-pg",
+              tcpProxyId: undefined,
+              tcpProxyDomain: undefined,
+              tcpProxyPort: undefined,
+              user: "postgres",
+              database: "railway",
+              connectionUri: Redacted.make("postgresql://u:p@pg-1.railway.internal:5432/railway"),
+              directConnectionUri: Redacted.make(
+                "postgresql://u:p@pg-1.railway.internal:5432/railway",
+              ),
+              publicConnectionUri: Redacted.make(""),
+              publicDirectConnectionUri: Redacted.make(""),
+              pointInTimeRecovery: false,
+              pointInTimeRecoveryBucketId: undefined,
+            },
+          ),
+        });
+
+        const sameProjectEnvMovePlan = yield* runPlan(
+          TEST_STACK,
+          Effect.gen(function* () {
+            const project = yield* Railway.Project("Project", { description: "initial" });
+            yield* Railway.Postgres("Pg", { project, environment: siblingEnv, name: "pg-1" });
+          }),
+        );
+        expect(sameProjectEnvMovePlan.resources.Pg?.action).toBe("replace");
+        if (sameProjectEnvMovePlan.resources.Pg?.action === "replace") {
+          expect(sameProjectEnvMovePlan.resources.Pg.deleteFirst).toBe(true);
+        }
+
+        const renamedEnvMovePlan = yield* runPlan(
+          TEST_STACK,
+          Effect.gen(function* () {
+            const project = yield* Railway.Project("Project", { description: "initial" });
+            yield* Railway.Postgres("Pg", { project, environment: siblingEnv, name: "pg-2" });
+          }),
+        );
+        expect(renamedEnvMovePlan.resources.Pg?.action).toBe("replace");
+        if (renamedEnvMovePlan.resources.Pg?.action === "replace") {
+          expect(renamedEnvMovePlan.resources.Pg.deleteFirst).toBeFalsy();
+        }
+
+        const crossProjectMovePlan = yield* runPlan(
+          TEST_STACK,
+          Railway.Postgres("Pg", { project: otherProject, name: "pg-1" }),
+        );
+        expect(crossProjectMovePlan.resources.Pg?.action).toBe("replace");
+        if (crossProjectMovePlan.resources.Pg?.action === "replace") {
+          expect(crossProjectMovePlan.resources.Pg.deleteFirst).toBeFalsy();
+        }
+      }),
+    );
+
+    test(
+      "managed database diffs list planned deletes when disabling HA, PITR, or pooling, including with combined or unresolved updates",
+      Effect.gen(function* () {
+        const ref = { projectId: "proj-1", environmentId: "env-1", workspaceId: "ws-1" };
+        const pgHa = {
+          groupId: "grp-pg",
+          proxyServiceId: "svc-pg-proxy",
+          proxies: 1,
+          replicaServiceIds: ["svc-pg-rep-1", "svc-pg-rep-2"],
+          coordinatorServiceIds: ["svc-pg-etcd-1"],
+          volumeIds: ["vol-pg-rep-1", "vol-pg-rep-2"],
+        };
+        const myHa = {
+          groupId: "grp-my",
+          proxyServiceId: "svc-my-proxy",
+          proxies: 1,
+          replicaServiceIds: ["svc-my-rep-1"],
+          volumeIds: ["vol-my-rep-1"],
+        };
+        const rdHa = {
+          groupId: "grp-rd",
+          proxyServiceId: "svc-rd-proxy",
+          proxyName: "rd-1-ha",
+          proxies: 1,
+          replicaServiceIds: ["svc-rd-rep-1"],
+          volumeIds: ["vol-rd-rep-1"],
+        };
+        const mgHa = {
+          groupId: "grp-mg",
+          proxyServiceId: "svc-mg-proxy",
+          proxyName: "mg-1-ha",
+          proxies: 1,
+          replicaServiceIds: ["svc-mg-rep-1"],
+          volumeIds: ["vol-mg-rep-1"],
+        };
+        yield* seedStack(TEST_STACK, {
+          Project: projectSeed("initial"),
+          Pg: createdRow(
+            "Pg",
+            "Railway.Postgres",
+            {
+              project: ref,
+              name: "pg-1",
+              public: false,
+              highAvailability: true,
+              pointInTimeRecovery: true,
+              pooling: { mode: "transaction" },
+            },
+            {
+              serviceId: "svc-pg",
+              name: "pg-1",
+              projectId: "proj-1",
+              environmentId: "env-1",
+              image: "ghcr.io/railwayapp-templates/postgres-ssl:16",
+              imageUpdates: undefined,
+              region: "us-west2",
+              volumeId: "vol-pg",
+              volumeInstanceId: "voli-pg",
+              volumeSizeMB: 5120,
+              backups: [],
+              highAvailability: pgHa,
+              pooler: { serviceId: "svc-pg-bouncer", mode: "transaction" },
+              frontServiceId: "svc-pg-bouncer",
+              tcpProxyId: undefined,
+              tcpProxyDomain: undefined,
+              tcpProxyPort: undefined,
+              user: "postgres",
+              database: "railway",
+              connectionUri: Redacted.make("postgresql://u:p@pg-1.railway.internal:5432/railway"),
+              directConnectionUri: Redacted.make(
+                "postgresql://u:p@pg-1.railway.internal:5432/railway",
+              ),
+              publicConnectionUri: Redacted.make(""),
+              publicDirectConnectionUri: Redacted.make(""),
+              pointInTimeRecovery: true,
+              pointInTimeRecoveryBucketId: "bkt-pg-wal",
+            },
+          ),
+          My: createdRow(
+            "My",
+            "Railway.MySQL",
+            {
+              project: ref,
+              name: "my-1",
+              public: false,
+              highAvailability: true,
+              pointInTimeRecovery: true,
+            },
+            {
+              serviceId: "svc-my",
+              name: "my-1",
+              projectId: "proj-1",
+              environmentId: "env-1",
+              image: "mysql:8",
+              imageUpdates: undefined,
+              region: "us-west2",
+              volumeId: "vol-my",
+              volumeInstanceId: "voli-my",
+              volumeSizeMB: 5120,
+              backups: [],
+              highAvailability: myHa,
+              frontServiceId: "svc-my-proxy",
+              tcpProxyId: undefined,
+              tcpProxyDomain: undefined,
+              tcpProxyPort: undefined,
+              user: "root",
+              database: "railway",
+              connectionUri: Redacted.make("mysql://root:p@my-1.railway.internal:3306/railway"),
+              publicConnectionUri: Redacted.make(""),
+              pointInTimeRecovery: true,
+              pointInTimeRecoveryBucketId: "bkt-my-binlog",
+            },
+          ),
+          Rd: createdRow(
+            "Rd",
+            "Railway.Redis",
+            { project: ref, name: "rd-1", public: false, highAvailability: true },
+            {
+              serviceId: "svc-rd",
+              name: "rd-1",
+              projectId: "proj-1",
+              environmentId: "env-1",
+              image: "redis:7",
+              imageUpdates: undefined,
+              region: "us-west2",
+              port: 6379,
+              privateHost: "rd-1-ha.railway.internal",
+              frontServiceId: "svc-rd-proxy",
+              frontServiceName: "rd-1-ha",
+              volumeId: "vol-rd",
+              volumeInstanceId: "voli-rd",
+              volumeSizeMB: 5120,
+              backups: [],
+              tcpProxyId: undefined,
+              tcpProxyDomain: undefined,
+              tcpProxyPort: undefined,
+              connectionUri: Redacted.make("redis://default:p@rd-1-ha.railway.internal:6379"),
+              publicConnectionUri: Redacted.make(""),
+              highAvailability: rdHa,
+            },
+          ),
+          Mg: createdRow(
+            "Mg",
+            "Railway.Mongo",
+            { project: ref, name: "mg-1", public: false, highAvailability: true },
+            {
+              serviceId: "svc-mg",
+              name: "mg-1",
+              projectId: "proj-1",
+              environmentId: "env-1",
+              image: "mongo:8",
+              imageUpdates: undefined,
+              region: "us-west2",
+              volumeId: "vol-mg",
+              volumeInstanceId: "voli-mg",
+              volumeSizeMB: 5120,
+              backups: [],
+              frontServiceId: "svc-mg-proxy",
+              tcpProxyId: undefined,
+              tcpProxyDomain: undefined,
+              tcpProxyPort: undefined,
+              user: "mongo",
+              connectionUri: Redacted.make("mongodb://mongo:p@mg-1-ha.railway.internal:27017"),
+              publicConnectionUri: Redacted.make(""),
+              highAvailability: mgHa,
+            },
+          ),
+        });
+
+        const expectedPgDeletes = [
+          { name: "WAL archive bucket bkt-pg-wal", type: "Railway.Bucket" },
+          { name: "svc-pg-proxy", type: "Railway.Service" },
+          { name: "svc-pg-rep-1", type: "Railway.Service" },
+          { name: "svc-pg-rep-2", type: "Railway.Service" },
+          { name: "svc-pg-etcd-1", type: "Railway.Service" },
+          { name: "vol-pg-rep-1", type: "Railway.Volume" },
+          { name: "vol-pg-rep-2", type: "Railway.Volume" },
+          { name: "PgBouncer svc-pg-bouncer", type: "Railway.Service" },
+        ];
+
+        // Combined update (rename + volume grow) still reports deletes when disabling features.
+        const combinedDisablePlan = yield* runPlan(
+          TEST_STACK,
+          Effect.gen(function* () {
+            const project = yield* Railway.Project("Project", { description: "initial" });
+            yield* Railway.Postgres("Pg", {
+              project,
+              name: "pg-renamed",
+              volumeSizeMB: 10240,
+              highAvailability: false,
+              pointInTimeRecovery: false,
+              pooling: false,
+            });
+            yield* Railway.MySQL("My", {
+              project,
+              name: "my-1",
+              highAvailability: false,
+              pointInTimeRecovery: false,
+            });
+            yield* Railway.Redis("Rd", { project, name: "rd-1" });
+            yield* Railway.Mongo("Mg", { project, name: "mg-1", highAvailability: false });
+          }),
+        );
+        expect(combinedDisablePlan.resources.Pg).toMatchObject({
+          action: "update",
+          deletes: expectedPgDeletes,
+        });
+        expect(combinedDisablePlan.resources.My).toMatchObject({
+          action: "update",
+          deletes: [
+            { name: "binlog archive bucket bkt-my-binlog", type: "Railway.Bucket" },
+            { name: "svc-my-proxy", type: "Railway.Service" },
+            { name: "svc-my-rep-1", type: "Railway.Service" },
+            { name: "vol-my-rep-1", type: "Railway.Volume" },
+          ],
+        });
+        expect(combinedDisablePlan.resources.Rd).toMatchObject({
+          action: "update",
+          deletes: [
+            { name: "svc-rd-proxy", type: "Railway.Service" },
+            { name: "svc-rd-rep-1", type: "Railway.Service" },
+            { name: "vol-rd-rep-1", type: "Railway.Volume" },
+          ],
+        });
+        expect(combinedDisablePlan.resources.Mg).toMatchObject({
+          action: "update",
+          deletes: [
+            { name: "svc-mg-proxy", type: "Railway.Service" },
+            { name: "svc-mg-rep-1", type: "Railway.Service" },
+            { name: "vol-mg-rep-1", type: "Railway.Volume" },
+          ],
+        });
+
+        // Unresolved sibling prop must not hide planned deletes.
+        const unresolvedSiblingPlan = yield* runPlan(
+          TEST_STACK,
+          Effect.gen(function* () {
+            const project = yield* Railway.Project("Project", { description: "initial" });
+            const fresh = yield* Railway.Service("FreshSvc", {
+              project: ref,
+              image: "hashicorp/http-echo",
+              port: 5678,
+            });
+            yield* Railway.Postgres("Pg", {
+              project,
+              name: Output.map(fresh.url, (url) => url ?? "pg-next"),
+              highAvailability: false,
+              pointInTimeRecovery: false,
+              pooling: false,
+            });
+          }),
+        );
+        expect(unresolvedSiblingPlan.resources.Pg).toMatchObject({
+          action: "update",
+          deletes: expectedPgDeletes,
+        });
+
+        // Keeping features enabled on a non-destructive update reports no deletes.
+        const keepOnPlan = yield* runPlan(
+          TEST_STACK,
+          Effect.gen(function* () {
+            const project = yield* Railway.Project("Project", { description: "initial" });
+            yield* Railway.Postgres("Pg", {
+              project,
+              name: "pg-1",
+              volumeSizeMB: 10240,
+              highAvailability: { proxies: 2 },
+              pointInTimeRecovery: true,
+              pooling: { mode: "session" },
+            });
+          }),
+        );
+        expect(keepOnPlan.resources.Pg?.action).toBe("update");
+        if (keepOnPlan.resources.Pg?.action === "update") {
+          expect(keepOnPlan.resources.Pg.deletes).toBeUndefined();
+        }
+      }),
+    );
+
+    test(
+      "plans imageUpdates across Postgres, MySQL, Mongo, and Redis and validates windows at plan time",
+      Effect.gen(function* () {
+        const ref = { projectId: "proj-1", environmentId: "env-1", workspaceId: "ws-1" };
+        const canonicalPolicy: Railway.ObservedImageUpdates = {
+          type: "patch",
+          tagMode: "semver",
+          schedule: [
+            { day: 0, startHour: 2, endHour: 4 },
+            { day: 6, startHour: 1, endHour: 5 },
+          ],
+        };
+        const seedWithPolicy = (imageUpdates: Railway.ObservedImageUpdates | undefined) =>
+          seedStack(TEST_STACK, {
+            Project: projectSeed("initial"),
+            Pg: createdRow(
+              "Pg",
+              "Railway.Postgres",
+              { project: ref, name: "pg-1", public: false },
+              {
+                serviceId: "svc-pg",
+                name: "pg-1",
+                projectId: "proj-1",
+                environmentId: "env-1",
+                image: "ghcr.io/railwayapp-templates/postgres-ssl:16",
+                imageUpdates,
+                region: "us-west2",
+                volumeId: "vol-pg",
+                volumeInstanceId: "voli-pg",
+                volumeSizeMB: 5120,
+                backups: [],
+                highAvailability: undefined,
+                pooler: undefined,
+                frontServiceId: "svc-pg",
+                tcpProxyId: undefined,
+                tcpProxyDomain: undefined,
+                tcpProxyPort: undefined,
+                user: "postgres",
+                database: "railway",
+                connectionUri: Redacted.make("postgresql://u:p@pg-1.railway.internal:5432/railway"),
+                directConnectionUri: Redacted.make(
+                  "postgresql://u:p@pg-1.railway.internal:5432/railway",
+                ),
+                publicConnectionUri: Redacted.make(""),
+                publicDirectConnectionUri: Redacted.make(""),
+                pointInTimeRecovery: false,
+                pointInTimeRecoveryBucketId: undefined,
+              },
+            ),
+            My: createdRow(
+              "My",
+              "Railway.MySQL",
+              { project: ref, name: "my-1", public: false },
+              {
+                serviceId: "svc-my",
+                name: "my-1",
+                projectId: "proj-1",
+                environmentId: "env-1",
+                image: "mysql:8",
+                imageUpdates,
+                region: "us-west2",
+                volumeId: "vol-my",
+                volumeInstanceId: "voli-my",
+                volumeSizeMB: 5120,
+                backups: [],
+                pointInTimeRecovery: false,
+                pointInTimeRecoveryBucketId: undefined,
+                highAvailability: undefined,
+                frontServiceId: "svc-my",
+                tcpProxyId: undefined,
+                tcpProxyDomain: undefined,
+                tcpProxyPort: undefined,
+                user: "root",
+                database: "railway",
+                connectionUri: Redacted.make("mysql://u:p@my-1.railway.internal:3306/railway"),
+                publicConnectionUri: Redacted.make(""),
+              },
+            ),
+            Mg: createdRow(
+              "Mg",
+              "Railway.Mongo",
+              { project: ref, name: "mg-1", public: false },
+              {
+                serviceId: "svc-mg",
+                name: "mg-1",
+                projectId: "proj-1",
+                environmentId: "env-1",
+                image: "mongo:8",
+                imageUpdates,
+                region: "us-west2",
+                volumeId: "vol-mg",
+                volumeInstanceId: "voli-mg",
+                volumeSizeMB: 5120,
+                backups: [],
+                frontServiceId: "svc-mg",
+                tcpProxyId: undefined,
+                tcpProxyDomain: undefined,
+                tcpProxyPort: undefined,
+                user: "mongo",
+                connectionUri: Redacted.make("mongodb://u:p@mg-1.railway.internal:27017"),
+                publicConnectionUri: Redacted.make(""),
+                highAvailability: undefined,
+              },
+            ),
+            Rd: createdRow(
+              "Rd",
+              "Railway.Redis",
+              { project: ref, name: "rd-1", public: false },
+              {
+                serviceId: "svc-rd",
+                name: "rd-1",
+                projectId: "proj-1",
+                environmentId: "env-1",
+                image: "redis:7",
+                imageUpdates,
+                region: "us-west2",
+                port: 6379,
+                privateHost: "rd-1.railway.internal",
+                frontServiceId: "svc-rd",
+                frontServiceName: "rd-1",
+                volumeId: "vol-rd",
+                volumeInstanceId: "voli-rd",
+                volumeSizeMB: 5120,
+                backups: [],
+                tcpProxyId: undefined,
+                tcpProxyDomain: undefined,
+                tcpProxyPort: undefined,
+                user: "default",
+                connectionUri: Redacted.make("redis://default:p@rd-1.railway.internal:6379"),
+                publicConnectionUri: Redacted.make(""),
+                highAvailability: undefined,
+              },
+            ),
+          });
+
+        // 1. Setting imageUpdates plans an in-place update with no deletes.
+        yield* seedWithPolicy(undefined);
+        const setPlan = yield* runPlan(
+          TEST_STACK,
+          Effect.gen(function* () {
+            const project = yield* Railway.Project("Project", { description: "initial" });
+            const imageUpdates: Railway.ImageUpdates = {
+              type: "patch",
+              tagMode: "semver",
+              schedule: [{ day: 6, startHour: 2, endHour: 6 }],
+            };
+            yield* Railway.Postgres("Pg", { project, name: "pg-1", imageUpdates });
+            yield* Railway.MySQL("My", { project, name: "my-1", imageUpdates });
+            yield* Railway.Mongo("Mg", { project, name: "mg-1", imageUpdates });
+            yield* Railway.Redis("Rd", { project, name: "rd-1", imageUpdates });
+          }),
+        );
+        for (const id of ["Pg", "My", "Mg", "Rd"] as const) {
+          const entry = setPlan.resources[id];
+          expect(entry?.action).toBe("update");
+          if (entry?.action === "update") {
+            expect(entry.deletes).toBeUndefined();
+          }
+        }
+
+        // 2. Reordered schedule windows matching canonical output.imageUpdates plan noop.
+        yield* seedWithPolicy(canonicalPolicy);
+        const reorderedPlan = yield* runPlan(
+          TEST_STACK,
+          Effect.gen(function* () {
+            const project = yield* Railway.Project("Project", { description: "initial" });
+            const imageUpdates: Railway.ImageUpdates = {
+              type: "patch",
+              tagMode: "semver",
+              schedule: [
+                { day: 6, startHour: 1, endHour: 5 },
+                { day: 0, startHour: 2, endHour: 4 },
+              ],
+            };
+            yield* Railway.Postgres("Pg", { project, name: "pg-1", imageUpdates });
+            yield* Railway.MySQL("My", { project, name: "my-1", imageUpdates });
+            yield* Railway.Mongo("Mg", { project, name: "mg-1", imageUpdates });
+            yield* Railway.Redis("Rd", { project, name: "rd-1", imageUpdates });
+          }),
+        );
+        for (const id of ["Pg", "My", "Mg", "Rd"] as const) {
+          expect(reorderedPlan.resources[id]?.action).toBe("noop");
+        }
+
+        // 3. Omitting imageUpdates when output.imageUpdates is set leaves Railway's policy alone (noop).
+        const omittedPlan = yield* runPlan(
+          TEST_STACK,
+          Effect.gen(function* () {
+            const project = yield* Railway.Project("Project", { description: "initial" });
+            yield* Railway.Postgres("Pg", { project, name: "pg-1" });
+            yield* Railway.MySQL("My", { project, name: "my-1" });
+            yield* Railway.Mongo("Mg", { project, name: "mg-1" });
+            yield* Railway.Redis("Rd", { project, name: "rd-1" });
+          }),
+        );
+        for (const id of ["Pg", "My", "Mg", "Rd"] as const) {
+          expect(omittedPlan.resources[id]?.action).toBe("noop");
+        }
+
+        // 4. Invalid schedule windows fail at plan time with ServiceImageUpdatesInvalid across all 4 DBs.
+        const badPolicy: Railway.ImageUpdates = {
+          type: "patch",
+          schedule: [{ day: 6, startHour: 6, endHour: 2 }],
+        };
+        for (const make of [
+          (project: Railway.Project) =>
+            Railway.Postgres("Pg", { project, name: "pg-1", imageUpdates: badPolicy }),
+          (project: Railway.Project) =>
+            Railway.MySQL("My", { project, name: "my-1", imageUpdates: badPolicy }),
+          (project: Railway.Project) =>
+            Railway.Mongo("Mg", { project, name: "mg-1", imageUpdates: badPolicy }),
+          (project: Railway.Project) =>
+            Railway.Redis("Rd", { project, name: "rd-1", imageUpdates: badPolicy }),
+        ]) {
+          const failure = yield* runPlan(
+            TEST_STACK,
+            Effect.gen(function* () {
+              const project = yield* Railway.Project("Project", { description: "initial" });
+              yield* make(project);
+            }),
+          ).pipe(Effect.flip);
+          expect(failure).toBeInstanceOf(Railway.ServiceImageUpdatesInvalid);
+        }
+      }),
+    );
   },
 );

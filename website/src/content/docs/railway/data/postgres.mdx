@@ -1,32 +1,37 @@
 ---
 title: Postgres
-description: Official SSL Postgres in a Project. Bind Railway.ConnectPostgres and query with Drizzle or SQL.
+description: Railway's own Postgres template in a Project, with HA, pooling, PITR and backups. Bind Railway.ConnectPostgres and query with Drizzle or SQL.
 ---
 
-A [`Railway.Postgres`](/providers/railway/postgres) is Postgres as a
-Service: the official
-`ghcr.io/railwayapp-templates/postgres-ssl:16` image, a Volume at
-`/var/lib/postgresql/data`, `POSTGRES_*` / `DATABASE_URL` variables,
-and an optional TCP proxy for the public URL.
+A [`Railway.Postgres`](/providers/railway/postgres) is Railway's own
+Postgres template, deployed as shipped: the same `postgres` template
+`railway add --database postgres` deploys, with its image, Volume,
+credentials and `DATABASE_URL` variables. Railway's dashboard and CLI
+flows keep working on it, and Alchemy drives high availability,
+connection pooling, point-in-time recovery, backups and disk size
+through props.
 
-Private hostname is `{name}.railway.internal`. From a
+Private hostname defaults to `{name}.railway.internal`. From a
 [Service](/railway/compute/services), yield
 [`ConnectPostgres`](/providers/railway/connectpostgres). From a
 laptop, use `publicConnectionUri`.
 
 ## Create Postgres
 
-Pass a Project. Alchemy generates a unique name, password, volume,
-and a public TCP proxy.
+Pass a Project. Railway's template generates the user, password and
+database, and Alchemy generates a unique name. The database is private;
+set `public: true` for a public TCP proxy.
 
 ```typescript
 const site = yield* Railway.Project("Site");
 const db = yield* Railway.Postgres("Db", { project: site });
 ```
 
-:::caution[Changing `project` replaces Postgres]
-A new service + volume are created in the new Project. The old
-service and volume are deleted. Data is not copied.
+:::caution[Changing `project` or `environment` replaces Postgres]
+A new service + volume are created in the new Project or environment.
+The old service and volume are deleted. Data is not copied. Dropping
+`environment` counts as a change when Postgres was placed in another
+environment: it moves to the project's primary environment.
 :::
 
 ## Connect from a Service
@@ -51,7 +56,7 @@ export default class Api extends Railway.Service<Api>()(
     return {
       fetch: Effect.gen(function* () {
         const rows = yield* db.execute("select 1 as ok");
-        return HttpServerResponse.json({ rows });
+        return yield* HttpServerResponse.json({ rows });
       }),
     };
   }).pipe(Effect.provide(Railway.ConnectPostgresHttp)),
@@ -59,8 +64,10 @@ export default class Api extends Railway.Service<Api>()(
 ```
 
 `connectionString` is the private URI
-(`{name}.railway.internal:5432`). Both come from `Railway.Postgres`,
-packed into the Service env — not `Config.Redacted`.
+(`{name}.railway.internal:5432` by default), through PgBouncer when the
+database has `pooling`. `directConnectionString` bypasses PgBouncer, for
+migrations. Both come from `Railway.Postgres`, packed into the Service
+env as `DATABASE_URL` and `DIRECT_DATABASE_URL`, not `Config.Redacted`.
 
 To store Railway's `${{Db.DATABASE_URL}}` template instead of a
 resolved URI, pass [`Railway.ref`](/providers/railway/ref)
@@ -69,49 +76,197 @@ resolved URI, pass [`Railway.ref`](/providers/railway/ref)
 
 ## Public TCP
 
-`public` (default `true`) creates a TCP proxy on 5432.
-`publicConnectionUri` is `{domain}:{proxyPort}` for laptop access
-and deploy-time migrations. In-service connections always use the
-private hostname.
+`public: true` creates a TCP proxy on 5432 of the service clients
+connect through: PgBouncer with `pooling`, HAProxy with `highAvailability`,
+otherwise the database itself. Without it the database
+is private, as Railway deploys databases: the proxy Postgres made is deleted,
+and a separate [`TcpProxy`](/railway/networking#tcp-proxies) on 5432 is
+left alone.
+`publicConnectionUri` is `{domain}:{proxyPort}` for laptop access.
+In-service connections always use the private hostname.
+
+All four URIs carry the password, so `connectionUri`,
+`directConnectionUri`, `publicConnectionUri`, and
+`publicDirectConnectionUri` are `Redacted`: plan, drift and log output show
+them masked, and configured state encryption seals them. Without state
+encryption, state stores the plain value inside a `Redacted` marker, so
+keep the [state store](/state-store) private or encrypted. Unwrap one with
+`Redacted.value` where a plain string is expected
+(`Output.map(db.publicConnectionUri, Redacted.value)`); `env:
+{ DATABASE_URL: db.connectionUri }` on a Service or Function needs no
+unwrap.
 
 ```typescript
 const db = yield* Railway.Postgres("Db", {
   project: site,
-  public: false,
+  public: true,
 });
 ```
 
 Attach a standalone [`TcpProxy`](/railway/networking#tcp-proxies)
-when you need public TCP on a Redis service, or on Postgres created
-with `public: false`.
+when you need public TCP on a custom [`Service`](/railway/compute/services),
+or on Postgres created with `public: false`.
 
-## Image
+:::caution[`public` defaults to `false`]
+`public` used to default to `true`. On a template-linked Postgres (such as
+one adopted with `--adopt`) deployed without `public`, omitting `public`
+removes its TCP proxy on the next deploy and makes `publicConnectionUri`
+empty; set `public: true` before that deploy to keep the proxy. Plain-image
+Postgres services created by earlier versions of Alchemy fail upfront with
+`Railway.PostgresTemplateMismatch` before touching the proxy.
+:::
 
-Default is Postgres 16 with SSL. Pass `image` to pin another tag.
+## High availability
+
+`highAvailability: true` (or an options object) converts the database to
+Railway's Patroni cluster, as the dashboard's Convert to HA does: the service
+becomes the primary, replicas copy its data, and etcd and HAProxy join it. The
+replicas and etcd nodes are named `<name>-2`, `<name>-3` and so on, and HAProxy
+`<name>-ha`. Alchemy first takes a backup named `alchemy-before-ha` when
+Railway allows it. Connections drop once, and `connectionUri` and the public
+proxy move to the HAProxy service.
 
 ```typescript
 const db = yield* Railway.Postgres("Db", {
   project: site,
-  image: "ghcr.io/railwayapp-templates/postgres-ssl:17",
+  highAvailability: { replicas: 2, proxies: 2 },
 });
 ```
 
-## Superuser
+`highAvailability.proxies` changes in place. `highAvailability.replicas` and
+`highAvailability.coordinators` are fixed once the cluster runs: a change fails
+with `PostgresHighAvailabilityReplicasImmutable`. Change them in Railway's
+dashboard, or turn `highAvailability` off and on again.
 
-`user` (default `postgres`) and `database` (default `railway`) are
-create-only. Wrap `password` with `Redacted.make(...)`. If omitted,
-a password is generated on first create.
+Setting `highAvailability: false` or removing `highAvailability` reverts to a
+standalone database. Railway refuses unless the original service is the
+cluster's leader. The service keeps the cluster image and its data, and Alchemy
+deletes the replicas and their volumes.
+
+## Connection pooling
+
+`pooling` adds Railway's PgBouncer in front of the database.
+`connectionUri` goes through PgBouncer and `directConnectionUri`
+bypasses it. Removing `pooling` deletes PgBouncer, and both URIs point
+at the database again.
 
 ```typescript
-import * as Redacted from "effect/Redacted";
-
 const db = yield* Railway.Postgres("Db", {
   project: site,
-  user: "app",
-  database: "app",
-  password: Redacted.make("…"),
+  pooling: { mode: "transaction" },
 });
 ```
+
+## Point-in-time recovery
+
+`pointInTimeRecovery: true` archives WAL to a Railway bucket, so Railway can
+restore the database to any moment in roughly the last four weeks. A restore
+forks a new service in Railway's dashboard (or via
+`Railway.restoreVolumePITR`). Turning `pointInTimeRecovery` off, or destroying
+the database, deletes the bucket and its archive.
+
+```typescript
+const db = yield* Railway.Postgres("Db", {
+  project: site,
+  pointInTimeRecovery: true,
+});
+```
+
+## Backups and volume size
+
+`backups` sets the scheduled backups of every data node's Volume, and
+`[]` clears them. `volumeSizeMB` grows every data node's Volume, in MB. A
+Volume cannot shrink: a smaller `volumeSizeMB` fails with
+`PostgresVolumeSizeCannotShrink` before anything changes.
+
+```typescript
+const db = yield* Railway.Postgres("Db", {
+  project: site,
+  backups: ["daily", "weekly"],
+  volumeSizeMB: 100_000,
+});
+```
+
+## Region
+
+Pass `region` to place the service and its Volume. Changing it later
+moves the database in place: Railway migrates the Volume, and the
+service, the Volume and the data stay. If Railway does not finish the
+move, the deploy fails with `PostgresRegionMoveFailed` and the database
+is never recreated. See [Regions](/railway/compute/regions).
+
+```typescript
+const db = yield* Railway.Postgres("Db", {
+  project: site,
+  region: "europe-west4-drams3a",
+});
+```
+
+:::caution[A region move restarts Postgres]
+The database is down while Railway copies the Volume. Take a
+[`VolumeBackup`](/railway/data/volumes#backups) of `volumeId` first.
+:::
+
+## Image updates
+
+`imageUpdates` configures Railway's image auto-update policy
+(`source.autoUpdates`): `type` (`disabled`, `patch`, or `minor`), `tagMode`
+(`semver` or `sha`), and weekly UTC `schedule` windows. Omitting
+`imageUpdates` leaves Railway's existing policy untouched, `schedule: []`
+clears scheduled windows, and policy changes apply without redeploying the
+database.
+
+```typescript
+const db = yield* Railway.Postgres("Db", {
+  project: site,
+  imageUpdates: {
+    type: "patch",
+    tagMode: "semver",
+    schedule: [{ day: 6, startHour: 2, endHour: 6 }],
+  },
+});
+```
+
+## Rotate the password
+
+Railway changes a database password only by generating a new one.
+Change `passwordRotation` to any new value and the next deploy
+regenerates it. Services and Functions given `db.connectionUri`
+redeploy with it.
+
+```typescript
+const db = yield* Railway.Postgres("Db", {
+  project: site,
+  passwordRotation: 2, // was 1
+});
+```
+
+## Migrating from an earlier alchemy Railway.Postgres
+
+A database created by an earlier version of alchemy's provider, which
+deployed a plain image instead of Railway's template, is not upgraded
+in place: `reconcile` refuses it with `Railway.PostgresTemplateMismatch`
+before making any cloud write, leaving data and existing proxies
+untouched, while `read` and `lookup` keep working.
+
+**Recommended path (before upgrading):** Add `RemovalPolicy.retain()` to
+the existing database and run `alchemy deploy` while still on the prior
+release. Then upgrade, remove the old declaration (referencing it via
+`Railway.Postgres.lookup({ projectId, environmentId, serviceId })` if
+services still need its URI during cutover), deploy a new managed
+`Railway.Postgres` under a new logical id, copy the data with `pg_dump`
+and `pg_restore`, switch your bindings to the new database, and delete
+the old service in Railway.
+
+**If you already upgraded first:** Add `RemovalPolicy.retain()` to the
+existing database and run `alchemy deploy`. Alchemy persists the retain
+policy before `reconcile` fails with `Railway.PostgresTemplateMismatch`
+and makes no cloud writes. On the next deploy, remove the old declaration
+(referencing it with `Railway.Postgres.lookup({ projectId, environmentId, serviceId })`
+during cutover if needed) so Alchemy drops it from state without deleting
+the database, then deploy the new `Railway.Postgres` under a new logical
+id, copy data with `pg_dump` and `pg_restore`, switch bindings, and
+delete the old service in Railway.
 
 ## Module-scope declarations
 

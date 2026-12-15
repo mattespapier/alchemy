@@ -1,15 +1,16 @@
 import * as Railway from "@alchemy.run/railway";
 import { RailwayAuth } from "@alchemy.run/railway/AuthProvider";
 import { fromAuthProvider } from "@alchemy.run/railway/Credentials";
+import { projectGroups, waitForPatches } from "@alchemy.run/railway/GraphQL";
 import { assert, describe, expect } from "@alchemy.run/test";
-import * as Test from "@alchemy.run/test/Alchemy";
 import { Query } from "@distilled.cloud/core/query";
 import { GraphQLLive, Railway as RailwayApi } from "@distilled.cloud/railway";
 import * as MysqlClient from "@effect/sql-mysql2/MysqlClient";
 import * as Alchemy from "alchemy";
-import { adopt, OwnedBySomeoneElse } from "alchemy/AdoptPolicy";
+import { adopt } from "alchemy/AdoptPolicy";
 import * as Provider from "alchemy/Provider";
 import * as Data from "effect/Data";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as HttpClient from "effect/http/HttpClient";
 import * as Layer from "effect/Layer";
@@ -17,24 +18,31 @@ import * as Redacted from "effect/Redacted";
 import { MinimumLogLevel } from "effect/References";
 import * as Result from "effect/Result";
 import * as Schedule from "effect/Schedule";
+import { testName } from "../names.ts";
+import { waitUntilBucketGone } from "./bucketQueries.ts";
+import { childrenOf, readBackupKinds, readTemplateId } from "./databaseQueries.ts";
+import { expectSettled } from "./expectSettled.ts";
 import MySQLApi, { Db, Site } from "./fixtures/mysql-api.ts";
-import { railwayApi } from "./limit.ts";
 import { expectFound } from "./lookup.ts";
+import { makeRailwayPartitionTest, makeRailwayTest } from "./railwayTest.ts";
+import { expectSealedRow, forgetRow, writeLegacyRow } from "./redactedState.ts";
+import { placedRegions, volumeRegion } from "./regionPlacement.ts";
 import {
-  createForeignDatabase,
-  expectSealedRow,
-  forgetRow,
-  writeLegacyRow,
-} from "./redactedState.ts";
-import { suitePartition } from "./suiteProject.ts";
+  deleteService,
+  readPrivateDomain,
+  readRenderedServiceVariables,
+  waitUntilGone as waitUntilServiceGone,
+} from "./serviceQueries.ts";
+import { readVariables as readServiceVariables } from "./variableQueries.ts";
 import { waitUntilVolumeGone } from "./waitUntilVolumeGone.ts";
 
-const { test } = Test.make({ limit: railwayApi, providers: Railway.providers() });
+const { partition: sharedPartition, inPartition } = makeRailwayPartitionTest(
+  { providers: Railway.providers() },
+  "MySQL",
+  { ownProject: true },
+);
 
 const logLevel = Effect.provideService(MinimumLogLevel, process.env.DEBUG ? "Debug" : "Info");
-
-// Compares hosts, so a failing assertion never prints the password.
-const hostOf = (uri: Redacted.Redacted<string>) => new URL(Redacted.value(uri)).hostname;
 
 const distilled = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
   effect.pipe(
@@ -48,16 +56,20 @@ const firstOk = (rows: unknown): unknown => {
   return (rows[0] as { ok?: unknown }).ok;
 };
 
+/** Host of a `Redacted` URI, or the value's `typeof`, so a failure never prints the password. */
+const redactedHost = (uri: unknown): string | undefined =>
+  Redacted.isRedacted(uri) ? /@([^@:/]+):\d+\//.exec(String(Redacted.value(uri)))?.[1] : typeof uri;
+
 const selectOne = Effect.fn(
-  function* (_url: Redacted.Redacted<string>) {
+  function* (_uri: Redacted.Redacted<string>) {
     const sql = yield* MysqlClient.MysqlClient;
     return yield* sql`select 1 as ok`;
   },
-  (effect, url) =>
+  (effect, uri) =>
     effect.pipe(
       Effect.provide(
         MysqlClient.layer({
-          url,
+          url: uri,
           maxConnections: 1,
           poolConfig: { connectTimeout: 5_000 },
         }),
@@ -70,14 +82,6 @@ const selectOne = Effect.fn(
       Effect.retry({ schedule: Schedule.spaced("3 seconds"), times: 10 }),
     ),
 );
-
-const readVariables = Query.fn((projectId: string, environmentId: string, serviceId: string) =>
-  RailwayApi.variables({ projectId, environmentId, serviceId, unrendered: true }),
-);
-
-const readServiceDeletedAt = Query.fn((id: string) => ({
-  deletedAt: RailwayApi.service({ id }).deletedAt,
-}));
 
 const readService = Query.fn((id: string) => {
   const service = RailwayApi.service({ id });
@@ -94,7 +98,6 @@ const readServiceInstance = Query.fn((environmentId: string, serviceId: string) 
   return {
     serviceId: instance.serviceId,
     image: instance.source.image,
-    startCommand: instance.startCommand,
   };
 });
 
@@ -105,8 +108,83 @@ const readVolumeInstance = Query.fn((id: string) => {
     volumeId: volume.volumeId,
     mountPath: volume.mountPath,
     serviceId: volume.serviceId,
+    sizeMB: volume.sizeMB,
   };
 });
+
+const createMysqlService = Query.fn(
+  (input: {
+    projectId: string;
+    environmentId: string;
+    name: string;
+    image: string;
+    variables: Record<string, string>;
+  }) => ({
+    id: RailwayApi.serviceCreate({
+      input: {
+        projectId: input.projectId,
+        environmentId: input.environmentId,
+        name: input.name,
+        variables: Redacted.make(input.variables),
+        source: { image: input.image },
+      },
+    }).id,
+  }),
+);
+
+const readTemplateLink = Query.fn((id: string) => ({
+  templateId: RailwayApi.service({ id }).templateId,
+}));
+
+const readPitrEstimate = Query.fn((volumeInstanceId: string, targetTimestamp: string) =>
+  RailwayApi.volumeInstancePitrRestoreEstimate({ volumeInstanceId, targetTimestamp }).pipe(
+    Query.map((estimate) => ({ likelyToFit: estimate.likelyToFit })),
+  ),
+);
+
+const readPlanLimit = Query.fn((projectId: string) => ({
+  limit: RailwayApi.project({ id: projectId }).subscriptionPlanLimit,
+}));
+
+const readEnvironmentConfig = Query.fn((id: string) => ({
+  config: RailwayApi.environment({ id }).config,
+}));
+
+const readEnvironmentVolumes = Query.fn((environmentId: string, projectId: string) =>
+  RailwayApi.environment({ id: environmentId, projectId })
+    .volumeInstances({ first: 50 })
+    .pipe(
+      Query.map((instance) => ({ volumeId: instance.volumeId, deletedAt: instance.deletedAt })),
+    ),
+);
+
+const groupLive = (environmentId: string, groupId: string) =>
+  distilled(readEnvironmentConfig(environmentId)).pipe(
+    Effect.map(({ config }) => {
+      const group = (config.groups ?? {})[groupId];
+      return group != null && group.isDeleted !== true;
+    }),
+    Effect.repeat({ schedule: Schedule.spaced("3 seconds"), until: (live) => !live, times: 20 }),
+  );
+
+/** Writes a marker row when `write` is set, then returns the markers the database holds. */
+const keptMarkers = Effect.fn(
+  function* (_uri: Redacted.Redacted<string>, write: boolean) {
+    const sql = yield* MysqlClient.MysqlClient;
+    yield* sql`create table if not exists alchemy_ha_marker (v varchar(16))`;
+    if (write) yield* sql`insert into alchemy_ha_marker values ('kept')`;
+    const rows = yield* sql<{ v: string }>`select v from alchemy_ha_marker`;
+    return rows.map((row) => row.v);
+  },
+  (effect, uri) =>
+    effect.pipe(
+      Effect.provide(
+        MysqlClient.layer({ url: uri, maxConnections: 1, poolConfig: { connectTimeout: 10_000 } }),
+      ),
+      Effect.timeout("20 seconds"),
+      Effect.retry({ schedule: Schedule.spaced("5 seconds"), times: 12 }),
+    ),
+);
 
 const readTcpProxies = Query.fn((environmentId: string, serviceId: string) =>
   RailwayApi.tcpProxies({ environmentId, serviceId }).pipe(
@@ -121,36 +199,9 @@ const readTcpProxies = Query.fn((environmentId: string, serviceId: string) =>
   ),
 );
 
-const asVariableMap = (variables: unknown): Record<string, string> => {
-  // distilled marks the variables map sensitive, so it arrives as Redacted.
-  const value = Redacted.isRedacted(variables) ? Redacted.value(variables) : variables;
-  if (value === null || typeof value !== "object" || Array.isArray(value)) {
-    return {};
-  }
-  const out: Record<string, string> = {};
-  for (const [key, item] of Object.entries(value)) {
-    if (typeof item === "string") {
-      out[key] = item;
-    }
-  }
-  return out;
-};
-
-const readServiceVariables = (projectId: string, environmentId: string, serviceId: string) =>
-  readVariables(projectId, environmentId, serviceId).pipe(
-    Effect.map(asVariableMap),
+const readRenderedVariables = (projectId: string, environmentId: string, serviceId: string) =>
+  readRenderedServiceVariables(projectId, environmentId, serviceId).pipe(
     Effect.catchTag("RailwayNotFound", () => Effect.succeed({} as Record<string, string>)),
-  );
-
-const waitUntilServiceGone = (serviceId: string) =>
-  readServiceDeletedAt(serviceId).pipe(
-    Effect.map((service) => (service.deletedAt != null ? ("gone" as const) : ("found" as const))),
-    Effect.catchTag("RailwayNotFound", () => Effect.succeed("gone" as const)),
-    Effect.repeat({
-      schedule: Schedule.spaced("1 second"),
-      until: (status) => status === "gone",
-      times: 10,
-    }),
   );
 
 class NotReady extends Data.TaggedError("NotReady")<{ status: number; body?: unknown }> {
@@ -160,6 +211,37 @@ class NotReady extends Data.TaggedError("NotReady")<{ status: number; body?: unk
       : `status ${this.status}: ${JSON.stringify(this.body)}`;
   }
 }
+
+const uriPassword = (uri: Redacted.Redacted<string>): string | undefined => {
+  const raw = /^\w+:\/\/[^:]+:([^@]+)@/.exec(Redacted.value(uri))?.[1];
+  return raw === undefined ? undefined : decodeURIComponent(raw);
+};
+
+// Cloud test hosts cannot reach a TCP proxy, so the markers go through a Function on the private network.
+const markers = (url: string, path: string) =>
+  Effect.gen(function* () {
+    const client = yield* HttpClient.HttpClient;
+    return yield* client.get(`${url}${path}`).pipe(
+      Effect.timeoutOrElse({
+        duration: "15 seconds",
+        orElse: () => Effect.fail(new NotReady({ status: 0 })),
+      }),
+      Effect.flatMap((res) =>
+        res.status === 200
+          ? res.json.pipe(Effect.mapError(() => new NotReady({ status: res.status })))
+          : res.text.pipe(
+              Effect.orElseSucceed(() => ""),
+              Effect.flatMap((body) => Effect.fail(new NotReady({ status: res.status, body }))),
+            ),
+      ),
+      Effect.map((body) => (body as { markers?: Array<string> }).markers ?? []),
+      Effect.retry({
+        while: (e) => e._tag === "HttpClientError" || e._tag === "NotReady",
+        schedule: Schedule.spaced("5 seconds"),
+        times: 8,
+      }),
+    );
+  });
 
 const FixtureStack = Alchemy.Stack(
   "RailwayMySQLFixture",
@@ -174,23 +256,54 @@ const FixtureStack = Alchemy.Stack(
       serviceId: api.serviceId,
       url: api.url,
       publicConnectionUri: db.publicConnectionUri,
-      mode: "effect" as const,
     };
   }),
 );
 
-test.provider(
-  "create, select 1, update, list, and delete mysql",
+const mysqlLoginRefused = (uri: Redacted.Redacted<string>) =>
+  Effect.gen(function* () {
+    const sql = yield* MysqlClient.MysqlClient;
+    return yield* sql`select 1 as ok`;
+  }).pipe(
+    Effect.provide(
+      MysqlClient.layer({
+        url: uri,
+        maxConnections: 1,
+        poolConfig: { connectTimeout: 5_000 },
+      }),
+    ),
+    Effect.timeout("10 seconds"),
+    Effect.flip,
+    Effect.map(
+      (error) =>
+        ("reason" in error &&
+          typeof error.reason === "object" &&
+          error.reason !== null &&
+          "_tag" in error.reason &&
+          error.reason._tag === "AuthenticationError") ||
+        /access denied/i.test(String(error)),
+    ),
+    Effect.orElseSucceed(() => false),
+  );
+
+inPartition(
+  "create, select 1, rotate password, rename, list, and delete mysql",
   (stack) =>
     Effect.gen(function* () {
       yield* stack.destroy();
 
-      const program = Effect.gen(function* () {
-        const { project, environment } = yield* suitePartition;
-        const db = yield* Railway.MySQL("Db", { project, environment });
-        return { project, environment, db };
-      });
-      const created = yield* stack.deploy(program);
+      const program = (props?: { public?: boolean; name?: string; passwordRotation?: number }) =>
+        Effect.gen(function* () {
+          const { project, environment } = yield* sharedPartition;
+          const db = yield* Railway.MySQL("Db", {
+            project,
+            environment,
+            ...(props !== undefined ? props : {}),
+          });
+          return { project, environment, db };
+        });
+
+      const created = yield* stack.deploy(program({ public: true }));
       yield* expectFound(
         Railway.MySQL.lookup({
           projectId: created.db.projectId,
@@ -200,141 +313,189 @@ test.provider(
         created.db,
       );
 
-      expect(created.db.serviceId).toEqual(expect.any(String));
-      expect(created.db.serviceId.length).toBeGreaterThan(0);
-      expect(created.db.projectId).toEqual(created.project.projectId);
-      expect(created.db.environmentId).toEqual(created.environment.environmentId);
-      expect(created.db.name).toEqual(expect.any(String));
-      expect(created.db.name.length).toBeGreaterThan(0);
-      expect(created.db.name.length).toBeLessThanOrEqual(32);
       expect(created.db.name).toMatch(/^[a-z][a-z0-9-]*$/);
-      expect(created.db.user).toEqual("root");
-      expect(created.db.database).toEqual("railway");
-      expect(created.db.volumeId.length).toBeGreaterThan(0);
-      expect(created.db.volumeInstanceId.length).toBeGreaterThan(0);
-      expect(created.db.tcpProxyId).toEqual(expect.any(String));
-      expect(created.db.tcpProxyDomain).toEqual(expect.any(String));
-      expect(created.db.tcpProxyDomain).toContain("proxy.rlwy.net");
-      expect(created.db.tcpProxyPort).toEqual(expect.any(Number));
-      expect(created.db.tcpProxyPort).toBeGreaterThan(0);
-      expect(hostOf(created.db.connectionUri)).toEqual(`${created.db.name}.railway.internal`);
-      assert(created.db.tcpProxyDomain !== undefined);
-      expect(hostOf(created.db.publicConnectionUri)).toEqual(created.db.tcpProxyDomain);
+      expect(created.db.name.length).toBeLessThanOrEqual(32);
+      expect({
+        projectId: created.db.projectId,
+        environmentId: created.db.environmentId,
+        user: created.db.user,
+        database: created.db.database,
+        hasVolume: created.db.volumeId.length > 0 && created.db.volumeInstanceId.length > 0,
+        proxyDomain: created.db.tcpProxyDomain?.includes("proxy.rlwy.net"),
+        proxyPort: (created.db.tcpProxyPort ?? 0) > 0,
+        privateHost: redactedHost(created.db.connectionUri),
+        publicHost: redactedHost(created.db.publicConnectionUri),
+      }).toEqual({
+        projectId: created.project.projectId,
+        environmentId: created.environment.environmentId,
+        user: "root",
+        database: "railway",
+        hasVolume: true,
+        proxyDomain: true,
+        proxyPort: true,
+        privateHost: `${created.db.name}.railway.internal`,
+        publicHost: created.db.tcpProxyDomain,
+      });
 
       const fetched = yield* readService(created.db.serviceId);
-      expect(fetched.id).toEqual(created.db.serviceId);
-      expect(fetched.name).toEqual(created.db.name);
-      expect(fetched.projectId).toEqual(created.db.projectId);
-      expect(fetched.deletedAt).toBeNull();
-
       const instance = yield* readServiceInstance(created.db.environmentId, created.db.serviceId);
-      expect(instance.serviceId).toEqual(created.db.serviceId);
-      expect(instance.image).toEqual(expect.stringContaining("mysql"));
-      expect(instance.startCommand).toEqual(Railway.DEFAULT_MYSQL_START_COMMAND);
+      expect({
+        id: fetched.id,
+        name: fetched.name,
+        projectId: fetched.projectId,
+        deletedAt: fetched.deletedAt,
+        instanceServiceId: instance.serviceId,
+        imageHasMysql: (instance.image ?? "").includes("mysql"),
+        templateId: (yield* readTemplateLink(created.db.serviceId)).templateId,
+      }).toEqual({
+        id: created.db.serviceId,
+        name: created.db.name,
+        projectId: created.db.projectId,
+        deletedAt: null,
+        instanceServiceId: created.db.serviceId,
+        imageHasMysql: true,
+        templateId: (yield* readTemplateId("mysql")).id,
+      });
 
       const volume = yield* readVolumeInstance(created.db.volumeInstanceId);
-      expect(volume.id).toEqual(created.db.volumeInstanceId);
-      expect(volume.volumeId).toEqual(created.db.volumeId);
-      expect(volume.mountPath).toEqual("/var/lib/mysql");
-      expect(volume.serviceId).toEqual(created.db.serviceId);
+      expect({
+        id: volume.id,
+        volumeId: volume.volumeId,
+        mountPath: volume.mountPath,
+        serviceId: volume.serviceId,
+      }).toEqual({
+        id: created.db.volumeInstanceId,
+        volumeId: created.db.volumeId,
+        mountPath: "/var/lib/mysql",
+        serviceId: created.db.serviceId,
+      });
 
       const proxies = yield* readTcpProxies(created.db.environmentId, created.db.serviceId);
       const liveProxy = proxies.find(
         (proxy) => proxy.deletedAt == null && proxy.syncStatus !== "DELETED",
       );
-      expect(liveProxy).toBeDefined();
-      expect(liveProxy?.id).toEqual(created.db.tcpProxyId);
-      expect(liveProxy?.applicationPort).toEqual(3306);
+      expect({ id: liveProxy?.id, applicationPort: liveProxy?.applicationPort }).toEqual({
+        id: created.db.tcpProxyId,
+        applicationPort: 3306,
+      });
 
-      const vars = yield* readServiceVariables(
+      const vars = yield* readRenderedVariables(
         created.db.projectId,
         created.db.environmentId,
         created.db.serviceId,
       );
-      expect(vars.MYSQLHOST).toEqual("${{RAILWAY_PRIVATE_DOMAIN}}");
-      expect(vars.MYSQLPORT).toEqual("3306");
-      expect(vars.MYSQLUSER).toEqual("root");
-      expect((vars.MYSQLPASSWORD ?? "").length).toBeGreaterThan(0);
-      expect(vars.MYSQLDATABASE).toEqual("railway");
-      expect((vars[Railway.MYSQL_URL_SECRET] ?? "").length).toBeGreaterThan(0);
-      expect((vars[Railway.MYSQL_PUBLIC_URL_SECRET] ?? "").length).toBeGreaterThan(0);
-
-      const password = vars.MYSQLPASSWORD;
-      assert(password !== undefined && password.length > 0);
-      yield* expectSealedRow(stack, "Db", password);
-      // A row written before the URIs were Redacted holds plain strings.
-      yield* writeLegacyRow(stack, "Db", password, ["connectionUri", "publicConnectionUri"]);
-      expect((yield* stack.plan(program)).resources.Db?.action).toEqual("update");
+      expect({
+        host: vars.MYSQLHOST,
+        port: vars.MYSQLPORT,
+        user: vars.MYSQLUSER,
+        hasPassword: (vars.MYSQLPASSWORD ?? "").length > 0,
+        database: vars.MYSQLDATABASE,
+        hasUrl: (vars[Railway.MYSQL_URL_SECRET] ?? "").length > 0,
+      }).toEqual({
+        host: yield* readPrivateDomain(
+          created.db.projectId,
+          created.db.environmentId,
+          created.db.serviceId,
+        ),
+        port: "3306",
+        user: "root",
+        hasPassword: true,
+        database: "railway",
+        hasUrl: true,
+      });
 
       const provider = yield* Provider.findProvider(Railway.MySQL);
-      yield* Effect.logDebug("MySQL test: provider.list started");
-      const listed = yield* provider.list();
-      yield* Effect.logDebug("MySQL test: provider.list completed");
-      const found = listed.find((row) => row.serviceId === created.db.serviceId);
-      expect(found).toBeDefined();
-      expect(found?.name).toEqual(created.db.name);
-      expect(found?.projectId).toEqual(created.db.projectId);
+      const found = (yield* provider.list()).find((row) => row.serviceId === created.db.serviceId);
+      expect({ name: found?.name, projectId: found?.projectId }).toEqual({
+        name: created.db.name,
+        projectId: created.db.projectId,
+      });
 
-      yield* Effect.logDebug("MySQL test: SELECT 1 started");
-      const rows = yield* selectOne(created.db.publicConnectionUri);
-      yield* Effect.logDebug("MySQL test: SELECT 1 completed");
-      expect(firstOk(rows)).toEqual(1);
+      expect(firstOk(yield* selectOne(created.db.publicConnectionUri))).toEqual(1);
+
+      const beforePassword = uriPassword(created.db.publicConnectionUri);
+      assert(beforePassword !== undefined && beforePassword.length > 0);
+      yield* expectSealedRow(stack, "Db", beforePassword);
+      yield* writeLegacyRow(stack, "Db", beforePassword, ["connectionUri", "publicConnectionUri"]);
+      expect((yield* stack.plan(program({ public: true }))).resources.Db?.action).toEqual("update");
+
+      const rotated = yield* stack.deploy(program({ public: true, passwordRotation: 1 }));
+      const afterPassword = uriPassword(rotated.db.publicConnectionUri);
+      assert(afterPassword !== undefined && afterPassword.length > 0);
+      const rotatedVars = yield* readRenderedVariables(
+        rotated.db.projectId,
+        rotated.db.environmentId,
+        rotated.db.serviceId,
+      );
+      expect({
+        sameService: rotated.db.serviceId === created.db.serviceId,
+        newPassword: afterPassword !== beforePassword,
+        clientVariableHoldsNewPassword: rotatedVars.MYSQLPASSWORD === afterPassword,
+      }).toEqual({
+        sameService: true,
+        newPassword: true,
+        clientVariableHoldsNewPassword: true,
+      });
+      yield* expectSealedRow(stack, "Db", afterPassword);
+      expect(firstOk(yield* selectOne(rotated.db.publicConnectionUri))).toEqual(1);
+      expect(
+        yield* mysqlLoginRefused(created.db.publicConnectionUri).pipe(
+          Effect.repeat({
+            schedule: Schedule.spaced("5 seconds"),
+            until: (refused) => refused,
+            times: 18,
+          }),
+        ),
+      ).toBe(true);
+      expect(
+        (yield* stack.plan(program({ public: true, passwordRotation: 1 }))).resources.Db?.action,
+      ).toEqual("noop");
 
       const nextName = created.db.name.slice(0, -1) + (created.db.name.endsWith("z") ? "y" : "z");
-
-      yield* Effect.logDebug("MySQL test: update started");
-      const renamed = Effect.gen(function* () {
-        const { project, environment } = yield* suitePartition;
-        const db = yield* Railway.MySQL("Db", { project, environment, name: nextName });
-        return { project, environment, db };
+      const renamedProgram = program({ name: nextName, passwordRotation: 1 });
+      const updated = yield* stack.deploy(renamedProgram);
+      const proxiesAfter = yield* readTcpProxies(updated.db.environmentId, updated.db.serviceId);
+      expect({
+        serviceId: updated.db.serviceId,
+        tcpProxyId: updated.db.tcpProxyId,
+        liveProxies: proxiesAfter.filter(
+          (proxy) => proxy.deletedAt == null && proxy.syncStatus !== "DELETED",
+        ),
+        name: updated.db.name,
+        remoteName: (yield* readService(updated.db.serviceId)).name,
+        volumeId: updated.db.volumeId,
+        publicUriLength: Redacted.value(updated.db.publicConnectionUri).length,
+        // Railway pins the private endpoint to the old name across a rename.
+        privateHost: redactedHost(updated.db.connectionUri),
+      }).toEqual({
+        serviceId: created.db.serviceId,
+        tcpProxyId: undefined,
+        liveProxies: [],
+        name: nextName,
+        remoteName: nextName,
+        volumeId: created.db.volumeId,
+        publicUriLength: 0,
+        privateHost: yield* readPrivateDomain(
+          updated.db.projectId,
+          updated.db.environmentId,
+          updated.db.serviceId,
+        ),
       });
-      const updated = yield* stack.deploy(renamed);
-      yield* expectSealedRow(stack, "Db", password);
-      expect((yield* stack.plan(renamed)).resources.Db?.action).toEqual("noop");
+      yield* expectSealedRow(stack, "Db", afterPassword);
 
-      yield* Effect.logDebug("MySQL test: update completed");
-      expect(updated.db.serviceId).toEqual(created.db.serviceId);
-      expect(updated.db.name).toEqual(nextName);
-      expect(updated.db.projectId).toEqual(created.db.projectId);
-      expect(updated.db.volumeId).toEqual(created.db.volumeId);
-      expect(hostOf(updated.db.connectionUri)).toEqual(`${nextName}.railway.internal`);
-
-      const fetchedUpdate = yield* readService(updated.db.serviceId);
-      expect(fetchedUpdate.id).toEqual(updated.db.serviceId);
-      expect(fetchedUpdate.name).toEqual(nextName);
-
-      // Without its row, the next deploy adopts the database by name.
       yield* forgetRow(stack, "Db");
-      const adopted = yield* stack.deploy(renamed);
+      const adopted = yield* stack.deploy(renamedProgram);
       expect(adopted.db.serviceId).toEqual(created.db.serviceId);
       expect(adopted.db.volumeId).toEqual(created.db.volumeId);
-      yield* expectSealedRow(stack, "Db", password);
-      expect((yield* stack.plan(renamed)).resources.Db?.action).toEqual("noop");
-
-      // Without public networking the public URI is empty, still Redacted.
-      const internal = Effect.gen(function* () {
-        const { project, environment } = yield* suitePartition;
-        const db = yield* Railway.MySQL("Db", {
-          project,
-          environment,
-          name: nextName,
-          public: false,
-        });
-        return { project, environment, db };
-      });
-      const closed = yield* stack.deploy(internal);
-      expect(closed.db.serviceId).toEqual(created.db.serviceId);
-      expect(Redacted.value(closed.db.publicConnectionUri).length).toEqual(0);
-      yield* expectSealedRow(stack, "Db", password);
-      expect((yield* stack.plan(internal)).resources.Db?.action).toEqual("noop");
+      yield* expectSealedRow(stack, "Db", afterPassword);
+      expect((yield* stack.plan(renamedProgram)).resources.Db?.action).toEqual("noop");
 
       yield* stack.destroy();
-
-      const gone = yield* waitUntilServiceGone(created.db.serviceId);
-      expect(gone).toEqual("gone");
-      const volumeGone = yield* waitUntilVolumeGone(created.db.volumeInstanceId);
-      expect(volumeGone).toEqual("gone");
-    }).pipe(logLevel),
+      expect({
+        service: yield* waitUntilServiceGone(created.db.serviceId),
+        volume: yield* waitUntilVolumeGone(created.db.volumeInstanceId),
+      }).toEqual({ service: "gone", volume: "gone" });
+    }).pipe(Effect.ensuring(stack.destroy().pipe(Effect.ignore)), logLevel),
   {
     tags: [
       "provider:railway",
@@ -345,76 +506,103 @@ test.provider(
       "provider:railway:variable",
       "live",
     ],
-    timeout: 300_000,
+    timeout: 420_000,
   },
 );
 
-test.provider(
-  "adopts a mysql created outside the stack only when told to",
+// Slow: Railway migrates the volume between regions while a Function holds the database.
+inPartition.skipIf(!!process.env.FAST)(
+  "place mysql in a region, move it in place and keep its data",
   (stack) =>
     Effect.gen(function* () {
       yield* stack.destroy();
 
-      const { environment } = yield* stack.deploy(suitePartition);
-      const foreign = yield* createForeignDatabase({
-        projectId: environment.projectId,
-        environmentId: environment.environmentId,
-        image: Railway.DEFAULT_MYSQL_IMAGE,
-        mountPath: Railway.MYSQL_MOUNT_PATH,
-        variables: { MYSQL_ROOT_PASSWORD: crypto.randomUUID().replaceAll("-", "") },
-      });
-      const { name } = foreign;
-      const { MYSQL_ROOT_PASSWORD: password } = yield* readServiceVariables(
-        environment.projectId,
-        environment.environmentId,
-        foreign.serviceId,
-      );
-      assert(password !== undefined && password.length > 0);
-
-      const program = (allowAdoption: boolean) =>
+      const region = "europe-west4-drams3a";
+      const placed = (
+        region: string,
+        placement: "partition" | "primary" | "omitted" = "partition",
+      ) =>
         Effect.gen(function* () {
-          const { project, environment } = yield* suitePartition;
-          return yield* Railway.MySQL("Foreign", { project, environment, name }).pipe(
-            adopt(allowAdoption),
-          );
+          const { project, environment } = yield* sharedPartition;
+          const db = yield* Railway.MySQL("Region", {
+            project,
+            ...(placement === "partition"
+              ? { environment }
+              : placement === "primary"
+                ? { environment: project }
+                : {}),
+            region,
+            public: false,
+          });
+          const probe = yield* Railway.Function("RegionProbe", {
+            project,
+            environment,
+            main: `${import.meta.dirname}/fixtures/mysql-region-move.ts`,
+            env: { DATABASE_URL: db.connectionUri },
+          });
+          return { db, url: probe.url };
         });
-      const denied = yield* Effect.result(stack.deploy(program(false)));
-      expect(Result.isFailure(denied)).toBe(true);
-      if (Result.isFailure(denied)) {
-        expect(denied.failure).toBeInstanceOf(OwnedBySomeoneElse);
-      }
+      const program = placed(region);
 
-      const adopted = yield* stack.deploy(program(true));
-      expect(adopted.serviceId).toEqual(foreign.serviceId);
-      expect(adopted.volumeId).toEqual(foreign.volumeId);
-      expect(hostOf(adopted.connectionUri)).toEqual(`${name}.railway.internal`);
-      const { MYSQL_ROOT_PASSWORD: kept } = yield* readServiceVariables(
-        adopted.projectId,
-        adopted.environmentId,
-        adopted.serviceId,
-      );
-      expect(kept === password).toBe(true);
-      yield* expectSealedRow(stack, "Foreign", password);
-      expect((yield* stack.plan(program(true))).resources.Foreign?.action).toEqual("noop");
+      const created = yield* stack.deploy(program);
+      expect(created.db.region).toEqual(region);
+      expect(yield* placedRegions(created.db)).toEqual([region]);
+      expect(yield* volumeRegion(created.db.volumeInstanceId)).toEqual(region);
+      const url = created.url!;
+      expect(yield* markers(url, "/write?marker=before-move")).toEqual(["before-move"]);
+
+      yield* expectSettled(stack, program);
+
+      const moved = "us-east4-eqdc4a";
+      const move = yield* stack.plan(placed(moved));
+      expect(move.resources.Region?.action).toEqual("update");
+
+      const explicit = yield* stack.plan(placed(region, "primary"));
+      const fallback = yield* stack.plan(placed(region, "omitted"));
+      expect({
+        explicit: explicit.resources.Region?.action,
+        fallback: fallback.resources.Region?.action,
+      }).toEqual({ explicit: "replace", fallback: "replace" });
+
+      const redeployed = yield* stack.deploy(placed(moved));
+      expect({
+        serviceId: redeployed.db.serviceId,
+        volumeId: redeployed.db.volumeId,
+        region: redeployed.db.region,
+        placed: yield* placedRegions(redeployed.db),
+        volumeRegion: yield* volumeRegion(redeployed.db.volumeInstanceId),
+      }).toEqual({
+        serviceId: created.db.serviceId,
+        volumeId: created.db.volumeId,
+        region: moved,
+        placed: [moved],
+        volumeRegion: moved,
+      });
+      expect(yield* markers(url, "/read")).toEqual(["before-move"]);
+
+      const settled = yield* stack.plan(placed(moved));
+      expect(settled.resources.Region?.action).toEqual("noop");
 
       yield* stack.destroy();
-      expect(yield* waitUntilServiceGone(foreign.serviceId)).toEqual("gone");
-      expect(yield* waitUntilVolumeGone(adopted.volumeInstanceId)).toEqual("gone");
-    }).pipe(logLevel),
+
+      const gone = yield* waitUntilServiceGone(created.db.serviceId);
+      expect(gone).toEqual("gone");
+      const volumeGone = yield* waitUntilVolumeGone(redeployed.db.volumeInstanceId);
+      expect(volumeGone).toEqual("gone");
+    }).pipe(Effect.ensuring(stack.destroy().pipe(Effect.ignore)), logLevel),
   {
     tags: [
       "provider:railway",
+      "provider:railway:function",
       "provider:railway:mysql",
-      "provider:railway:project",
       "provider:railway:projectenvironment",
       "live",
     ],
-    timeout: 300_000,
+    timeout: 600_000,
   },
 );
 
-// Runtime fixture failures must not prevent the independent resource lifecycle test.
-describe(
+describe.skipIf(!!process.env.FAST)(
   "ConnectMySQL runtime integrations",
   {
     tags: [
@@ -428,14 +616,13 @@ describe(
     ],
   },
   () => {
-    const { test, beforeAll, afterAll, deploy, destroy } = Test.make({
-      limit: railwayApi,
+    const { test, beforeAll, afterAll, deploy, destroy } = makeRailwayTest({
       providers: Railway.providers(),
     });
 
-    // Database (30–60s) then a Service build (60–150s) — same budget as Mongo.
-    const fixture = beforeAll(deploy(FixtureStack), { timeout: 240_000 });
-    afterAll.skipIf(!!process.env.NO_DESTROY)(destroy(FixtureStack), { timeout: 120_000 });
+    // Database (30-60s) then a Service build (60-150s), same budget as Mongo.
+    const fixture = beforeAll(deploy(FixtureStack), { timeout: 300_000 });
+    afterAll.skipIf(!!process.env.NO_DESTROY)(destroy(FixtureStack), { timeout: 240_000 });
 
     test(
       "a Service connects and SELECTs through ConnectMySQL",
@@ -469,8 +656,9 @@ describe(
             ),
             Effect.retry({
               while: (e) =>
-                e._tag === "NotReady" &&
-                (e.status === 0 || e.status === 404 || e.status === 502 || e.status === 503),
+                e._tag === "HttpClientError" ||
+                (e._tag === "NotReady" &&
+                  (e.status === 0 || e.status === 404 || e.status === 502 || e.status === 503)),
               schedule: Schedule.exponential("500 millis").pipe(
                 Schedule.upTo({ duration: "45 seconds" }),
               ),
@@ -478,43 +666,316 @@ describe(
             }),
           );
 
-        const getText = client.get(out.url!).pipe(
-          Effect.timeoutOrElse({
-            duration: "8 seconds",
-            orElse: () => Effect.fail(new NotReady({ status: 0 })),
-          }),
-          Effect.flatMap((res) =>
-            res.status === 200
-              ? res.text.pipe(Effect.mapError(() => new NotReady({ status: res.status })))
-              : Effect.fail(new NotReady({ status: res.status })),
-          ),
-          Effect.retry({
-            while: (e) =>
-              e._tag === "NotReady" &&
-              (e.status === 0 || e.status === 404 || e.status === 502 || e.status === 503),
-            schedule: Schedule.exponential("500 millis").pipe(
-              Schedule.upTo({ duration: "45 seconds" }),
-            ),
-            times: 10,
-          }),
-        );
+        const ping = (yield* get("/ping")) as { ok?: boolean };
+        expect(ping.ok).toEqual(true);
 
-        if (out.mode === "effect") {
-          const ping = (yield* get("/ping")) as { ok?: boolean };
-          expect(ping.ok).toEqual(true);
-
-          const health = (yield* get("/health")) as { rows?: unknown };
-          expect(firstOk(health.rows)).toEqual(1);
-        } else {
-          const body = yield* getText;
-          expect(typeof body).toEqual("string");
-          expect(body.length).toBeGreaterThan(0);
-        }
+        const health = (yield* get("/health")) as { rows?: unknown };
+        expect(firstOk(health.rows)).toEqual(1);
 
         const rows = yield* selectOne(out.publicConnectionUri);
         expect(firstOk(rows)).toEqual(1);
       }).pipe(logLevel),
       { timeout: 120_000 },
     );
+  },
+);
+
+inPartition.skipIf(!!process.env.FAST)(
+  "pointInTimeRecovery, backups, and volumeSizeMB on mysql read back from Railway, and disabling pointInTimeRecovery removes the archive bucket",
+  (stack) =>
+    Effect.gen(function* () {
+      yield* stack.destroy();
+      const { project, environment } = yield* sharedPartition;
+
+      const program = (props: {
+        pointInTimeRecovery?: boolean;
+        backups?: ReadonlyArray<Railway.MySQLBackupSchedule>;
+        volumeSizeMB?: number;
+      }) =>
+        Effect.gen(function* () {
+          const db = yield* Railway.MySQL("Extras", { project, environment, ...props });
+          return { db };
+        });
+
+      const pitrGroups = projectGroups(project.projectId, (group) => ({
+        id: group.id,
+        name: group.name,
+      })).pipe(Effect.map((groups) => groups.filter((group) => group.name === "MySQL PITR")));
+      const groupsBefore = (yield* pitrGroups).map((group) => group.id);
+
+      const on = yield* stack.deploy(
+        program({ pointInTimeRecovery: true, backups: ["daily", "weekly"] }),
+      );
+      const kinds = [...(yield* readBackupKinds(on.db.volumeInstanceId))].sort();
+      expect(kinds).toEqual(["DAILY", "WEEKLY"]);
+
+      const archived = Object.keys(
+        yield* readServiceVariables(on.db.projectId, on.db.environmentId, on.db.serviceId),
+      ).filter((name) => name.startsWith("BINLOG_ARCHIVE_"));
+      expect(archived.length).toBeGreaterThan(0);
+
+      const estimate = yield* DateTime.now.pipe(
+        Effect.flatMap((now) => readPitrEstimate(on.db.volumeInstanceId, DateTime.formatIso(now))),
+        Effect.repeat({
+          until: (row) => row !== null,
+          schedule: Schedule.spaced("3 seconds"),
+          times: 10,
+        }),
+      );
+      expect(estimate).not.toBeNull();
+      expect(on.db.pointInTimeRecoveryBucketId).toBeDefined();
+      const bucketId = on.db.pointInTimeRecoveryBucketId!;
+      const madeGroups = (yield* pitrGroups)
+        .map((group) => group.id)
+        .filter((id) => !groupsBefore.includes(id));
+      expect(madeGroups.length).toBeGreaterThan(0);
+
+      const { sizeMB } = yield* readVolumeInstance(on.db.volumeInstanceId);
+      const { limit } = yield* readPlanLimit(on.db.projectId);
+      const maxSizeMB = (limit as { volumes?: { maxSizeMB?: unknown } } | null)?.volumes?.maxSizeMB;
+      assert(typeof maxSizeMB === "number", "the project's plan reports volumes.maxSizeMB");
+      const grown = Math.min(maxSizeMB, sizeMB * 2);
+      assert(grown > sizeMB, "the plan allows a larger volume than the template's default");
+
+      const keepPitrPlan = yield* stack.plan(
+        program({ pointInTimeRecovery: true, backups: ["daily", "weekly"], volumeSizeMB: grown }),
+      );
+      expect(keepPitrPlan.resources.Extras?.action).toEqual("update");
+      if (keepPitrPlan.resources.Extras?.action === "update") {
+        expect(keepPitrPlan.resources.Extras.deletes).toBeUndefined();
+      }
+      const offPitrPlan = yield* stack.plan(
+        program({ pointInTimeRecovery: false, backups: [], volumeSizeMB: grown }),
+      );
+      expect(offPitrPlan.resources.Extras).toMatchObject({
+        action: "update",
+        deletes: [{ name: `binlog archive bucket ${bucketId}`, type: "Railway.Bucket" }],
+      });
+
+      const off = yield* stack.deploy(
+        program({ pointInTimeRecovery: false, backups: [], volumeSizeMB: grown }),
+      );
+      expect({
+        serviceId: off.db.serviceId,
+        kinds: yield* readBackupKinds(on.db.volumeInstanceId),
+        sizeMB: (yield* readVolumeInstance(on.db.volumeInstanceId)).sizeMB,
+        archived: Object.keys(
+          yield* readServiceVariables(off.db.projectId, off.db.environmentId, off.db.serviceId),
+        ).filter((name) => name.startsWith("BINLOG_ARCHIVE_")),
+        bucket: yield* waitUntilBucketGone(off.db.environmentId, off.db.projectId, bucketId),
+        groups: (yield* pitrGroups).filter((group) => madeGroups.includes(group.id)),
+      }).toEqual({
+        serviceId: on.db.serviceId,
+        kinds: [],
+        sizeMB: grown,
+        archived: [],
+        bucket: "gone",
+        groups: [],
+      });
+
+      const shrink = yield* Effect.result(
+        stack.deploy(program({ pointInTimeRecovery: false, backups: [], volumeSizeMB: sizeMB })),
+      );
+      expect({
+        failure: Result.isFailure(shrink) ? shrink.failure : "succeeded",
+        sizeMB: (yield* readVolumeInstance(on.db.volumeInstanceId)).sizeMB,
+      }).toMatchObject({
+        failure: {
+          _tag: "Railway.MySQLVolumeSizeCannotShrink",
+          sizeMB: grown,
+          desiredMB: sizeMB,
+        },
+        sizeMB: grown,
+      });
+
+      yield* stack.destroy();
+      expect(yield* waitUntilServiceGone(on.db.serviceId)).toEqual("gone");
+      expect(yield* waitUntilVolumeGone(on.db.volumeInstanceId)).toEqual("gone");
+    }).pipe(Effect.ensuring(stack.destroy().pipe(Effect.ignore)), logLevel),
+  {
+    tags: [
+      "provider:railway",
+      "provider:railway:mysql",
+      "provider:railway:bucket",
+      "provider:railway:project",
+      "provider:railway:volume",
+      "live",
+    ],
+    timeout: 600_000,
+  },
+);
+
+inPartition.skipIf(!!process.env.FAST)(
+  "converting mysql to highAvailability and back keeps its rows and leaves no members, volumes or groups",
+  (stack) =>
+    Effect.gen(function* () {
+      yield* stack.destroy();
+
+      const program = (highAvailability: boolean) =>
+        Effect.gen(function* () {
+          const { project, environment } = yield* sharedPartition;
+          const db = yield* Railway.MySQL("Clustered", {
+            project,
+            environment,
+            public: true,
+            highAvailability,
+          });
+          return { db };
+        });
+
+      const standalone = (yield* stack.deploy(program(false))).db;
+      const { environmentId, projectId, serviceId } = standalone;
+      expect(yield* keptMarkers(standalone.publicConnectionUri, true)).toContain("kept");
+      const groupsBefore = (yield* childrenOf(environmentId, serviceId)).groupIds;
+
+      const clustered = (yield* stack.deploy(program(true))).db;
+      const members = yield* childrenOf(environmentId, serviceId);
+      expect({
+        sameService: clustered.serviceId === serviceId,
+        hasReplicas: members.roles.includes("replica"),
+        hasProxy: members.roles.includes("edge"),
+        image: (yield* readServiceInstance(environmentId, serviceId)).image,
+        rowsKept: (yield* keptMarkers(clustered.publicConnectionUri, false)).includes("kept"),
+      }).toMatchObject({
+        sameService: true,
+        hasReplicas: true,
+        hasProxy: true,
+        image: expect.stringMatching(/:\d+\.\d+/),
+        rowsKept: true,
+      });
+      const memberNames = yield* Effect.forEach(members.ids, (id) =>
+        distilled(readService(id)).pipe(Effect.map((service) => service.name)),
+      );
+      expect(new Set(memberNames).size).toEqual(memberNames.length);
+      const clusterGroups = members.groupIds.filter((id) => !groupsBefore.includes(id));
+      const provider = yield* Provider.findProvider(Railway.MySQL);
+      const listed = (yield* provider.list()).map((row) => row.serviceId);
+      expect({
+        root: listed.includes(serviceId),
+        members: members.ids.filter((id) => listed.includes(id)),
+      }).toEqual({ root: true, members: [] });
+
+      assert(clustered.highAvailability !== undefined);
+      const keepHaPlan = yield* stack.plan(program(true));
+      expect(keepHaPlan.resources.Clustered?.action).toEqual("noop");
+      const offHaPlan = yield* stack.plan(program(false));
+      expect(offHaPlan.resources.Clustered).toMatchObject({
+        action: "update",
+        deletes: [
+          { name: clustered.highAvailability.proxyServiceId, type: "Railway.Service" },
+          ...clustered.highAvailability.replicaServiceIds.map((id) => ({
+            name: id,
+            type: "Railway.Service",
+          })),
+          ...clustered.highAvailability.volumeIds.map((id) => ({
+            name: id,
+            type: "Railway.Volume",
+          })),
+        ],
+      });
+
+      const reverted = (yield* stack.deploy(program(false))).db;
+      expect((yield* keptMarkers(reverted.publicConnectionUri, false)).includes("kept")).toEqual(
+        true,
+      );
+      const gone = yield* Effect.forEach(members.ids, (id) => waitUntilServiceGone(id));
+      const leftVolumes = (yield* distilled(
+        readEnvironmentVolumes(environmentId, projectId),
+      )).filter((row) => members.volumeIds.includes(row.volumeId) && row.deletedAt == null);
+      const liveGroups = yield* Effect.forEach(clusterGroups, (id) => groupLive(environmentId, id));
+      expect({
+        members: gone.filter((status) => status !== "gone").length,
+        leftVolumes,
+        clusterGroups: clusterGroups.length > 0,
+        liveGroups: liveGroups.filter(Boolean).length,
+        children: (yield* childrenOf(environmentId, serviceId)).ids,
+      }).toEqual({
+        members: 0,
+        leftVolumes: [],
+        clusterGroups: true,
+        liveGroups: 0,
+        children: [],
+      });
+
+      yield* stack.destroy();
+      expect(yield* waitUntilServiceGone(serviceId)).toEqual("gone");
+      expect(yield* waitUntilVolumeGone(standalone.volumeInstanceId)).toEqual("gone");
+    }).pipe(Effect.ensuring(stack.destroy().pipe(Effect.ignore)), logLevel),
+  {
+    tags: [
+      "provider:railway",
+      "provider:railway:mysql",
+      "provider:railway:projectenvironment",
+      "live",
+    ],
+    // Covers MySQL image pin, Group Replication HA conversion, revert, and cleanup deploys.
+    timeout: 1_200_000,
+  },
+);
+
+inPartition(
+  "a mysql made by an earlier alchemy provider fails with the migration error and is left as it was",
+  (stack) =>
+    Effect.gen(function* () {
+      yield* stack.destroy();
+      const NAME = testName("mysql-earlier");
+      const IMAGE = "mysql:9";
+
+      const { project, environment } = yield* sharedPartition;
+      const handMadeId = (yield* distilled(
+        createMysqlService({
+          projectId: project.projectId,
+          environmentId: environment.environmentId,
+          name: NAME,
+          image: IMAGE,
+          variables: { MYSQL_ROOT_PASSWORD: "earlier-provider-pw", MYSQL_DATABASE: "railway" },
+        }),
+      )).id;
+
+      const observed = yield* Effect.gen(function* () {
+        const attempt = yield* Effect.result(
+          stack.deploy(
+            Effect.gen(function* () {
+              const { project, environment } = yield* sharedPartition;
+              const db = yield* Railway.MySQL("Earlier", { project, environment, name: NAME }).pipe(
+                adopt(true),
+              );
+              return { db };
+            }),
+          ),
+        );
+        const service = yield* distilled(readService(handMadeId));
+        const result = {
+          failure: Result.isFailure(attempt) ? attempt.failure : "succeeded",
+          service: { id: service.id, name: service.name, deletedAt: service.deletedAt },
+          image: (yield* distilled(readServiceInstance(environment.environmentId, handMadeId)))
+            .image,
+        };
+
+        yield* stack.destroy();
+        return result;
+      }).pipe(
+        Effect.ensuring(
+          distilled(
+            waitForPatches(environment.environmentId).pipe(
+              Effect.andThen(deleteService(handMadeId)),
+            ),
+          ).pipe(Effect.ignore),
+        ),
+      );
+      expect(yield* waitUntilServiceGone(handMadeId)).toEqual("gone");
+      expect(observed).toMatchObject({
+        failure: {
+          _tag: "Railway.MySQLTemplateMismatch",
+          serviceId: handMadeId,
+          resourceName: NAME,
+        },
+        service: { id: handMadeId, name: NAME, deletedAt: null },
+        image: IMAGE,
+      });
+    }).pipe(Effect.ensuring(stack.destroy().pipe(Effect.ignore)), logLevel),
+  {
+    tags: ["provider:railway", "provider:railway:mysql", "live"],
+    timeout: 240_000,
   },
 );

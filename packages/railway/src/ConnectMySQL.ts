@@ -4,6 +4,7 @@ import type * as Config from "effect/Config";
 import * as Data from "effect/Data";
 import type * as Effect from "effect/Effect";
 import type * as Redacted from "effect/Redacted";
+import { databaseConnectEnvKeys } from "./internal/connectDatabaseBinding.ts";
 import type { MySQL } from "./MySQL.ts";
 
 /**
@@ -14,16 +15,42 @@ import type { MySQL } from "./MySQL.ts";
  * `ConnectMySQL` is the Context tag, the type, and the callable —
  * `yield* Railway.ConnectMySQL(Db)`. Provide {@link ConnectMySQLHttp}.
  *
+ * Railway does not issue runtime OIDC or workload identity tokens, so this
+ * binding injects the database's `Redacted` resource-scoped connection URI onto
+ * the host.
+ *
+ * It binds only onto a Railway {@link Service} or {@link Function}, since the
+ * URI is a private `{name}.railway.internal` address. On another host nothing
+ * is bound. The client then reads `MYSQL_URL` or `MYSQL_PUBLIC_URL` from the
+ * host's own environment, and fails with `MySQLUrlMissing` only when neither
+ * is set.
+ *
+ * Logical ids that differ only in punctuation (`app-db`, `app_db`) map to the
+ * same variable keys, so give such databases distinct ids.
+ *
+ * ### Bind MySQL
  * **Example:** Bind MySQL in a Service
  * ```typescript
  * import * as Drizzle from "@alchemy.run/drizzle/MySQL";
+ * import * as Railway from "@alchemy.run/railway";
+ * import * as Effect from "effect/Effect";
+ * import * as HttpServerResponse from "effect/http/HttpServerResponse";
+ * import { Db, Site } from "./stack.ts";
  *
- * const conn = yield* Railway.ConnectMySQL(Db);
- * const db = yield* Drizzle.MySQL(conn.connectionString);
- *
- * fetch: Effect.gen(function* () {
- *   const rows = yield* db.execute("select 1 as ok", "objects");
- * });
+ * export default class Api extends Railway.Service<Api>()(
+ *   "Api",
+ *   { project: Site, main: import.meta.url, build: { install: ["mysql2"] } },
+ *   Effect.gen(function* () {
+ *     const conn = yield* Railway.ConnectMySQL(Db);
+ *     const db = yield* Drizzle.MySQL(conn.connectionString);
+ *     return {
+ *       fetch: Effect.gen(function* () {
+ *         const rows = yield* db.execute("select 1 as ok", "objects");
+ *         return yield* HttpServerResponse.json({ rows });
+ *       }),
+ *     };
+ *   }).pipe(Effect.provide(Railway.ConnectMySQLHttp)),
+ * ) {}
  * ```
  *
  * ### Variable references
@@ -69,22 +96,21 @@ export interface ConnectMySQL extends Binding.Service<
 
 export const ConnectMySQL = Binding.Service<ConnectMySQL>("Railway.ConnectMySQL");
 
-export const connectEnvKeys = (mysql: Pick<MySQL, "LogicalId">) => {
-  const id = mysql.LogicalId.replaceAll(/[^a-zA-Z0-9]/g, "_").toUpperCase();
-  return {
-    pooled: `RAILWAY_MYSQL_${id}_POOLED`,
-    direct: `RAILWAY_MYSQL_${id}_DIRECT`,
-  };
-};
+export const connectEnvKeys = (mysql: Pick<MySQL, "LogicalId">) =>
+  databaseConnectEnvKeys("MYSQL", mysql);
 
 export class MySQLUrlMissing extends Data.TaggedError("Railway.MySQLUrlMissing")<{
   resourceName: string;
-}> {}
+}> {
+  override get message(): string {
+    return `No connection URL is available for Railway MySQL "${this.resourceName}".`;
+  }
+}
 
 export interface ConnectMySQLClient {
   /**
    * Private (`{name}.railway.internal`) connection string. Pass this to
-   * {@link Drizzle.MySQL} or `SQL.MySQL` from a {@link Service}.
+   * `Drizzle.MySQL` or `SQL.MySQL` from a {@link Service}.
    * Fails with `MySQLUrlMissing` or `Config.ConfigError`.
    */
   connectionString: Effect.Effect<
