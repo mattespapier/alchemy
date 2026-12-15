@@ -132,7 +132,7 @@ The request opens the pool lazily and closes it when its scope ends.
 pnpm alchemy deploy
 ```
 
-For later changes, generate, review, and commit the schema, SQL, and snapshots before running migrations and deploying compatible code. `Railway.Postgres` has no `migrations` prop, so deployment does not replace `drizzle-kit migrate`.
+For later changes, generate, review, and commit the schema, SQL, and snapshots before running migrations and deploying compatible code. To have `alchemy deploy` apply the committed SQL instead of `drizzle-kit migrate`, set `migrations: "./drizzle"` with `public: true` on `Railway.Postgres`; each file runs in a transaction, and a file that fails is rolled back.
 
 ## Continue
 

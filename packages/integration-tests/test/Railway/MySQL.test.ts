@@ -1,3 +1,4 @@
+import * as Drizzle from "@alchemy.run/drizzle";
 import * as Railway from "@alchemy.run/railway";
 import { RailwayAuth } from "@alchemy.run/railway/AuthProvider";
 import { fromAuthProvider } from "@alchemy.run/railway/Credentials";
@@ -12,8 +13,10 @@ import * as Provider from "alchemy/Provider";
 import * as Data from "effect/Data";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as HttpClient from "effect/http/HttpClient";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as Redacted from "effect/Redacted";
 import { MinimumLogLevel } from "effect/References";
 import * as Result from "effect/Result";
@@ -24,6 +27,7 @@ import { childrenOf, readBackupKinds, readTemplateId } from "./databaseQueries.t
 import { expectSettled } from "./expectSettled.ts";
 import MySQLApi, { Db, Site } from "./fixtures/mysql-api.ts";
 import { expectFound } from "./lookup.ts";
+import { partitionLeftovers, readPartitionContents } from "./partitionLeftovers.ts";
 import { makeRailwayPartitionTest, makeRailwayTest } from "./railwayTest.ts";
 import { expectSealedRow, forgetRow, writeLegacyRow } from "./redactedState.ts";
 import { placedRegions, volumeRegion } from "./regionPlacement.ts";
@@ -37,7 +41,7 @@ import { readVariables as readServiceVariables } from "./variableQueries.ts";
 import { waitUntilVolumeGone } from "./waitUntilVolumeGone.ts";
 
 const { partition: sharedPartition, inPartition } = makeRailwayPartitionTest(
-  { providers: Railway.providers() },
+  { providers: Layer.mergeAll(Railway.providers(), Drizzle.providers()) },
   "MySQL",
   { ownProject: true },
 );
@@ -977,5 +981,272 @@ inPartition(
   {
     tags: ["provider:railway", "provider:railway:mysql", "live"],
     timeout: 240_000,
+  },
+);
+
+const mysqlRows = <A extends object>(uri: Redacted.Redacted<string>, statement: string) =>
+  Effect.gen(function* () {
+    const sql = yield* MysqlClient.MysqlClient;
+    return yield* sql.unsafe<A>(statement);
+  }).pipe(
+    Effect.provide(
+      MysqlClient.layer({ url: uri, maxConnections: 1, poolConfig: { connectTimeout: 5_000 } }),
+    ),
+    Effect.timeout("10 seconds"),
+    Effect.retry({ schedule: Schedule.spaced("3 seconds"), times: 10 }),
+  );
+
+/** The `runs` rows the migration files inserted and the file names the database records as applied. */
+const mysqlApplied = (db: Railway.MySQL["Attributes"]) =>
+  Effect.gen(function* () {
+    const sql = yield* MysqlClient.MysqlClient;
+    const runs = yield* sql.unsafe<{ file: string }>("SELECT file FROM runs ORDER BY file");
+    const recorded = yield* sql.unsafe<{ name: string }>(
+      `SELECT name FROM \`${db.migrationsTable}\` ORDER BY name`,
+    );
+    return {
+      runs: runs.map((row) => row.file),
+      recorded: recorded.map((row) => row.name),
+    };
+  }).pipe(
+    Effect.provide(
+      MysqlClient.layer({
+        url: db.publicConnectionUri,
+        maxConnections: 1,
+        poolConfig: { connectTimeout: 5_000 },
+      }),
+    ),
+    Effect.timeout("10 seconds"),
+    Effect.retry({ schedule: Schedule.spaced("3 seconds"), times: 10 }),
+  );
+
+const migratedMySQL = (props: { migrations?: string; importFiles?: string[]; public?: boolean }) =>
+  Effect.gen(function* () {
+    const { project, environment } = yield* sharedPartition;
+    const db = yield* Railway.MySQL("Migrated", { project, environment, ...props });
+    return { db };
+  });
+
+inPartition(
+  "mysql migrations and import files apply in order, rerun only changed files, and stop on a failing statement",
+  (stack) =>
+    Effect.gen(function* () {
+      yield* stack.destroy();
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "railway-mysql-migrations-" });
+      const seedDir = yield* fs.makeTempDirectoryScoped({ prefix: "railway-mysql-seed-" });
+      const seed = path.join(seedDir, "seed.sql");
+      yield* fs.writeFileString(
+        path.join(dir, "0001_runs.sql"),
+        "CREATE TABLE runs (file varchar(16) NOT NULL);\nINSERT INTO runs VALUES ('0001');\n",
+      );
+      yield* fs.writeFileString(seed, "INSERT INTO runs VALUES ('seed');\n");
+      const program = migratedMySQL({ migrations: dir, importFiles: [seed], public: true });
+
+      const created = yield* stack.deploy(program);
+      expect(yield* mysqlApplied(created.db)).toEqual({
+        runs: ["0001", "seed"],
+        recorded: ["0001_runs.sql"],
+      });
+      yield* expectSettled(stack, program);
+
+      const unchanged = yield* stack.deploy(program);
+      expect(yield* mysqlApplied(unchanged.db)).toEqual({
+        runs: ["0001", "seed"],
+        recorded: ["0001_runs.sql"],
+      });
+
+      yield* fs.writeFileString(
+        path.join(dir, "0002_more.sql"),
+        "INSERT INTO runs VALUES ('0002');\n",
+      );
+      expect((yield* stack.plan(program)).resources.Migrated?.action).toEqual("update");
+      const updated = yield* stack.deploy(program);
+      expect({
+        serviceId: updated.db.serviceId,
+        ...(yield* mysqlApplied(updated.db)),
+      }).toEqual({
+        serviceId: created.db.serviceId,
+        runs: ["0001", "0002", "seed"],
+        recorded: ["0001_runs.sql", "0002_more.sql"],
+      });
+      yield* expectSettled(stack, program);
+
+      yield* fs.writeFileString(seed, "INSERT INTO runs VALUES ('seed-2');\n");
+      expect((yield* stack.plan(program)).resources.Migrated?.action).toEqual("update");
+      const reseeded = yield* stack.deploy(program);
+      expect(yield* mysqlApplied(reseeded.db)).toEqual({
+        runs: ["0001", "0002", "seed", "seed-2"],
+        recorded: ["0001_runs.sql", "0002_more.sql"],
+      });
+      yield* expectSettled(stack, program);
+
+      yield* fs.writeFileString(
+        path.join(dir, "0003_fails.sql"),
+        "CREATE TABLE half (id int);\nSELECT * FROM missing_table;\nCREATE TABLE after_fail (id int);\n",
+      );
+      const failed = yield* stack.deploy(program).pipe(Effect.flip);
+      const tables = yield* mysqlRows<{ name: string }>(
+        created.db.publicConnectionUri,
+        "SELECT table_name AS name FROM information_schema.tables WHERE table_schema = database() AND table_name IN ('runs', 'half', 'after_fail') ORDER BY table_name",
+      );
+      expect({
+        error: failed._tag,
+        tables: tables.map((row) => row.name),
+        ...(yield* mysqlApplied(created.db)),
+      }).toEqual({
+        error: "MigrationError",
+        tables: ["half", "runs"],
+        runs: ["0001", "0002", "seed", "seed-2"],
+        recorded: ["0001_runs.sql", "0002_more.sql"],
+      });
+
+      yield* stack.destroy();
+      expect(yield* waitUntilServiceGone(created.db.serviceId)).toEqual("gone");
+      expect(yield* waitUntilVolumeGone(created.db.volumeInstanceId)).toEqual("gone");
+    }).pipe(Effect.ensuring(stack.destroy().pipe(Effect.ignore)), Effect.scoped, logLevel),
+  {
+    tags: [
+      "provider:railway",
+      "provider:railway:mysql",
+      "provider:railway:projectenvironment",
+      "live",
+    ],
+    timeout: 360_000,
+  },
+);
+
+inPartition(
+  "mysql migrations or import files without public fail before anything is created",
+  (stack) =>
+    Effect.gen(function* () {
+      yield* stack.destroy();
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "railway-mysql-migrations-" });
+      yield* fs.writeFileString(path.join(dir, "0001_runs.sql"), "CREATE TABLE runs (id int);\n");
+      const { project, environment } = yield* sharedPartition;
+
+      const refused = yield* stack.deploy(migratedMySQL({ migrations: dir })).pipe(Effect.flip);
+      const refusedImports = yield* stack
+        .deploy(migratedMySQL({ importFiles: [path.join(dir, "0001_runs.sql")] }))
+        .pipe(Effect.flip);
+      const contents = yield* readPartitionContents(environment.environmentId, project.projectId);
+      expect({
+        errors: [refused._tag, refusedImports._tag],
+        left: partitionLeftovers(contents),
+      }).toEqual({
+        errors: ["Railway.MySQLMigrationsNeedPublic", "Railway.MySQLMigrationsNeedPublic"],
+        left: [],
+      });
+    }).pipe(Effect.ensuring(stack.destroy().pipe(Effect.ignore)), Effect.scoped, logLevel),
+  {
+    tags: [
+      "provider:railway",
+      "provider:railway:mysql",
+      "provider:railway:projectenvironment",
+      "live",
+    ],
+    timeout: 180_000,
+  },
+);
+
+inPartition(
+  "mysql applies Drizzle.Schema migrations on deploy and updates in place on schema changes",
+  (stack) =>
+    Effect.gen(function* () {
+      yield* stack.destroy();
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      // Stage inside the workspace so dynamic import() resolves drizzle-orm/mysql-core.
+      const cwd = yield* Effect.sync(() => process.cwd());
+      const tempParent = path.join(cwd, ".alchemy", "tmp");
+      yield* fs.makeDirectory(tempParent, { recursive: true });
+      const root = yield* fs.makeTempDirectoryScoped({
+        directory: tempParent,
+        prefix: "railway-mysql-drizzle-",
+      });
+      const out = path.join(root, "migrations");
+      const v1Path = path.join(root, "schema-v1.ts");
+      const v2Path = path.join(root, "schema-v2.ts");
+      yield* fs.writeFileString(
+        v1Path,
+        `import { int, mysqlTable, varchar } from "drizzle-orm/mysql-core";
+export const items = mysqlTable("items", {
+  id: int("id").primaryKey(),
+  label: varchar("label", { length: 255 }).notNull(),
+});
+`,
+      );
+      yield* fs.writeFileString(
+        v2Path,
+        `import { int, mysqlTable, varchar } from "drizzle-orm/mysql-core";
+export const items = mysqlTable("items", {
+  id: int("id").primaryKey(),
+  label: varchar("label", { length: 255 }).notNull(),
+  notes: varchar("notes", { length: 255 }),
+});
+`,
+      );
+      const deployWith = (schema: string) =>
+        Effect.gen(function* () {
+          const { project, environment } = yield* sharedPartition;
+          const generated = yield* Drizzle.Schema("Schema", {
+            schema,
+            out,
+            dialect: "mysql",
+          });
+          const db = yield* Railway.MySQL("DrizzleMigrated", {
+            project,
+            environment,
+            public: true,
+            migrations: generated,
+          });
+          return { db };
+        });
+
+      const created = yield* stack.deploy(deployWith(v1Path));
+      const historyAfterV1 = yield* mysqlRows<{ name: string }>(
+        created.db.publicConnectionUri,
+        "SELECT name FROM __alchemy_migrations ORDER BY name",
+      );
+      expect(historyAfterV1).toHaveLength(1);
+      yield* mysqlRows(
+        created.db.publicConnectionUri,
+        "INSERT INTO items (id, label) VALUES (1, 'first')",
+      );
+
+      const updated = yield* stack.deploy(deployWith(v2Path));
+      const historyAfterV2 = yield* mysqlRows<{ name: string }>(
+        updated.db.publicConnectionUri,
+        "SELECT name FROM __alchemy_migrations ORDER BY name",
+      );
+      const rows = yield* mysqlRows<{ id: number; label: string; notes: string | null }>(
+        updated.db.publicConnectionUri,
+        "SELECT id, label, notes FROM items ORDER BY id",
+      );
+      expect({
+        sameService: updated.db.serviceId === created.db.serviceId,
+        migrations: historyAfterV2.length,
+        rows,
+      }).toEqual({
+        sameService: true,
+        migrations: 2,
+        rows: [{ id: 1, label: "first", notes: null }],
+      });
+
+      yield* stack.destroy();
+      expect(yield* waitUntilServiceGone(created.db.serviceId)).toEqual("gone");
+      expect(yield* waitUntilVolumeGone(created.db.volumeInstanceId)).toEqual("gone");
+    }).pipe(Effect.ensuring(stack.destroy().pipe(Effect.ignore)), Effect.scoped, logLevel),
+  {
+    tags: [
+      "provider:railway",
+      "provider:railway:mysql",
+      "provider:railway:projectenvironment",
+      "live",
+    ],
+    timeout: 360_000,
   },
 );

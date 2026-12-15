@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import * as Drizzle from "@alchemy.run/drizzle";
 import * as Railway from "@alchemy.run/railway";
 import { RailwayAuth } from "@alchemy.run/railway/AuthProvider";
 import { fromAuthProvider } from "@alchemy.run/railway/Credentials";
@@ -17,8 +18,10 @@ import { State } from "alchemy/State/State";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as FileSystem from "effect/FileSystem";
 import * as HttpClient from "effect/http/HttpClient";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as Redacted from "effect/Redacted";
 import { MinimumLogLevel } from "effect/References";
 import * as Schedule from "effect/Schedule";
@@ -28,6 +31,7 @@ import { expectSettled } from "./expectSettled.ts";
 import { PostgresFn } from "./fixtures/async-postgres-fn.ts";
 import PostgresApi, { Db, Site } from "./fixtures/postgres-api.ts";
 import { expectFound } from "./lookup.ts";
+import { partitionLeftovers, readPartitionContents } from "./partitionLeftovers.ts";
 import { environmentCreate, makeRailwayPartitionTest, makeRailwayTest } from "./railwayTest.ts";
 import { expectSealedRow, writeLegacyRow, type ConnectionUri } from "./redactedState.ts";
 import { placedRegions, volumeRegion } from "./regionPlacement.ts";
@@ -46,7 +50,11 @@ const {
   test,
   partition: sharedPartition,
   inPartition,
-} = makeRailwayPartitionTest({ providers: Railway.providers() }, "Postgres", { ownProject: true });
+} = makeRailwayPartitionTest(
+  { providers: Layer.mergeAll(Railway.providers(), Drizzle.providers()) },
+  "Postgres",
+  { ownProject: true },
+);
 
 const logLevel = Effect.provideService(MinimumLogLevel, process.env.DEBUG ? "Debug" : "Info");
 
@@ -1627,5 +1635,269 @@ inPartition(
       "live",
     ],
     timeout: 420_000,
+  },
+);
+
+const pgRows = <A extends object>(uri: Redacted.Redacted<string>, statement: string) =>
+  Effect.gen(function* () {
+    const sql = yield* PgClient.PgClient;
+    return yield* sql.unsafe<A>(statement);
+  }).pipe(
+    Effect.provide(pgLayer(uri)),
+    Effect.retry({ schedule: Schedule.spaced("5 seconds"), times: 10 }),
+  );
+
+/** The `runs` rows the migration files inserted and the file names the database records as applied. */
+const pgApplied = (db: Railway.Postgres["Attributes"]) =>
+  Effect.gen(function* () {
+    const sql = yield* PgClient.PgClient;
+    const runs = yield* sql.unsafe<{ file: string }>("SELECT file FROM runs ORDER BY file");
+    const recorded = yield* sql.unsafe<{ name: string }>(
+      `SELECT name FROM "${db.migrationsTable}" ORDER BY name`,
+    );
+    return {
+      runs: runs.map((row) => row.file),
+      recorded: recorded.map((row) => row.name),
+    };
+  }).pipe(
+    Effect.provide(pgLayer(db.publicDirectConnectionUri)),
+    Effect.retry({ schedule: Schedule.spaced("5 seconds"), times: 10 }),
+  );
+
+const migratedPostgres = (props: {
+  migrations?: string;
+  importFiles?: string[];
+  public?: boolean;
+}) =>
+  Effect.gen(function* () {
+    const { project, environment } = yield* sharedPartition;
+    const db = yield* Railway.Postgres("Migrated", { project, environment, ...props });
+    return { db };
+  });
+
+inPartition(
+  "postgres migrations and import files apply in order, rerun only changed files, and roll back a failing migration",
+  (stack) =>
+    Effect.gen(function* () {
+      yield* stack.destroy();
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "railway-pg-migrations-" });
+      const seedDir = yield* fs.makeTempDirectoryScoped({ prefix: "railway-pg-seed-" });
+      const seed = path.join(seedDir, "seed.sql");
+      yield* fs.writeFileString(
+        path.join(dir, "0001_runs.sql"),
+        "CREATE TABLE runs (file text NOT NULL);\nINSERT INTO runs VALUES ('0001');\n",
+      );
+      yield* fs.writeFileString(seed, "INSERT INTO runs VALUES ('seed');\n");
+      const program = migratedPostgres({ migrations: dir, importFiles: [seed], public: true });
+
+      const created = yield* stack.deploy(program);
+      expect(yield* pgApplied(created.db)).toEqual({
+        runs: ["0001", "seed"],
+        recorded: ["0001_runs.sql"],
+      });
+      yield* expectSettled(stack, program);
+
+      const unchanged = yield* stack.deploy(program);
+      expect(yield* pgApplied(unchanged.db)).toEqual({
+        runs: ["0001", "seed"],
+        recorded: ["0001_runs.sql"],
+      });
+
+      yield* fs.writeFileString(
+        path.join(dir, "0002_more.sql"),
+        "INSERT INTO runs VALUES ('0002');\n",
+      );
+      expect((yield* stack.plan(program)).resources.Migrated?.action).toEqual("update");
+      const updated = yield* stack.deploy(program);
+      expect({
+        serviceId: updated.db.serviceId,
+        ...(yield* pgApplied(updated.db)),
+      }).toEqual({
+        serviceId: created.db.serviceId,
+        runs: ["0001", "0002", "seed"],
+        recorded: ["0001_runs.sql", "0002_more.sql"],
+      });
+      yield* expectSettled(stack, program);
+
+      yield* fs.writeFileString(seed, "INSERT INTO runs VALUES ('seed-2');\n");
+      expect((yield* stack.plan(program)).resources.Migrated?.action).toEqual("update");
+      const reseeded = yield* stack.deploy(program);
+      expect(yield* pgApplied(reseeded.db)).toEqual({
+        runs: ["0001", "0002", "seed", "seed-2"],
+        recorded: ["0001_runs.sql", "0002_more.sql"],
+      });
+      yield* expectSettled(stack, program);
+
+      yield* fs.writeFileString(
+        path.join(dir, "0003_fails.sql"),
+        "CREATE TABLE half (id int);\nINSERT INTO runs VALUES ('0003');\nSELECT * FROM missing_table;\n",
+      );
+      const failed = yield* stack.deploy(program).pipe(Effect.flip);
+      const half = yield* pgRows<{ half: string | null }>(
+        created.db.publicDirectConnectionUri,
+        "SELECT to_regclass('half')::text AS half",
+      );
+      expect({
+        error: failed._tag,
+        half: half[0]?.half,
+        ...(yield* pgApplied(created.db)),
+      }).toEqual({
+        error: "MigrationError",
+        half: null,
+        runs: ["0001", "0002", "seed", "seed-2"],
+        recorded: ["0001_runs.sql", "0002_more.sql"],
+      });
+
+      yield* stack.destroy();
+      expect(yield* waitUntilServiceGone(created.db.serviceId)).toEqual("gone");
+      expect(yield* waitUntilVolumeGone(created.db.volumeInstanceId)).toEqual("gone");
+    }).pipe(Effect.ensuring(stack.destroy().pipe(Effect.ignore)), Effect.scoped, logLevel),
+  {
+    tags: [
+      "provider:railway",
+      "provider:railway:postgres",
+      "provider:railway:projectenvironment",
+      "live",
+    ],
+    timeout: 360_000,
+  },
+);
+
+inPartition(
+  "postgres migrations or import files without public fail before anything is created",
+  (stack) =>
+    Effect.gen(function* () {
+      yield* stack.destroy();
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "railway-pg-migrations-" });
+      yield* fs.writeFileString(
+        path.join(dir, "0001_runs.sql"),
+        "CREATE TABLE runs (file text);\n",
+      );
+      const { project, environment } = yield* sharedPartition;
+
+      const refused = yield* stack.deploy(migratedPostgres({ migrations: dir })).pipe(Effect.flip);
+      const refusedImports = yield* stack
+        .deploy(migratedPostgres({ importFiles: [path.join(dir, "0001_runs.sql")] }))
+        .pipe(Effect.flip);
+      const contents = yield* readPartitionContents(environment.environmentId, project.projectId);
+      expect({
+        errors: [refused._tag, refusedImports._tag],
+        left: partitionLeftovers(contents),
+      }).toEqual({
+        errors: ["Railway.PostgresMigrationsNeedPublic", "Railway.PostgresMigrationsNeedPublic"],
+        left: [],
+      });
+    }).pipe(Effect.ensuring(stack.destroy().pipe(Effect.ignore)), Effect.scoped, logLevel),
+  {
+    tags: [
+      "provider:railway",
+      "provider:railway:postgres",
+      "provider:railway:projectenvironment",
+      "live",
+    ],
+    timeout: 180_000,
+  },
+);
+
+inPartition(
+  "postgres applies Drizzle.Schema migrations on deploy and updates in place on schema changes",
+  (stack) =>
+    Effect.gen(function* () {
+      yield* stack.destroy();
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      // Stage inside the workspace so dynamic import() resolves drizzle-orm/pg-core.
+      const cwd = yield* Effect.sync(() => process.cwd());
+      const tempParent = path.join(cwd, ".alchemy", "tmp");
+      yield* fs.makeDirectory(tempParent, { recursive: true });
+      const root = yield* fs.makeTempDirectoryScoped({
+        directory: tempParent,
+        prefix: "railway-pg-drizzle-",
+      });
+      const out = path.join(root, "migrations");
+      const v1Path = path.join(root, "schema-v1.ts");
+      const v2Path = path.join(root, "schema-v2.ts");
+      yield* fs.writeFileString(
+        v1Path,
+        `import { pgTable, serial, text } from "drizzle-orm/pg-core";
+export const items = pgTable("items", {
+  id: serial("id").primaryKey(),
+  label: text("label").notNull(),
+});
+`,
+      );
+      yield* fs.writeFileString(
+        v2Path,
+        `import { pgTable, serial, text } from "drizzle-orm/pg-core";
+export const items = pgTable("items", {
+  id: serial("id").primaryKey(),
+  label: text("label").notNull(),
+  notes: text("notes"),
+});
+`,
+      );
+      const deployWith = (schema: string) =>
+        Effect.gen(function* () {
+          const { project, environment } = yield* sharedPartition;
+          const generated = yield* Drizzle.Schema("Schema", {
+            schema,
+            out,
+            dialect: "postgres",
+          });
+          const db = yield* Railway.Postgres("DrizzleMigrated", {
+            project,
+            environment,
+            public: true,
+            migrations: generated,
+          });
+          return { db };
+        });
+
+      const created = yield* stack.deploy(deployWith(v1Path));
+      const historyAfterV1 = yield* pgRows<{ name: string }>(
+        created.db.publicDirectConnectionUri,
+        "SELECT name FROM __alchemy_migrations ORDER BY name",
+      );
+      expect(historyAfterV1).toHaveLength(1);
+      yield* pgRows(
+        created.db.publicDirectConnectionUri,
+        "INSERT INTO items (label) VALUES ('first')",
+      );
+
+      const updated = yield* stack.deploy(deployWith(v2Path));
+      const historyAfterV2 = yield* pgRows<{ name: string }>(
+        updated.db.publicDirectConnectionUri,
+        "SELECT name FROM __alchemy_migrations ORDER BY name",
+      );
+      const rows = yield* pgRows<{ label: string; notes: string | null }>(
+        updated.db.publicDirectConnectionUri,
+        "SELECT label, notes FROM items ORDER BY id",
+      );
+      expect({
+        sameService: updated.db.serviceId === created.db.serviceId,
+        migrations: historyAfterV2.length,
+        rows,
+      }).toEqual({
+        sameService: true,
+        migrations: 2,
+        rows: [{ label: "first", notes: null }],
+      });
+
+      yield* stack.destroy();
+      expect(yield* waitUntilServiceGone(created.db.serviceId)).toEqual("gone");
+      expect(yield* waitUntilVolumeGone(created.db.volumeInstanceId)).toEqual("gone");
+    }).pipe(Effect.ensuring(stack.destroy().pipe(Effect.ignore)), Effect.scoped, logLevel),
+  {
+    tags: [
+      "provider:railway",
+      "provider:railway:postgres",
+      "provider:railway:projectenvironment",
+      "live",
+    ],
+    timeout: 360_000,
   },
 );

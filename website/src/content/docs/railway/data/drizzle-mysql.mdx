@@ -108,6 +108,10 @@ pnpm exec drizzle-kit migrate
 
 Supply `publicConnectionUri` (a `Redacted` value; unwrap it with `Redacted.value`) as secret `DATABASE_URL` for an external runner (it needs `public: true`), or run inside the same Railway environment with `connectionUri` on a private database.
 
+## Review public TLS
+
+Railway's MySQL template serves a self-signed certificate over the public TCP proxy, so public-proxy migrations connect over TLS without certificate verification. When strict certificate verification is required, configure a verifiable server certificate and migration-client trust, or run migrations within the private environment.
+
 ## Open the runtime client
 
 ```diff lang="typescript"
@@ -141,7 +145,7 @@ Use MySQL query semantics; PostgreSQL's `.returning()` is not part of this examp
 pnpm alchemy deploy
 ```
 
-For later changes, generate, review, and commit the schema, SQL, and snapshots before applying migrations and deploying compatible code. `Railway.MySQL` has no `migrations` prop, so `alchemy deploy` does not replace `drizzle-kit migrate`.
+For later changes, generate, review, and commit the schema, SQL, and snapshots before applying migrations and deploying compatible code. To have `alchemy deploy` apply the committed SQL instead of `drizzle-kit migrate`, set `migrations: "./drizzle"` with `public: true` on `Railway.MySQL`; MySQL commits each DDL statement as it runs, so a file that fails partway leaves its earlier statements applied.
 
 ## Continue
 

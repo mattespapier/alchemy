@@ -1,6 +1,7 @@
 import * as Railway from "@alchemy.run/railway";
 import { idOf, idPending, placementChanged } from "@alchemy.run/railway/GraphQL";
 import { collectBindingState } from "@alchemy.run/railway/hosted";
+import { isTransientConnectError } from "@alchemy.run/railway/internal/sqlMigrations";
 import { createRailwayName, optionalRailwayName } from "@alchemy.run/railway/Metadata";
 import { rpcEnvKeys } from "@alchemy.run/railway/rpc-token";
 import { assert, describe, expect } from "@alchemy.run/test";
@@ -2074,6 +2075,10 @@ describe(
               publicDirectConnectionUri: Redacted.make(""),
               pointInTimeRecovery: false,
               pointInTimeRecoveryBucketId: undefined,
+              migrationsDir: undefined,
+              migrationsTable: undefined,
+              migrationsHashes: {},
+              importHashes: {},
             },
           ),
           My: createdRow(
@@ -2103,6 +2108,10 @@ describe(
               database: "railway",
               connectionUri: Redacted.make("mysql://u:p@my-1.railway.internal:3306/railway"),
               publicConnectionUri: Redacted.make(""),
+              migrationsDir: undefined,
+              migrationsTable: undefined,
+              migrationsHashes: {},
+              importHashes: {},
             },
           ),
           Mg: createdRow(
@@ -2889,6 +2898,252 @@ describe(
           ).pipe(Effect.flip);
           expect(failure).toBeInstanceOf(Railway.ServiceImageUpdatesInvalid);
         }
+      }),
+    );
+
+    test(
+      "removing migrations from Postgres or MySQL plans an in-place update instead of noop",
+      Effect.gen(function* () {
+        const ref = { projectId: "proj-1", environmentId: "env-1", workspaceId: "ws-1" };
+        yield* seedStack(TEST_STACK, {
+          Pg: createdRow(
+            "Pg",
+            "Railway.Postgres",
+            {
+              project: ref,
+              public: true,
+              migrations: "./migrations",
+            },
+            {
+              serviceId: "pg-1",
+              name: "pg-1",
+              projectId: "proj-1",
+              environmentId: "env-1",
+              image: "ghcr.io/railwayapp-templates/postgres-ssl:16",
+              imageUpdates: undefined,
+              region: "us-west2",
+              volumeId: "vol-pg",
+              volumeInstanceId: "voli-pg",
+              volumeSizeMB: 500,
+              backups: [],
+              highAvailability: undefined,
+              pooler: undefined,
+              frontServiceId: "pg-1",
+              tcpProxyId: "tcp-pg",
+              tcpProxyDomain: "pg.proxy.rlwy.net",
+              tcpProxyPort: 15432,
+              user: "postgres",
+              database: "railway",
+              connectionUri: Redacted.make("postgresql://u:p@pg-1.railway.internal:5432/railway"),
+              directConnectionUri: Redacted.make(
+                "postgresql://u:p@pg-1.railway.internal:5432/railway",
+              ),
+              publicConnectionUri: Redacted.make(
+                "postgresql://u:p@pg.proxy.rlwy.net:15432/railway",
+              ),
+              publicDirectConnectionUri: Redacted.make(
+                "postgresql://u:p@pg.proxy.rlwy.net:15432/railway",
+              ),
+              pointInTimeRecovery: false,
+              pointInTimeRecoveryBucketId: undefined,
+              migrationsDir: "./migrations",
+              migrationsTable: "__alchemy_migrations",
+              migrationsHashes: { "0001.sql": "abc" },
+              importHashes: {},
+            },
+          ),
+          My: createdRow(
+            "My",
+            "Railway.MySQL",
+            {
+              project: ref,
+              public: true,
+              migrations: "./migrations",
+            },
+            {
+              serviceId: "my-1",
+              name: "my-1",
+              projectId: "proj-1",
+              environmentId: "env-1",
+              image: "mysql:8",
+              imageUpdates: undefined,
+              region: "us-west2",
+              volumeId: "vol-my",
+              volumeInstanceId: "voli-my",
+              volumeSizeMB: 500,
+              backups: [],
+              pointInTimeRecovery: false,
+              pointInTimeRecoveryBucketId: undefined,
+              highAvailability: undefined,
+              frontServiceId: "my-1",
+              tcpProxyId: "tcp-my",
+              tcpProxyDomain: "my.proxy.rlwy.net",
+              tcpProxyPort: 13306,
+              user: "root",
+              database: "railway",
+              connectionUri: Redacted.make("mysql://u:p@my-1.railway.internal:3306/railway"),
+              publicConnectionUri: Redacted.make("mysql://u:p@my.proxy.rlwy.net:13306/railway"),
+              migrationsDir: "./migrations",
+              migrationsTable: "__alchemy_migrations",
+              migrationsHashes: { "0001.sql": "abc" },
+              importHashes: {},
+            },
+          ),
+        });
+
+        const clearedPlan = yield* runPlan(
+          TEST_STACK,
+          Effect.gen(function* () {
+            yield* Railway.Postgres("Pg", { project: ref, public: true });
+            yield* Railway.MySQL("My", { project: ref, public: true });
+          }),
+        );
+        expect(clearedPlan.resources.Pg?.action).toBe("update");
+        expect(clearedPlan.resources.My?.action).toBe("update");
+      }),
+    );
+
+    test(
+      "fails at plan time with DrizzleV0LayoutError even when toggling public or pooling alongside migrations",
+      Effect.gen(function* () {
+        const ref = { projectId: "proj-1", environmentId: "env-1", workspaceId: "ws-1" };
+        const drizzleV0Dir = new URL("../SQL/Migrations/fixtures/drizzle-v0", import.meta.url)
+          .pathname;
+        yield* seedStack(TEST_STACK, {
+          Pg: createdRow(
+            "Pg",
+            "Railway.Postgres",
+            {
+              project: ref,
+              public: false,
+            },
+            {
+              serviceId: "pg-1",
+              name: "pg-1",
+              projectId: "proj-1",
+              environmentId: "env-1",
+              image: "ghcr.io/railwayapp-templates/postgres-ssl:16",
+              imageUpdates: undefined,
+              region: "us-west2",
+              volumeId: "vol-pg",
+              volumeInstanceId: "voli-pg",
+              volumeSizeMB: 500,
+              backups: [],
+              highAvailability: undefined,
+              pooler: undefined,
+              frontServiceId: "pg-1",
+              tcpProxyId: undefined,
+              tcpProxyDomain: undefined,
+              tcpProxyPort: undefined,
+              user: "postgres",
+              database: "railway",
+              connectionUri: Redacted.make("postgresql://u:p@pg-1.railway.internal:5432/railway"),
+              directConnectionUri: Redacted.make(
+                "postgresql://u:p@pg-1.railway.internal:5432/railway",
+              ),
+              publicConnectionUri: Redacted.make(""),
+              publicDirectConnectionUri: Redacted.make(""),
+              pointInTimeRecovery: false,
+              pointInTimeRecoveryBucketId: undefined,
+            },
+          ),
+          My: createdRow(
+            "My",
+            "Railway.MySQL",
+            {
+              project: ref,
+              public: false,
+            },
+            {
+              serviceId: "my-1",
+              name: "my-1",
+              projectId: "proj-1",
+              environmentId: "env-1",
+              image: "mysql:8",
+              imageUpdates: undefined,
+              region: "us-west2",
+              volumeId: "vol-my",
+              volumeInstanceId: "voli-my",
+              volumeSizeMB: 500,
+              backups: [],
+              pointInTimeRecovery: false,
+              pointInTimeRecoveryBucketId: undefined,
+              highAvailability: undefined,
+              frontServiceId: "my-1",
+              tcpProxyId: undefined,
+              tcpProxyDomain: undefined,
+              tcpProxyPort: undefined,
+              user: "root",
+              database: "railway",
+              connectionUri: Redacted.make("mysql://u:p@my-1.railway.internal:3306/railway"),
+              publicConnectionUri: Redacted.make(""),
+            },
+          ),
+        });
+
+        const pgError = yield* runPlan(
+          TEST_STACK,
+          Railway.Postgres("Pg", {
+            project: ref,
+            public: true,
+            migrations: drizzleV0Dir,
+          }),
+        ).pipe(Effect.flip);
+        expect(pgError).toMatchObject({ _tag: "DrizzleV0LayoutError" });
+
+        const pgPoolError = yield* runPlan(
+          TEST_STACK,
+          Railway.Postgres("Pg", {
+            project: ref,
+            public: false,
+            pooling: true,
+            migrations: drizzleV0Dir,
+          }),
+        ).pipe(Effect.flip);
+        expect(pgPoolError).toMatchObject({ _tag: "DrizzleV0LayoutError" });
+
+        const myError = yield* runPlan(
+          TEST_STACK,
+          Railway.MySQL("My", {
+            project: ref,
+            public: true,
+            migrations: drizzleV0Dir,
+          }),
+        ).pipe(Effect.flip);
+        expect(myError).toMatchObject({ _tag: "DrizzleV0LayoutError" });
+      }),
+    );
+
+    test(
+      "isTransientConnectError matches pg timeout expired and transient socket codes only",
+      Effect.sync(() => {
+        expect(isTransientConnectError(new Error("timeout expired"))).toBe(true);
+        for (const code of [
+          "ETIMEDOUT",
+          "ECONNREFUSED",
+          "ENOTFOUND",
+          "EAI_AGAIN",
+          "ECONNRESET",
+          "PROTOCOL_CONNECTION_LOST",
+        ]) {
+          expect(
+            isTransientConnectError(Object.assign(new Error("connect failed"), { code })),
+          ).toBe(true);
+        }
+
+        expect(
+          isTransientConnectError(new Error('password authentication failed for user "postgres"')),
+        ).toBe(false);
+        expect(
+          isTransientConnectError(
+            Object.assign(new Error("password authentication failed"), { code: "28P01" }),
+          ),
+        ).toBe(false);
+        expect(isTransientConnectError(null)).toBe(false);
+        expect(isTransientConnectError(undefined)).toBe(false);
+        expect(isTransientConnectError("timeout expired")).toBe(false);
+        expect(isTransientConnectError({ code: "ETIMEDOUT" })).toBe(false);
+        expect(isTransientConnectError({ message: "timeout expired" })).toBe(false);
       }),
     );
   },

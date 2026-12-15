@@ -1,3 +1,9 @@
+import {
+  migrationAttributesOf,
+  migrationsInputOf,
+  type MigrationAttributes,
+  type MigrationsInput,
+} from "@alchemy.run/sql/Migrations";
 import type { EnvironmentConfig } from "@distilled.cloud/railway";
 import { Unowned } from "alchemy/AdoptPolicy";
 import { isResolved } from "alchemy/Diff";
@@ -89,6 +95,10 @@ import {
 } from "./internal/databaseService.ts";
 import { listVariableMap } from "./internal/serviceInstance.ts";
 import type { CloudService } from "./internal/serviceQueries.ts";
+import {
+  applySqlMigrationsAndImports,
+  diffSqlMigrationsAndImports,
+} from "./internal/sqlMigrations.ts";
 import { matchesAlchemyPhysicalName } from "./Metadata.ts";
 import type { Project, ProjectRef } from "./Project.ts";
 import type { Providers } from "./Providers.ts";
@@ -221,10 +231,12 @@ export interface PostgresProps {
    */
   passwordRotation?: string | number;
   /**
-   * Expose Postgres on a public TCP proxy (`*.proxy.rlwy.net`) for laptop
-   * access. The proxy sits on the service clients
-   * connect through: PgBouncer with `pooling`, HAProxy with `highAvailability`,
-   * otherwise the database itself.
+   * Expose Postgres on a public TCP proxy (`*.proxy.rlwy.net`) for laptop and
+   * external access (`publicConnectionUri`). The proxy sits on the service
+   * clients connect through: PgBouncer with `pooling`, HAProxy with
+   * `highAvailability`, otherwise the database itself. Deploy-time migrations
+   * use `publicDirectConnectionUri`, which bypasses PgBouncer and is available
+   * when `public: true` without `pooling: true`.
    *
    * @default false
    */
@@ -278,6 +290,48 @@ export interface PostgresProps {
    * redeploy the database.
    */
   imageUpdates?: ImageUpdates;
+  /**
+   * SQL migrations to apply against the database. Accepts a directory path, a
+   * `Drizzle.Schema` resource, or `{ dir, table? }`.
+   *
+   * Bookkeeping always lives in Alchemy's `__alchemy_migrations` table. A
+   * database previously migrated by drizzle-kit or Prisma is adopted by a
+   * one-way conversion on first deploy: the old tool's applied history is
+   * copied into Alchemy's table and the old table is left frozen. No
+   * baselining required.
+   *
+   * Applied on deploy over `publicDirectConnectionUri`, which bypasses
+   * PgBouncer, so it needs `public: true`. Without it the deploy fails with
+   * `Railway.PostgresMigrationsNeedPublic` before changing anything. When
+   * Railway gives PgBouncer no public URL that bypasses it, the deploy fails
+   * with `Railway.PostgresPublicDirectUriMissing` and no migration runs.
+   * Railway's Postgres template serves a self-signed certificate, so the
+   * connection uses TLS without verifying it.
+   *
+   * Each file runs in one transaction with its bookkeeping row. A file that
+   * fails rolls back and is not recorded: the deploy fails, and the next
+   * deploy runs it again.
+   *
+   * History is forward-only and linear. A new file must sort after every
+   * applied one, or the deploy fails with `NonLinearMigrationHistoryError`;
+   * an edited or deleted applied file fails with
+   * `RewrittenMigrationHistoryError`. Renaming an applied file without
+   * changing its contents keeps it applied. See
+   * [Migrations](https://alchemy.run/sql/effect-sql/migrations#change-migration-history-safely).
+   */
+  migrations?: MigrationsInput;
+  /**
+   * Paths to additional `.sql` files, such as seed data, to apply after
+   * migrations. Each file is hashed; only files whose contents change are
+   * re-applied on subsequent deploys, so write each to run safely over what
+   * an earlier version left.
+   *
+   * Applied over `publicDirectConnectionUri` like `migrations`, so it needs
+   * `public: true`. Each file is sent as one query, which Postgres runs as
+   * one transaction unless the file controls its own: a file that fails
+   * rolls back and is not recorded, and the deploy fails.
+   */
+  importFiles?: string[];
 }
 
 export type Postgres = Resource<
@@ -345,6 +399,14 @@ export type Postgres = Resource<
     pointInTimeRecovery: boolean;
     /** The bucket `pointInTimeRecovery` archives WAL to, deleted with the database. */
     pointInTimeRecoveryBucketId: string | undefined;
+    /** Directory of the applied SQL migrations. */
+    migrationsDir: string | undefined;
+    /** Migration bookkeeping table. */
+    migrationsTable: string | undefined;
+    /** Applied migration content hashes. */
+    migrationsHashes: Record<string, string>;
+    /** Content hashes of the applied `importFiles`, by path. */
+    importHashes: Record<string, string>;
   },
   never,
   Providers,
@@ -428,7 +490,10 @@ const PostgresResource = Resource<Postgres>("Railway.Postgres");
  *
  * ### Public TCP
  * `public: true` creates a TCP proxy on 5432 of the service clients connect
- * through. `publicConnectionUri` is `{domain}:{proxyPort}` for laptop access.
+ * through. `publicConnectionUri` is `{domain}:{proxyPort}` for laptop and
+ * external access, while deploy-time migrations use
+ * `publicDirectConnectionUri` (which bypasses PgBouncer and is available when
+ * `public: true` without `pooling: true`).
  *
  * **Example:** Public TCP proxy
  * ```typescript
@@ -499,6 +564,40 @@ const PostgresResource = Resource<Postgres>("Railway.Postgres");
  *   pooling: { mode: "transaction" },
  * });
  * ```
+ *
+ * ### Migrations
+ * Pass a directory, `{ dir, table? }`, or a `Drizzle.Schema` resource, with
+ * `public: true`. Alchemy applies pending files on deploy over
+ * `publicDirectConnectionUri`, which bypasses PgBouncer.
+ *
+ * **Example:** Directory
+ * ```typescript
+ * const db = yield* Railway.Postgres("Db", {
+ *   project: site,
+ *   public: true,
+ *   migrations: "./migrations",
+ * });
+ * ```
+ *
+ * **Example:** Drizzle.Schema
+ * ```typescript
+ * const schema = yield* Drizzle.Schema("app-schema", {
+ *   schema: "./src/schema.ts",
+ *   out: "./migrations",
+ * });
+ *
+ * const db = yield* Railway.Postgres("Db", {
+ *   project: site,
+ *   public: true,
+ *   migrations: schema,
+ * });
+ * ```
+ *
+ * A file that fails rolls back and is not recorded, so the deploy fails and
+ * the database is as it was before that file.
+ *
+ * `importFiles` lists further `.sql` files, such as seed data, applied after
+ * migrations and again whenever a file's contents change.
  *
  * ### Point-in-time recovery
  * `pointInTimeRecovery: true` archives WAL to a Railway bucket, so Railway can
@@ -833,6 +932,33 @@ export class PostgresTemplateMismatch extends Data.TaggedError("Railway.Postgres
   }
 }
 
+/**
+ * `migrations` or `importFiles` is set and `public` is not true. Alchemy
+ * applies them over the public TCP proxy, so nothing was changed.
+ */
+export class PostgresMigrationsNeedPublic extends Data.TaggedError(
+  "Railway.PostgresMigrationsNeedPublic",
+)<{
+  resourceName: string;
+}> {
+  override get message(): string {
+    return `Railway.Postgres "${this.resourceName}" applies \`migrations\` and \`importFiles\` over its public TCP proxy, and \`public\` is not true, so nothing was changed. Set \`public: true\`, or remove them and run the SQL from a Service in the project over \`directConnectionUri\`.`;
+  }
+}
+
+/**
+ * Railway gives no public URL that bypasses PgBouncer, so no migration or
+ * import file ran. The database and the rest of its props are deployed.
+ */
+export class PostgresPublicDirectUriMissing extends Data.TaggedError(
+  "Railway.PostgresPublicDirectUriMissing",
+)<{
+  serviceId: string;
+}> {
+  override get message(): string {
+    return `Railway gives Postgres service ${this.serviceId} no public URL that bypasses PgBouncer (\`publicDirectConnectionUri\` is empty), so no migration or import file ran. Turn \`pooling\` off, or remove \`migrations\` and \`importFiles\` and run the SQL from a Service in the project over \`directConnectionUri\`.`;
+  }
+}
 const isPostgresImage = (image: string | null | undefined) =>
   image != null && /postgres/i.test(image);
 
@@ -1646,6 +1772,7 @@ const toAttrs = (input: {
   frontVars: Readonly<Record<string, string>>;
   pointInTimeRecovery: boolean;
   pointInTimeRecoveryBucketId: string | undefined;
+  prior?: Partial<MigrationAttributes> & { importHashes?: Record<string, string> };
 }): Postgres["Attributes"] => {
   const { rootVars, frontVars, proxy } = input;
   const user = rootVars.PGUSER ?? rootVars.POSTGRES_USER ?? "";
@@ -1693,6 +1820,8 @@ const toAttrs = (input: {
       : publicUri,
     pointInTimeRecovery: input.pointInTimeRecovery,
     pointInTimeRecoveryBucketId: input.pointInTimeRecoveryBucketId,
+    ...migrationAttributesOf(input.prior),
+    importHashes: input.prior?.importHashes ?? {},
   };
 };
 
@@ -1707,6 +1836,7 @@ const observeOutputs = Effect.fn(function* (input: {
   pointInTimeRecoveryBucketId: string | undefined;
   observedTopology?: Topology;
   observedProxy?: CloudProxy | null;
+  prior?: Partial<MigrationAttributes> & { importHashes?: Record<string, string> };
 }) {
   const topology =
     input.observedTopology ??
@@ -1819,6 +1949,7 @@ const readPostgresAttributes = Effect.fn(function* ({
     pointInTimeRecoveryBucketId: output?.pointInTimeRecoveryBucketId,
     observedTopology,
     ...(wantProxy ? {} : { observedProxy: null }),
+    prior: output,
     pickProxy: (proxy) =>
       proxy !== undefined &&
       (olds === undefined || olds.public === true || proxy.id === ownedProxyId(olds, output))
@@ -1867,8 +1998,12 @@ export const PostgresProvider = () =>
         recoveryArchiveLabel: "WAL archive bucket",
         extraDeletes,
       });
-      if (common === undefined || common.action !== "noop") return common;
-      if (news === undefined || output === undefined || !isResolved(news)) return undefined;
+      if (common === undefined || common.action === "replace") return common;
+      if (news === undefined || output === undefined || !isResolved(news)) {
+        return common.action === "update" ? common : undefined;
+      }
+      const migrationsDiff = yield* diffSqlMigrationsAndImports({ news, output });
+      if (common.action !== "noop") return common;
       const wantPooling = poolingShape(news.pooling);
       if (wantPooling !== undefined) {
         if (output.pooler === undefined) return { action: "update" as const };
@@ -1876,7 +2011,7 @@ export const PostgresProvider = () =>
           return { action: "update" as const };
         }
       }
-      return { action: "noop" as const };
+      return migrationsDiff;
     }),
 
     lookup: lookupDatabase(readPostgresAttributes),
@@ -1928,6 +2063,11 @@ export const PostgresProvider = () =>
         output,
         onProjectRequired: (message) => new PostgresProjectRequired({ message }),
       });
+      const migrationsInput = migrationsInputOf(props);
+      const runsSql = migrationsInput !== undefined || (props.importFiles?.length ?? 0) > 0;
+      if (runsSql && props.public !== true) {
+        return yield* new PostgresMigrationsNeedPublic({ resourceName: name });
+      }
 
       const {
         service: current,
@@ -2316,6 +2456,7 @@ export const PostgresProvider = () =>
           legacy: latestInstance?.region,
           config: topology.config,
         })).region;
+      const previousSql = current.id === output?.serviceId ? output : undefined;
       const attrs = yield* observeOutputs({
         service: current,
         projectId,
@@ -2326,9 +2467,18 @@ export const PostgresProvider = () =>
         pointInTimeRecoveryBucketId,
         observedTopology: topology,
         observedProxy: settledProxy ?? null,
+        prior: previousSql,
         pickProxy: () => settledProxy,
       });
-      return attrs;
+      const sql = yield* applySqlMigrationsAndImports({
+        engine: "postgres",
+        migrationsInput,
+        importFiles: props.importFiles,
+        connectionUri: attrs.publicDirectConnectionUri,
+        output: previousSql,
+        onMissingUri: () => new PostgresPublicDirectUriMissing({ serviceId: attrs.serviceId }),
+      });
+      return { ...attrs, ...sql };
     }),
 
     delete: Effect.fn(function* ({ id, output }) {

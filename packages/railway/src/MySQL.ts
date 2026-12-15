@@ -1,6 +1,13 @@
+import {
+  migrationAttributesOf,
+  migrationsInputOf,
+  type MigrationAttributes,
+  type MigrationsInput,
+} from "@alchemy.run/sql/Migrations";
 import { Query } from "@distilled.cloud/core/query";
 import { Railway, type EnvironmentConfig } from "@distilled.cloud/railway";
 import { Unowned } from "alchemy/AdoptPolicy";
+import { isResolved } from "alchemy/Diff";
 import * as Provider from "alchemy/Provider";
 import { Resource } from "alchemy/Resource";
 import * as Data from "effect/Data";
@@ -82,6 +89,10 @@ import {
 } from "./internal/databaseService.ts";
 import { listVariableMap } from "./internal/serviceInstance.ts";
 import type { CloudService } from "./internal/serviceQueries.ts";
+import {
+  applySqlMigrationsAndImports,
+  diffSqlMigrationsAndImports,
+} from "./internal/sqlMigrations.ts";
 import { matchesAlchemyPhysicalName } from "./Metadata.ts";
 import type { Project, ProjectRef } from "./Project.ts";
 import type { Providers } from "./Providers.ts";
@@ -184,7 +195,7 @@ export interface MySQLProps {
   passwordRotation?: string | number;
   /**
    * Expose MySQL on a public TCP proxy (`*.proxy.rlwy.net`) for
-   * laptop access. In-service connections
+   * laptop access and deploy-time migrations. In-service connections
    * always use the private hostname in `connectionUri`. On an HA cluster the
    * proxy sits on the HAProxy entry service.
    *
@@ -254,6 +265,48 @@ export interface MySQLProps {
    * redeploy the database.
    */
   imageUpdates?: ImageUpdates;
+  /**
+   * SQL migrations to apply against the database. Accepts a directory path, a
+   * `Drizzle.Schema` resource, or `{ dir, table? }`.
+   *
+   * Bookkeeping always lives in Alchemy's `__alchemy_migrations` table. A
+   * database previously migrated by drizzle-kit or Prisma is adopted by a
+   * one-way conversion on first deploy: the old tool's applied history is
+   * copied into Alchemy's table and the old table is left frozen. No
+   * baselining required.
+   *
+   * Applied on deploy over `publicConnectionUri`, so it needs `public: true`.
+   * Without it the deploy fails with `Railway.MySQLMigrationsNeedPublic`
+   * before changing anything. Railway's MySQL template serves a self-signed
+   * certificate over its public TCP proxy, so the connection uses TLS
+   * (`ssl: { rejectUnauthorized: false }`) without verifying the certificate.
+   *
+   * MySQL commits every DDL statement as it runs, so a file is not applied as
+   * a unit. A file that fails stops at the failing statement: what MySQL
+   * committed before it stays, including every earlier DDL statement, and
+   * the file is not recorded. The deploy fails, and the next deploy runs the
+   * file again from its first statement, so fix it to run over what stayed.
+   *
+   * History is forward-only and linear. A new file must sort after every
+   * applied one, or the deploy fails with `NonLinearMigrationHistoryError`;
+   * an edited or deleted applied file fails with
+   * `RewrittenMigrationHistoryError`. Renaming an applied file without
+   * changing its contents keeps it applied. See
+   * [Migrations](https://alchemy.run/sql/effect-sql/migrations#change-migration-history-safely).
+   */
+  migrations?: MigrationsInput;
+  /**
+   * Paths to additional `.sql` files, such as seed data, to apply after
+   * migrations. Each file is hashed; only files whose contents change are
+   * re-applied on subsequent deploys, so write each to run safely over what
+   * an earlier version left.
+   *
+   * Applied over `publicConnectionUri` with TLS (`ssl: { rejectUnauthorized: false }`
+   * over Railway's public proxy) like `migrations`, so it needs `public: true`.
+   * A file that fails stops at the failing statement: what ran before it stays,
+   * the file is not recorded, and the deploy fails.
+   */
+  importFiles?: string[];
 }
 
 /** The HA cluster around a MySQL service, as Railway's environment config shows it. */
@@ -325,6 +378,14 @@ export type MySQL = Resource<
     connectionUri: Redacted.Redacted<string>;
     /** Public TCP-proxy URI, password included. Empty unless `public` is true. */
     publicConnectionUri: Redacted.Redacted<string>;
+    /** Directory of the applied SQL migrations. */
+    migrationsDir: string | undefined;
+    /** Migration bookkeeping table. */
+    migrationsTable: string | undefined;
+    /** Applied migration content hashes. */
+    migrationsHashes: Record<string, string>;
+    /** Content hashes of the applied `importFiles`, by path. */
+    importHashes: Record<string, string>;
   },
   never,
   Providers,
@@ -410,7 +471,8 @@ const MySQLResource = Resource<MySQL>("Railway.MySQL");
  *
  * ### Public TCP
  * `public: true` creates a TCP proxy on 3306.
- * `publicConnectionUri` is `{domain}:{proxyPort}` for laptop access.
+ * `publicConnectionUri` is `{domain}:{proxyPort}` for laptop access
+ * and deploy-time migrations.
  *
  * **Example:** Public TCP proxy
  * ```typescript
@@ -442,6 +504,42 @@ const MySQLResource = Resource<MySQL>("Railway.MySQL");
  *
  * const url = db.publicConnectionUri.pipe(Output.map(Redacted.value));
  * ```
+ *
+ * ### Migrations
+ * Pass a directory, `{ dir, table? }`, or a `Drizzle.Schema` resource, with
+ * `public: true`. Alchemy applies pending files on deploy over
+ * `publicConnectionUri`.
+ *
+ * **Example:** Directory
+ * ```typescript
+ * const db = yield* Railway.MySQL("Db", {
+ *   project: site,
+ *   public: true,
+ *   migrations: "./migrations",
+ * });
+ * ```
+ *
+ * **Example:** Drizzle.Schema
+ * ```typescript
+ * const schema = yield* Drizzle.Schema("app-schema", {
+ *   dialect: "mysql",
+ *   schema: "./src/schema.ts",
+ *   out: "./migrations",
+ * });
+ *
+ * const db = yield* Railway.MySQL("Db", {
+ *   project: site,
+ *   public: true,
+ *   migrations: schema,
+ * });
+ * ```
+ *
+ * MySQL commits every DDL statement as it runs. A file that fails stops at the
+ * failing statement and is not recorded, and what MySQL committed before that
+ * statement stays, including every earlier DDL statement.
+ *
+ * `importFiles` lists further `.sql` files, such as seed data, applied after
+ * migrations and again whenever a file's contents change.
  *
  * ### Region
  * `region` places the service and its volume. Changing it moves the database
@@ -659,6 +757,32 @@ export class MySQLTemplateMismatch extends Data.TaggedError("Railway.MySQLTempla
 }> {
   override get message(): string {
     return `Railway.MySQL "${this.resourceName}" (service ${this.serviceId}) was created by an earlier version of alchemy's Railway.MySQL, which deployed a plain image instead of Railway's MySQL template. Upgrading it in place could lose its data, so nothing was changed. Follow the migration steps in the changelog.`;
+  }
+}
+
+/**
+ * `migrations` or `importFiles` is set and `public` is not true. Alchemy
+ * applies them over the public TCP proxy, so nothing was changed.
+ */
+export class MySQLMigrationsNeedPublic extends Data.TaggedError(
+  "Railway.MySQLMigrationsNeedPublic",
+)<{
+  resourceName: string;
+}> {
+  override get message(): string {
+    return `Railway.MySQL "${this.resourceName}" applies \`migrations\` and \`importFiles\` over its public TCP proxy, and \`public\` is not true, so nothing was changed. Set \`public: true\`, or remove them and run the SQL from a Service in the project over \`connectionUri\`.`;
+  }
+}
+
+/**
+ * `migrations` or `importFiles` is set, `public` is true, and Railway gave the
+ * database no public connection URI yet. Nothing was run.
+ */
+export class MySQLPublicUriMissing extends Data.TaggedError("Railway.MySQLPublicUriMissing")<{
+  serviceId: string;
+}> {
+  override get message(): string {
+    return `Railway.MySQL ${this.serviceId} has no public connection URI yet. Ensure \`public: true\` and that the TCP proxy is active before running \`migrations\` or \`importFiles\`.`;
   }
 }
 
@@ -967,6 +1091,7 @@ const toAttrs = (input: {
   region: string | undefined;
   root: Record<string, string>;
   front: Record<string, string>;
+  prior?: Partial<MigrationAttributes> & { importHashes?: Record<string, string> };
 }): MySQL["Attributes"] => {
   const user = input.root.MYSQLUSER ?? "";
   const password = input.root.MYSQLPASSWORD ?? input.root.MYSQL_ROOT_PASSWORD ?? "";
@@ -1006,6 +1131,8 @@ const toAttrs = (input: {
           ? `mysql://${encodeURIComponent(user)}:${encodeURIComponent(password)}@${domain}:${proxyPort}/${encodeURIComponent(database)}`
           : "",
     ),
+    ...migrationAttributesOf(input.prior),
+    importHashes: input.prior?.importHashes ?? {},
   };
 };
 
@@ -1019,6 +1146,7 @@ const observeMySQL = Effect.fn(function* (input: {
   environmentId: string;
   olds: MySQLProps | undefined;
   output: Partial<MySQL["Attributes"]> | undefined;
+  prior?: Partial<MySQL["Attributes"]> | undefined;
   observedProxy?: CloudProxy | null;
   knownConfig?: EnvironmentConfig;
   knownInstance?: CloudAttributeInstance;
@@ -1113,6 +1241,7 @@ const observeMySQL = Effect.fn(function* (input: {
     region: placement.region,
     root,
     front,
+    prior: "prior" in input ? input.prior : output,
   });
 });
 
@@ -1682,8 +1811,13 @@ export const MySQLProvider = () =>
         checkRecovery: true,
         recoveryArchiveLabel: "binlog archive bucket",
       });
-      if (common === undefined || common.action !== "noop") return common;
-      return { action: "noop" as const };
+      if (common === undefined || common.action === "replace") return common;
+      if (news === undefined || output === undefined || !isResolved(news)) {
+        return common.action === "update" ? common : undefined;
+      }
+      const migrationsDiff = yield* diffSqlMigrationsAndImports({ news, output });
+      if (common.action !== "noop") return common;
+      return migrationsDiff;
     }),
 
     lookup: lookupDatabase(readMySQLAttributes),
@@ -1727,6 +1861,11 @@ export const MySQLProvider = () =>
         output,
         onProjectRequired: (message) => new MySQLProjectRequired({ message }),
       });
+      const migrationsInput = migrationsInputOf(props);
+      const runsSql = migrationsInput !== undefined || (props.importFiles?.length ?? 0) > 0;
+      if (runsSql && props.public !== true) {
+        return yield* new MySQLMigrationsNeedPublic({ resourceName: name });
+      }
 
       const {
         service,
@@ -2073,12 +2212,14 @@ export const MySQLProvider = () =>
         volumeGrew ||
         passwordRotated ||
         ((regionSynced.patched || regionSynced.moved) && regionSynced.instance === undefined);
+      const previousSql = service.id === output?.serviceId ? output : undefined;
       const observed = yield* observeMySQL({
         service,
         projectId,
         environmentId,
         olds: props,
         output: { ...output, volumeInstanceId: volume.id, pointInTimeRecoveryBucketId },
+        prior: previousSql,
         observedProxy: settledProxy ?? null,
         knownConfig: finalConfig,
         knownInstance: serviceMutated ? undefined : regionInstance,
@@ -2091,7 +2232,15 @@ export const MySQLProvider = () =>
       if (observed === undefined) {
         return yield* new MySQLNotCreated({ resourceName: name, projectId });
       }
-      return observed;
+      const sql = yield* applySqlMigrationsAndImports({
+        engine: "mysql",
+        migrationsInput,
+        importFiles: props.importFiles,
+        connectionUri: observed.publicConnectionUri,
+        output: previousSql,
+        onMissingUri: () => new MySQLPublicUriMissing({ serviceId: observed.serviceId }),
+      });
+      return { ...observed, ...sql };
     }),
 
     delete: Effect.fn(function* ({ id, output }) {

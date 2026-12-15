@@ -78,7 +78,7 @@ resolved URI, pass [`Railway.ref`](/providers/railway/ref)
 is private, as Railway deploys databases: the proxy MySQL made is deleted,
 and a separate [`TcpProxy`](/railway/networking#tcp-proxies) on 3306 is
 left alone.
-`publicConnectionUri` is `{domain}:{proxyPort}` for laptop access.
+`publicConnectionUri` is `{domain}:{proxyPort}` for laptop access and deploy-time migrations.
 
 Both URIs carry the password, so `connectionUri` and
 `publicConnectionUri` are `Redacted`: plan, drift and log output show
@@ -105,6 +105,32 @@ empty; set `public: true` before that deploy to keep the proxy. Plain-image
 MySQL services created by earlier versions of Alchemy fail upfront with
 `Railway.MySQLTemplateMismatch` before touching the proxy.
 :::
+
+## Migrations and seed files
+
+Pass a folder path, `{ dir, table? }`, or a `Drizzle.Schema` resource to
+`migrations` with `public: true`. Alchemy applies pending `.sql` files on
+deploy over `publicConnectionUri` and tracks applied files in
+`__alchemy_migrations`. Omitting `public: true` fails with
+`MySQLMigrationsNeedPublic` before changing anything.
+
+`importFiles` runs extra `.sql` files, such as seed data, after
+migrations and re-runs a file only when its contents change.
+
+```typescript
+const db = yield* Railway.MySQL("Db", {
+  project: site,
+  public: true,
+  migrations: "./migrations",
+  importFiles: ["./seed/users.sql"],
+});
+```
+
+MySQL commits each DDL statement as it runs, so a file that fails partway
+leaves earlier statements in place without recording the file, and the
+next deploy runs that file again from its first statement. See
+[SQL migrations](/sql/effect-sql/migrations) and
+[Drizzle MySQL on Railway](/railway/data/drizzle-mysql).
 
 ## Region
 

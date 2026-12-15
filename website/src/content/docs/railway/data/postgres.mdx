@@ -82,8 +82,10 @@ otherwise the database itself. Without it the database
 is private, as Railway deploys databases: the proxy Postgres made is deleted,
 and a separate [`TcpProxy`](/railway/networking#tcp-proxies) on 5432 is
 left alone.
-`publicConnectionUri` is `{domain}:{proxyPort}` for laptop access.
-In-service connections always use the private hostname.
+`publicConnectionUri` is `{domain}:{proxyPort}` for laptop and external
+access, while deploy-time migrations use `publicDirectConnectionUri` (which
+bypasses PgBouncer and is available when `public: true` without
+`pooling: true`). In-service connections always use the private hostname.
 
 All four URIs carry the password, so `connectionUri`,
 `directConnectionUri`, `publicConnectionUri`, and
@@ -156,6 +158,46 @@ const db = yield* Railway.Postgres("Db", {
   pooling: { mode: "transaction" },
 });
 ```
+
+## Migrations and seed files
+
+Pass a folder path, `{ dir, table? }`, or a `Drizzle.Schema` resource to
+`migrations` with `public: true`. Alchemy applies pending `.sql` files on
+deploy over `publicDirectConnectionUri` (bypassing PgBouncer) and records
+each file in `__alchemy_migrations` inside the same transaction. Omitting
+`public: true` fails with `PostgresMigrationsNeedPublic` before changing
+anything.
+
+`importFiles` runs extra `.sql` files, such as seed data, after
+migrations and re-runs a file only when its contents change.
+
+```typescript
+const db = yield* Railway.Postgres("Db", {
+  project: site,
+  public: true,
+  migrations: "./migrations",
+  importFiles: ["./seed/users.sql"],
+});
+```
+
+With `Drizzle.Schema`, Alchemy generates a migration when your schema
+changes and applies it on the same deploy:
+
+```typescript
+const schema = yield* Drizzle.Schema("Schema", {
+  schema: "./src/schema.ts",
+  out: "./migrations",
+});
+
+const db = yield* Railway.Postgres("Db", {
+  project: site,
+  public: true,
+  migrations: schema,
+});
+```
+
+See [SQL migrations](/sql/effect-sql/migrations) and
+[Drizzle Postgres on Railway](/railway/data/drizzle-postgres).
 
 ## Point-in-time recovery
 

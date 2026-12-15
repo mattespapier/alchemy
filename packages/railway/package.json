@@ -69,6 +69,7 @@
   "dependencies": {
     "@alchemy.run/docker": "workspace:*",
     "@alchemy.run/redis": "workspace:*",
+    "@alchemy.run/sql": "workspace:*",
     "@distilled.cloud/core": "workspace:*",
     "@distilled.cloud/railway": "workspace:*",
     "@distilled.cloud/s3": "workspace:*",
