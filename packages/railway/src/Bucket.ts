@@ -28,6 +28,7 @@ import {
   type EnvironmentConfigShape,
   parseEnvironmentConfig,
 } from "./internal/environmentPatch.ts";
+import * as ownership from "./internal/ownershipClaims.ts";
 import { refuseRacedCreate, resolveRacedCreate } from "./internal/racedCreate.ts";
 import { createRailwayName, matchesAlchemyPhysicalName, sanitizeRailwayName } from "./Metadata.ts";
 import { listInOwnedProjects, type Project, type ProjectRef } from "./Project.ts";
@@ -351,6 +352,17 @@ const BucketResource = Resource<Bucket>("Railway.Bucket");
  * export const Data = Railway.Bucket("Data", { project: Site });
  * ```
  *
+ * ### Railway Infrastructure as Code ownership <!-- api-prose -->
+ * Alchemy claims the Bucket at `bucket.<name>` under this stage's named
+ * partial, `alchemy-<stack>-<stage>-<hash>`, so `railway config apply`
+ * leaves it alone. An address another partial claims fails with
+ * `Railway.OwnershipConflict`, and an existing Bucket with no state under
+ * a foreign claim is taken over only with `--adopt`, which also moves the
+ * claim to this stage. The claim shows in `railway config partials list`.
+ * Destroy releases it. Releasing needs environment `ADMIN`: without it the
+ * claim stays, and the destroy logs the `railway config partials release`
+ * command an admin can run.
+ *
  * ### Looking up an existing bucket
  * `Bucket.lookup` references a bucket Alchemy doesn't manage (created in
  * the Railway dashboard or by another stack). It is read during
@@ -624,17 +636,11 @@ const deployedInOtherEnvironment = Effect.fn(function* (input: {
   return held.some(Boolean);
 });
 
-/**
- * A bucket deleted from its environment keeps its project row and name but
- * ignores later deploys, so rename the dead row and create the bucket again.
- * Refuses without renaming if the bucket is still live in another environment.
- */
-const replaceDeletedBucket = Effect.fn(function* (
+const recreateDeletedBucket = Effect.fn(function* (
   deleted: CloudBucket,
   input: {
     environmentId: string;
     projectId: string;
-    region: string;
     name: string;
     logicalId: string;
     onCreated?: (bucketId: string) => void;
@@ -659,6 +665,26 @@ const replaceDeletedBucket = Effect.fn(function* (
   if (made.name !== input.name) {
     made = yield* bucketUpdate(made.id, input.name);
   }
+  return made;
+});
+
+/**
+ * A bucket deleted from its environment keeps its project row and name but
+ * ignores later deploys, so rename the dead row and create the bucket again.
+ * Refuses without renaming if the bucket is still live in another environment.
+ */
+const replaceDeletedBucket = Effect.fn(function* (
+  deleted: CloudBucket,
+  input: {
+    environmentId: string;
+    projectId: string;
+    region: string;
+    name: string;
+    logicalId: string;
+    onCreated?: (bucketId: string) => void;
+  },
+) {
+  const made = yield* recreateDeletedBucket(deleted, input);
   const deployed = yield* ensureDeployed({ bucketId: made.id, ...input });
   return { bucket: made, deployed };
 });
@@ -742,6 +768,11 @@ const readBucketAttributes = Effect.fn(function* ({
     previous: output,
   });
   if (output !== undefined) return attrs;
+  const judged = yield* ownership.judgeFound(
+    { kind: "bucket", environmentId: attrs.environmentId, name: attrs.name, id: attrs.bucketId },
+    attrs,
+  );
+  if (judged !== undefined) return judged;
   return olds?.name === undefined && matchesAlchemyPhysicalName(found.name)
     ? attrs
     : Unowned(attrs);
@@ -750,7 +781,7 @@ const readBucketAttributes = Effect.fn(function* ({
 export const BucketProvider = () =>
   Provider.succeed(Bucket, {
     stables: ["bucketId", "projectId", "environmentId", "createdAt"],
-    nuke: { dependsOn: ["Railway.Project"] },
+    nuke: { dependsOn: ["Railway.Project", "Railway.Environment", "Railway.Group"] },
 
     diff: Effect.fn(function* ({ news, olds, output }) {
       if (news === undefined || output === undefined) return undefined;
@@ -868,14 +899,19 @@ export const BucketProvider = () =>
         return yield* new BucketRegionInvalid({ region: props.region });
       }
       const name = yield* resolveName(id, props.name, output?.name);
+      const owned = {
+        kind: "bucket",
+        environmentId,
+        name,
+        creator: { fqn, userGiven: props.name !== undefined },
+      } as const;
+      const reconcile = { output, olds };
       const region = props.region ?? output?.region ?? DEFAULT_BUCKET_REGION;
 
       const hadRecordedBucket = output?.bucketId !== undefined && output.bucketId.length > 0;
-      let observedConfig: EnvironmentConfigShape | undefined;
       const gateColdBucket = (found: CloudBucket) =>
         Effect.gen(function* () {
           const config = yield* getEnvironmentConfig(environmentId, projectId);
-          observedConfig = config;
           const liveHere = isDeployed(config, found.id);
           const liveElsewhere =
             !liveHere &&
@@ -884,51 +920,19 @@ export const BucketProvider = () =>
               environmentId,
               projectId,
             }));
-          if (!liveHere && !liveElsewhere) return found;
-          return yield* resolveRacedCreate(found, {
-            name,
-            fqn,
+          if (!liveHere && !liveElsewhere) return { bucket: found, config };
+          const bucket = yield* resolveRacedCreate(found, {
+            target: owned,
             generated: props.name === undefined && matchesAlchemyPhysicalName(found.name),
             resourceType: "Railway.Bucket",
             logicalId: id,
+            projectId,
+            reconcile,
           });
+          return { bucket, config };
         });
 
-      let current: CloudBucket | undefined;
-      if (hadRecordedBucket) {
-        current = yield* findInProject(projectId, (bucket) => bucket.id === output!.bucketId);
-      } else {
-        const byName = yield* findInProject(projectId, (bucket) => bucket.name === name);
-        current = byName === undefined ? undefined : yield* gateColdBucket(byName);
-      }
-
-      let createdNow = false;
-      if (current === undefined) {
-        current = yield* bucketCreate({ projectId, name }).pipe(
-          Effect.retry({
-            while: (e) => e._tag === "RailwayNotFound",
-            times: 6,
-            schedule: Schedule.spaced("2 seconds"),
-          }),
-          Effect.tap(() =>
-            Effect.sync(() => {
-              createdNow = true;
-            }),
-          ),
-          Effect.catchTag("RailwayValidationError", (error) =>
-            findInProject(projectId, (bucket) => bucket.name === name).pipe(
-              Effect.flatMap((found) =>
-                found !== undefined ? gateColdBucket(found) : Effect.fail(error),
-              ),
-            ),
-          ),
-        );
-      }
-
-      if (current === undefined) {
-        return yield* new BucketNotCreated({ resourceName: name, projectId });
-      }
-
+      let deployedBucketId: string | undefined;
       const target = {
         environmentId,
         projectId,
@@ -939,24 +943,87 @@ export const BucketProvider = () =>
           deployedBucketId = bucketId;
         },
       };
-      let bucket: CloudBucket = current;
-      let deployedBucketId: string | undefined;
-      return yield* Effect.gen(function* () {
-        let deployed: ReturnType<typeof instanceOf>;
-        if (createdNow) {
-          if (bucket.name !== name) {
-            bucket = yield* bucketUpdate(bucket.id, name);
+      const {
+        current: initialBucket,
+        previousName,
+        state,
+      } = yield* ownership.withCreateClaim(
+        { ...owned, id: output?.bucketId },
+        reconcile,
+      )(
+        Effect.gen(function* () {
+          let found: CloudBucket | undefined;
+          let observedConfig: Effect.Success<ReturnType<typeof getEnvironmentConfig>> | undefined;
+          if (hadRecordedBucket) {
+            found = yield* findInProject(projectId, (bucket) => bucket.id === output!.bucketId);
+          } else {
+            const byName = yield* findInProject(projectId, (bucket) => bucket.name === name);
+            if (byName !== undefined) {
+              const gated = yield* gateColdBucket(byName);
+              found = gated.bucket;
+              observedConfig = gated.config;
+            }
           }
-          deployedBucketId = bucket.id;
-          deployed = yield* ensureDeployed({ bucketId: bucket.id, ...target });
-        } else {
-          const existing: CloudBucket = bucket;
+
+          let createdNow = found === undefined;
+          if (found === undefined) {
+            found = yield* bucketCreate({ projectId, name }).pipe(
+              Effect.retry({
+                while: (e) => e._tag === "RailwayNotFound",
+                times: 6,
+                schedule: Schedule.spaced("2 seconds"),
+              }),
+              Effect.catchTag("RailwayValidationError", (error) =>
+                findInProject(projectId, (bucket) => bucket.name === name).pipe(
+                  Effect.flatMap((existing) =>
+                    existing !== undefined
+                      ? gateColdBucket(existing).pipe(
+                          Effect.map((gated) => {
+                            createdNow = false;
+                            observedConfig = gated.config;
+                            return gated.bucket;
+                          }),
+                        )
+                      : Effect.fail(error),
+                  ),
+                ),
+              ),
+            );
+          }
+          if (found === undefined) {
+            return yield* new BucketNotCreated({ resourceName: name, projectId });
+          }
+
+          const renameIfNeeded = (bucket: CloudBucket) =>
+            bucket.name === name
+              ? Effect.succeed(bucket)
+              : ownership
+                  .beforeRename({ ...owned, name: bucket.name, id: bucket.id }, reconcile)
+                  .pipe(Effect.andThen(bucketUpdate(bucket.id, name)));
+
+          if (createdNow) {
+            return {
+              current: found.name === name ? found : yield* bucketUpdate(found.id, name),
+              previousName: undefined,
+              state: { kind: "createdNow" as const },
+            };
+          }
+          const existing: CloudBucket = found;
           const config = observedConfig ?? (yield* getEnvironmentConfig(environmentId, projectId));
-          let outcome: { bucket: CloudBucket; deployed: BucketInstanceConfig | undefined };
           if (config.buckets?.[existing.id]?.isDeleted === true) {
-            outcome = yield* replaceDeletedBucket(existing, target);
-            deployedBucketId = outcome.bucket.id;
-          } else if (isDeployed(config, existing.id)) {
+            const recreated = yield* recreateDeletedBucket(existing, {
+              environmentId,
+              projectId,
+              name,
+              logicalId: id,
+            });
+            return {
+              current: recreated,
+              previousName: existing.name,
+              state: { kind: "recreated" as const, previousId: existing.id },
+            };
+          }
+          if (isDeployed(config, existing.id)) {
             const existingInstance = instanceOf(config, existing.id);
             const observedRegion = existingInstance?.region ?? output?.region;
             const requestedRegion =
@@ -972,38 +1039,74 @@ export const BucketProvider = () =>
                 requested: requestedRegion,
               });
             }
-            const renamed =
-              existing.name !== name ? yield* bucketUpdate(existing.id, name) : existing;
-            outcome = { bucket: renamed, deployed: existingInstance };
-          } else {
-            const renamed =
-              existing.name !== name ? yield* bucketUpdate(existing.id, name) : existing;
-            deployedBucketId = renamed.id;
-            outcome = yield* deployOnce({ bucketId: renamed.id, ...target }).pipe(
-              Effect.flatMap((instance) =>
-                instance !== undefined
-                  ? Effect.succeed({ bucket: renamed, deployed: instance })
-                  : replaceDeletedBucket(renamed, target),
-              ),
-            );
-            deployedBucketId = outcome.bucket.id;
+            return {
+              current: yield* renameIfNeeded(existing),
+              previousName: existing.name,
+              state: { kind: "deployed" as const, deployed: existingInstance },
+            };
           }
-          bucket = outcome.bucket;
-          deployed = outcome.deployed;
-        }
+          return {
+            current: yield* renameIfNeeded(existing),
+            previousName: existing.name,
+            state: { kind: "undeployed" as const },
+          };
+        }),
+      );
 
+      let current = initialBucket;
+      return yield* Effect.gen(function* () {
+        let deployed: ReturnType<typeof instanceOf>;
+        if (state.kind === "createdNow") {
+          deployedBucketId = current.id;
+          yield* ownership.afterCreate({ ...owned, id: output?.bucketId }, current.id, reconcile);
+          deployed = yield* ensureDeployed({ bucketId: current.id, ...target });
+        } else if (state.kind === "recreated") {
+          deployedBucketId = current.id;
+          yield* ownership.afterCreate(
+            { ...owned, id: current.id !== state.previousId ? state.previousId : output?.bucketId },
+            current.id,
+            reconcile,
+          );
+          deployed = yield* ensureDeployed({ bucketId: current.id, ...target });
+        } else if (state.kind === "deployed") {
+          deployed = state.deployed;
+          yield* ownership.afterCreate({ ...owned, id: output?.bucketId }, current.id, reconcile);
+        } else {
+          const existing = current;
+          deployedBucketId = existing.id;
+          const outcome = yield* deployOnce({ bucketId: existing.id, ...target }).pipe(
+            Effect.flatMap((instance) =>
+              instance !== undefined
+                ? Effect.succeed({ bucket: existing, deployed: instance })
+                : replaceDeletedBucket(existing, target),
+            ),
+          );
+          deployedBucketId = outcome.bucket.id;
+          current = outcome.bucket;
+          deployed = outcome.deployed;
+          yield* ownership.afterCreate(
+            { ...owned, id: current.id !== existing.id ? existing.id : output?.bucketId },
+            current.id,
+            reconcile,
+          );
+        }
         const credentials = yield* fetchCredentials({
-          bucketId: bucket.id,
+          bucketId: current.id,
           environmentId,
           projectId,
         });
 
-        return toAttrs(bucket, {
+        const attrs = toAttrs(current, {
           environmentId,
           region: deployed?.region ?? region,
           credentials,
           previous: output,
         });
+        yield* ownership.releasePreviousNames(owned, [
+          previousName,
+          output !== undefined && output.bucketId.length > 0 ? output.name : undefined,
+        ]);
+        return attrs;
       }).pipe(
         Effect.onExit((exit) => {
           const orphanId = deployedBucketId;
@@ -1019,6 +1122,7 @@ export const BucketProvider = () =>
                   }),
                 ).pipe(
                   Effect.catchTag("RailwayNotFound", () => Effect.void),
+                  Effect.andThen(ownership.afterDelete({ ...owned, id: orphanId })),
                   Effect.catchCause((cause) =>
                     Effect.logWarning(`Failed to delete orphan Railway bucket ${orphanId}`, cause),
                   ),
@@ -1028,11 +1132,26 @@ export const BucketProvider = () =>
       );
     }),
 
-    delete: Effect.fn(function* ({ output }) {
+    delete: Effect.fn(function* ({ output, force }) {
       const bucketId = output.bucketId;
       const environmentId = output.environmentId;
       const projectId = output.projectId;
       if (bucketId.length === 0 || environmentId.length === 0) return;
+      const owned = {
+        kind: "bucket",
+        environmentId,
+        name: output.name,
+        id: bucketId,
+      } as const;
+      yield* ownership.beforeDelete(owned, {
+        force,
+        isGone:
+          projectId.length > 0
+            ? getEnvironmentConfig(environmentId, projectId, { retryNotFound: false }).pipe(
+                Effect.map((config) => !isDeployed(config, bucketId)),
+              )
+            : Effect.succeed(false),
+      });
       yield* withEnvironmentConfigLock(
         environmentId,
         environmentPatchCommit({
@@ -1044,5 +1163,6 @@ export const BucketProvider = () =>
       if (projectId.length > 0) {
         yield* waitUntilGone({ bucketId, projectId, environmentId });
       }
+      yield* ownership.afterDelete(owned, { force });
     }),
   });

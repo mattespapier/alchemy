@@ -1,5 +1,4 @@
 import type { EnvironmentConfig } from "@distilled.cloud/railway";
-import { Unowned } from "alchemy/AdoptPolicy";
 import * as Provider from "alchemy/Provider";
 import { Resource } from "alchemy/Resource";
 import { unwrapRedacted } from "alchemy/Util/data";
@@ -32,6 +31,7 @@ import {
   waitForWorkflow,
 } from "./internal/databaseCluster.ts";
 import {
+  clusterMemberTargets,
   deleteDatabaseGroups,
   deleteDatabaseLifecycle,
   discardStagedDatabaseChanges,
@@ -39,6 +39,7 @@ import {
 } from "./internal/databaseDelete.ts";
 import {
   awaitDatabaseRedeployment,
+  claimDatabaseVolume,
   clipDatabaseName,
   type CloudAttributeInstance,
   type CloudInstance,
@@ -52,6 +53,7 @@ import {
   findProxy,
   getDatabaseInstance,
   getVolumeByInstanceId,
+  judgeFoundDatabase,
   listDatabase,
   listVolumeInstances,
   lookupDatabase,
@@ -78,8 +80,8 @@ import {
   waitForDatabaseVolume,
 } from "./internal/databaseService.ts";
 import { deleteVolumeInEnvironment } from "./internal/environmentVolume.ts";
+import * as ownership from "./internal/ownershipClaims.ts";
 import { listLiveProjectServices } from "./internal/serviceQueries.ts";
-import { matchesAlchemyPhysicalName } from "./Metadata.ts";
 import type { Project, ProjectRef } from "./Project.ts";
 import type { Providers } from "./Providers.ts";
 import {
@@ -562,6 +564,21 @@ const MongoResource = Resource<Mongo>("Railway.Mongo");
  * `Railway.DeleteNeedsAdmin` and the Mongo stays in state. Destroy again with
  * an Admin token.
  *
+ * ### Railway Infrastructure as Code ownership <!-- api-prose -->
+ * Alchemy claims the Mongo's name, at `service.<name>` and
+ * `database.<name>`, under this stage's named partial,
+ * `alchemy-<stack>-<stage>-<hash>`, so `railway config apply` leaves it
+ * alone. A name another partial claims fails with
+ * `Railway.OwnershipConflict`. An existing Mongo with no state under a
+ * foreign claim is taken over only with `--adopt`, which also moves the
+ * claim to this stage. While it creates a Mongo under a `name` you give,
+ * the stage also claims a placeholder address,
+ * `service.alchemy-pending-<fqnHash>-<nameHash>`, so the next deploy after an interrupted
+ * create finds the service it left. Both show in
+ * `railway config partials list`. Destroy releases them. Releasing needs
+ * environment `ADMIN`: without it the claims stay, and the destroy logs the
+ * `railway config partials release` command an admin can run.
+ *
  * ### Looking up an existing MongoDB service
  * `Mongo.lookup` references a MongoDB service Alchemy doesn't manage (created in
  * the Railway dashboard or by another stack). It is read during
@@ -971,11 +988,13 @@ export const pingMongo = (
  */
 const readMongoAttributes = Effect.fn(function* ({
   id,
+  fqn,
   olds,
   output,
   previous,
 }: {
   id: string;
+  fqn?: string;
   olds?: MongoProps;
   output?: Partial<Mongo["Attributes"]>;
   previous?: Partial<Mongo["Attributes"]>;
@@ -988,13 +1007,6 @@ const readMongoAttributes = Effect.fn(function* ({
     service: found,
     instance,
   } = target;
-  if (
-    output === undefined &&
-    previous?.serviceId === found.id &&
-    previous.environmentId === resolvedEnvId
-  ) {
-    return undefined;
-  }
   const volume = yield* findDatabaseVolume({
     environmentId: resolvedEnvId,
     projectId: resolvedProjectId,
@@ -1046,7 +1058,7 @@ const readMongoAttributes = Effect.fn(function* ({
     highAvailability: cluster,
   });
   if (output !== undefined) return attrs;
-  return matchesAlchemyPhysicalName(found.name) ? attrs : Unowned(attrs);
+  return yield* judgeFoundDatabase(attrs, fqn, previous);
 });
 
 /**
@@ -1180,6 +1192,8 @@ const failUnreadyMember = (
  * every cluster member to deploy.
  */
 const enableCluster = (input: {
+  /** The converting resource, whose claim marks the staged group as its own. */
+  fqn: string;
   /** The name the staged group takes, by which a stopped run's group is found. */
   groupName: string;
   projectId: string;
@@ -1196,6 +1210,7 @@ const enableCluster = (input: {
   const { environmentId, serviceId } = input;
   return enableHighAvailability({
     engine: "Mongo",
+    fqn: input.fqn,
     projectId: input.projectId,
     environmentId,
     serviceId,
@@ -1272,6 +1287,7 @@ const enableCluster = (input: {
       stagedGroupIds,
     }) =>
       rollBackStagedConversion({
+        fqn: input.fqn,
         rootName: input.rootName,
         groupName: input.groupName,
         projectId: input.projectId,
@@ -1296,6 +1312,7 @@ const enableCluster = (input: {
  * its data.
  */
 const disableCluster = (input: {
+  fqn: string;
   projectId: string;
   environmentId: string;
   serviceId: string;
@@ -1317,6 +1334,7 @@ const disableCluster = (input: {
   ];
   return disableHighAvailability({
     resourceType: "Mongo",
+    fqn: input.fqn,
     projectId: input.projectId,
     environmentId,
     serviceId,
@@ -1368,6 +1386,21 @@ const awaitPatchApplied = (projectId: string, environmentId: string) =>
     );
   });
 
+// The group outlives a staged patch that lost our members, so it is found by its name or
+// our claim too.
+const ownGroupsIn = (
+  config: EnvironmentConfig | undefined,
+  groupName: string | undefined,
+  ownsGroup: (groupId: string) => boolean,
+) =>
+  Object.entries(config?.groups ?? {})
+    .filter(
+      ([groupId, group]) =>
+        group?.isDeleted !== true &&
+        ((groupName !== undefined && group?.name === groupName) || ownsGroup(groupId)),
+    )
+    .map(([groupId]) => groupId);
+
 const emptyGroupIds = Effect.fn(function* (
   environmentId: string,
   projectId: string,
@@ -1399,6 +1432,7 @@ const emptyGroupIds = Effect.fn(function* (
 // The staged members' services go with the discard; their volumes and any newly created
 // empty group stay in the project unless deleted explicitly.
 const rollBackStagedConversion = Effect.fn(function* (input: {
+  fqn: string;
   rootName: string;
   groupName: string;
   projectId: string;
@@ -1531,7 +1565,10 @@ const rollBackStagedConversion = Effect.fn(function* (input: {
     orphanServices.length === 0 ? currentConfig : undefined,
   );
   const liveGroupIds = new Set(liveGroups.map((group) => group.id));
-  const deletableGroupIds = removableGroupIds.filter((groupId) => liveGroupIds.has(groupId));
+  const deletableGroupIds = yield* ownership.filterDeletableClusterGroups(
+    { environmentId, fqn: input.fqn },
+    removableGroupIds.filter((groupId) => liveGroupIds.has(groupId)),
+  );
   yield* deleteDatabaseGroups({
     projectId,
     environmentId,
@@ -1540,12 +1577,19 @@ const rollBackStagedConversion = Effect.fn(function* (input: {
     skipPresentCheck: true,
     awaitWorkflow: (workflowId) => awaitWorkflow(workflowId, "deleting the HA group"),
   });
+  yield* ownership.releaseCluster(
+    { environmentId, fqn: input.fqn },
+    {
+      members: [],
+      groupIds: [...new Set([...(staged?.groupIds ?? []), ...deletableGroupIds])],
+    },
+  );
 });
 
 export const MongoProvider = () =>
   Provider.succeed(Mongo, {
     stables: ["serviceId", "projectId", "environmentId", "volumeId"],
-    nuke: { dependsOn: ["Railway.Project"] },
+    nuke: { dependsOn: ["Railway.Project", "Railway.Environment", "Railway.Group"] },
 
     diff: Effect.fn(function* ({ id, news, olds, output }) {
       return yield* diffDatabaseCommonProps({
@@ -1625,10 +1669,12 @@ export const MongoProvider = () =>
         onProjectRequired: (message) => new MongoProjectRequired({ message }),
       });
 
+      const reconcile = { output, olds };
       const {
         service,
         instance: existingInstance,
         created,
+        releasePreviousName,
       } = yield* reconcileDatabaseCreate({
         id,
         fqn,
@@ -1638,6 +1684,7 @@ export const MongoProvider = () =>
         name,
         propsName: props.name,
         output,
+        olds,
         onTemplateMismatch: (candidate) =>
           new MongoTemplateMismatch({ serviceId: candidate.id, resourceName: candidate.name }),
         beforeExisting: (existing) =>
@@ -1693,6 +1740,7 @@ export const MongoProvider = () =>
         interval: "3 seconds",
         onNotCreated: () => new MongoVolumeNotCreated({ serviceId }),
       });
+      yield* claimDatabaseVolume(environmentId, volume, fqn, reconcile);
       const moved = yield* syncDatabaseVolumeMove({
         resource: "Railway.Mongo",
         projectId,
@@ -1716,6 +1764,7 @@ export const MongoProvider = () =>
         const rootDeploymentBefore = instance?.latestDeployment?.id;
         const groupName = yield* clusterGroupName(id);
         yield* enableCluster({
+          fqn,
           groupName,
           projectId,
           environmentId,
@@ -1805,6 +1854,7 @@ export const MongoProvider = () =>
         const before = (yield* getDatabaseInstance(environmentId, serviceId))?.latestDeployment?.id;
         const groupName = yield* clusterGroupName(id);
         yield* disableCluster({
+          fqn,
           projectId,
           environmentId,
           serviceId,
@@ -1825,6 +1875,7 @@ export const MongoProvider = () =>
         const groupName = yield* clusterGroupName(id);
         yield* cleanupRecordedHighAvailability({
           resourceType: "Mongo",
+          fqn,
           projectId,
           environmentId,
           recorded: output.highAvailability,
@@ -1840,6 +1891,19 @@ export const MongoProvider = () =>
         wantCluster === undefined && cluster === undefined
           ? { resolved: undefined, config: clusterConfig }
           : yield* observeDatabaseCluster(environmentId, serviceId, clusterConfig);
+      if (resolvedCluster !== undefined) {
+        yield* ownership.claimCluster(
+          { environmentId, fqn },
+          {
+            members: clusterMemberTargets(environmentId, projectId, [
+              resolvedCluster.proxyServiceId,
+              ...resolvedCluster.replicaServiceIds,
+            ]),
+            groupIds: resolvedCluster.groupId !== undefined ? [resolvedCluster.groupId] : [],
+          },
+          reconcile,
+        );
+      }
 
       // Extras: backups and volume size on every data node, then password rotation.
       const frontId = resolvedCluster?.proxyServiceId ?? serviceId;
@@ -1945,7 +2009,7 @@ export const MongoProvider = () =>
           : yield* readDatabaseVariables(projectId, environmentId, frontId);
       const observedBackupSchedules =
         volume.id.length > 0 ? yield* observedDatabaseBackups(volume.id) : undefined;
-      return toAttrs({
+      const attrs = toAttrs({
         service,
         instance: latestInstance,
         imageUpdates: databaseImageUpdatesFromConfig(settledConfig, serviceId),
@@ -1959,26 +2023,28 @@ export const MongoProvider = () =>
         front,
         highAvailability: resolvedCluster,
       });
+      yield* releasePreviousName;
+      return attrs;
     }),
 
-    delete: Effect.fn(function* ({ id, output }) {
+    delete: Effect.fn(function* ({ id, fqn, output, force }) {
       const { serviceId, environmentId, projectId } = output;
-      const volume =
-        !output.volumeId || !output.volumeInstanceId
-          ? yield* findDatabaseVolume({
-              environmentId,
-              projectId,
-              serviceId,
-              volumeInstanceId: output.volumeInstanceId,
-            })
-          : undefined;
+      const volume = yield* findDatabaseVolume({
+        environmentId,
+        projectId,
+        serviceId,
+        volumeInstanceId: output.volumeInstanceId,
+        volumeId: output.volumeId,
+      });
       const volumeId = output.volumeId || volume?.volumeId || "";
       const volumeInstanceId = output.volumeInstanceId || volume?.id || "";
+      const cluster = { environmentId, fqn };
       const recordedMemberIds =
         output.highAvailability === undefined
           ? []
           : [output.highAvailability.proxyServiceId, ...output.highAvailability.replicaServiceIds];
       let environmentMissing = false;
+      let ownsGroup: ((groupId: string) => boolean) | undefined;
       let inspectedCluster:
         | {
             readonly memberIds: ReadonlyArray<string>;
@@ -1988,6 +2054,8 @@ export const MongoProvider = () =>
         | undefined;
       yield* deleteDatabaseLifecycle({
         id,
+        fqn,
+        force,
         resourceType: "Mongo",
         resourceName: output.name,
         projectId,
@@ -1995,7 +2063,7 @@ export const MongoProvider = () =>
         serviceId,
         frontServiceId: output.frontServiceId,
         tcpProxyId: output.tcpProxyId,
-        rootVolume: { volumeId, volumeInstanceId },
+        rootVolume: { volumeId, volumeInstanceId, name: volume?.volume.name },
         recordedMemberIds,
         recordedVolumeIds: output.highAvailability?.volumeIds ?? [],
         recordedGroupId: output.highAvailability?.groupId,
@@ -2009,16 +2077,19 @@ export const MongoProvider = () =>
               environmentMissing = true;
               return { memberIds: [], mountedVolumeIds: [], groupIds: [] };
             }
-            const cluster = observeCluster(existing.services, serviceId);
-            const leftGroups = namedGroupIdsIn(existing, groupName);
+            const liveCluster = observeCluster(existing.services, serviceId);
+            if (force !== true) {
+              ownsGroup = yield* ownership.ownsStagedGroup(cluster, { force });
+            }
+            const leftGroups = ownGroupsIn(existing, groupName, ownsGroup ?? (() => false));
             const inspected = {
               memberIds: [
-                ...(cluster?.proxyServiceId !== undefined ? [cluster.proxyServiceId] : []),
-                ...(cluster?.replicaServiceIds ?? []),
+                ...(liveCluster?.proxyServiceId !== undefined ? [liveCluster.proxyServiceId] : []),
+                ...(liveCluster?.replicaServiceIds ?? []),
               ],
-              mountedVolumeIds: cluster?.memberVolumeIds ?? [],
+              mountedVolumeIds: liveCluster?.memberVolumeIds ?? [],
               groupIds: [
-                ...(cluster?.groupId !== undefined ? [cluster.groupId] : []),
+                ...(liveCluster?.groupId !== undefined ? [liveCluster.groupId] : []),
                 ...leftGroups,
               ],
             };
@@ -2033,12 +2104,15 @@ export const MongoProvider = () =>
               environmentId,
             );
             if (latestStaged === undefined) return undefined;
+            const resolvedOwnsGroup =
+              ownsGroup ?? (yield* ownership.ownsStagedGroup(cluster, { force }));
             const discard = yield* discardStagedDatabaseChanges({
               engine: "Mongo",
               projectId,
               environmentId,
               serviceId,
               groupName,
+              ownsGroup: resolvedOwnsGroup,
               extraServiceIds: [
                 ...new Set([...recordedMemberIds, ...(inspectedCluster?.memberIds ?? [])]),
               ],
@@ -2069,18 +2143,26 @@ export const MongoProvider = () =>
             const afterConfig = waited
               ? yield* readOptionalEnvironmentConfig(environmentId)
               : undefined;
-            const cluster = waited ? observeCluster(afterConfig?.services, serviceId) : undefined;
-            const leftGroups = waited ? namedGroupIdsIn(afterConfig, groupName) : [];
+            const liveCluster = waited
+              ? observeCluster(afterConfig?.services, serviceId)
+              : undefined;
+            const leftGroups = waited
+              ? ownGroupsIn(
+                  afterConfig,
+                  groupName,
+                  force === true ? () => false : resolvedOwnsGroup,
+                )
+              : [];
             return {
               memberIds: [
-                ...(cluster?.proxyServiceId !== undefined ? [cluster.proxyServiceId] : []),
-                ...(cluster?.replicaServiceIds ?? []),
+                ...(liveCluster?.proxyServiceId !== undefined ? [liveCluster.proxyServiceId] : []),
+                ...(liveCluster?.replicaServiceIds ?? []),
                 ...(staged?.serviceIds ?? []),
               ],
-              mountedVolumeIds: cluster?.memberVolumeIds ?? [],
+              mountedVolumeIds: liveCluster?.memberVolumeIds ?? [],
               detachedVolumeIds: staged?.volumeIds ?? [],
               groupIds: [
-                ...(cluster?.groupId !== undefined ? [cluster.groupId] : []),
+                ...(liveCluster?.groupId !== undefined ? [liveCluster.groupId] : []),
                 ...(staged?.createdGroupIds ?? []),
                 ...leftGroups,
               ],

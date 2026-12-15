@@ -20,7 +20,8 @@ import {
   projectIdOf,
 } from "./GraphQL.ts";
 import { deleteDomainRetrying } from "./internal/domainDelete.ts";
-import { refuseRacedCreate, resolveAdopt } from "./internal/racedCreate.ts";
+import * as ownership from "./internal/ownershipClaims.ts";
+import { refuseRacedCreate } from "./internal/racedCreate.ts";
 import { listLiveProjectServices } from "./internal/serviceQueries.ts";
 import { listInOwnedProjects } from "./Project.ts";
 import type { Providers } from "./Providers.ts";
@@ -276,6 +277,12 @@ const CustomDomainResource = Resource<CustomDomain>("Railway.CustomDomain");
  *   domain: "www.example.com",
  * });
  * ```
+ *
+ * :::caution[Foreign-owned Services require `--adopt`]
+ * Targeting a Service owned by another Railway IaC partial fails with
+ * `OwnedBySomeoneElse` unless you pass `--adopt` or wrap the CustomDomain in
+ * `adopt(true)`.
+ * :::
  *
  * @resource
  * @product Networking
@@ -538,7 +545,19 @@ const waitUntilGone = (customDomainId: string, projectId: string) =>
 export const CustomDomainProvider = () =>
   Provider.succeed(CustomDomain, {
     stables: ["customDomainId", "serviceId", "projectId", "environmentId", "domain"],
-    nuke: { dependsOn: ["Railway.Project"] },
+    nuke: {
+      dependsOn: [
+        "Railway.Service",
+        "Railway.Function",
+        "Railway.Postgres",
+        "Railway.MySQL",
+        "Railway.Redis",
+        "Railway.Mongo",
+        "Railway.Template",
+        "Railway.Environment",
+        "Railway.Project",
+      ],
+    },
 
     list: () =>
       listInOwnedProjects("service", ({ project, environmentIds, owns }) =>
@@ -632,7 +651,11 @@ export const CustomDomainProvider = () =>
           missing: domain.length === 0 ? "domain" : "environment",
         });
       }
-      const adopt = yield* resolveAdopt(fqn);
+      const adopt = yield* ownership.resolveAdopt(fqn);
+      yield* ownership.beforeWriteToService(
+        { environmentId, serviceId, resourceType: "Railway.CustomDomain" },
+        { adopt },
+      );
 
       let current = yield* observe({
         customDomainId: output?.customDomainId,
@@ -766,10 +789,18 @@ export const CustomDomainProvider = () =>
       );
     }),
 
-    delete: Effect.fn(function* ({ output }) {
+    delete: Effect.fn(function* ({ output, force }) {
       const customDomainId = output.customDomainId;
       const projectId = output.projectId;
       if (customDomainId.length === 0) return;
+      yield* ownership.beforeWriteToService(
+        {
+          environmentId: output.environmentId,
+          serviceId: output.serviceId,
+          resourceType: "Railway.CustomDomain",
+        },
+        { adopt: true, force },
+      );
       const observed = yield* getRawById(customDomainId, projectId);
       if (isDeleted(observed)) return;
       if (!isGone(observed)) {

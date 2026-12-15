@@ -9,8 +9,8 @@ import * as Option from "effect/Option";
  * Railway has no labels. Ownership is stamped into the physical name via
  * `createPhysicalName` (lowercase, max 32, leading letter). Railway's
  * `projectCreate` rejects longer generated names (`Invalid project name`).
- * `list()` filters with {@link matchesAlchemyPhysicalName} so nuke does
- * not enumerate the whole workspace.
+ * `list()` also requires ownership by an Alchemy named partial, since a person can
+ * choose a name of the same shape.
  */
 export const RAILWAY_NAME_MAX_LENGTH = 32;
 

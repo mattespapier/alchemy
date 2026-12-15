@@ -9,7 +9,7 @@ import {
   type VolumeInstance,
   type VolumeState,
 } from "@distilled.cloud/railway";
-import { stripUnowned } from "alchemy/AdoptPolicy";
+import { stripUnowned, Unowned } from "alchemy/AdoptPolicy";
 import { type DeletedItem, isResolved } from "alchemy/Diff";
 import type { Input } from "alchemy/Input";
 import { unwrapRedacted } from "alchemy/Util/data";
@@ -56,6 +56,7 @@ import { withEnvironmentConfigLock } from "../transient.ts";
 import { watchDeployment } from "./deploymentWait.ts";
 import { EnvironmentServicesEnvelope } from "./environmentPatch.ts";
 import { deleteVolumeInEnvironment } from "./environmentVolume.ts";
+import * as ownership from "./ownershipClaims.ts";
 import { resolveRacedCreate } from "./racedCreate.ts";
 import { asVariableMap, resolveName } from "./serviceInstance.ts";
 import {
@@ -545,6 +546,54 @@ export const readDatabaseTarget = Effect.fn(function* (input: {
   }
   return { projectId, environmentId, service, instance };
 });
+
+export const judgeFoundDatabase = <
+  A extends {
+    readonly environmentId: string;
+    readonly name: string;
+    readonly serviceId: string;
+  },
+>(
+  attrs: A,
+  fqn?: string,
+  previous?: Partial<{ readonly serviceId: string; readonly environmentId: string }>,
+) =>
+  Effect.gen(function* () {
+    const judged = yield* ownership.judgeFound(
+      {
+        kind: "service",
+        environmentId: attrs.environmentId,
+        name: attrs.name,
+        id: attrs.serviceId,
+        creator: fqn === undefined ? undefined : { fqn },
+      },
+      attrs,
+    );
+    if (judged !== undefined && Unowned.is(judged)) return judged;
+    if (previous?.serviceId === attrs.serviceId && previous.environmentId === attrs.environmentId) {
+      return undefined;
+    }
+    if (judged !== undefined) return judged;
+    return matchesAlchemyPhysicalName(attrs.name) ? attrs : Unowned(attrs);
+  });
+
+/** Railway's IaC tool lists the database's volume as its own address. */
+export const claimDatabaseVolume = (
+  environmentId: string,
+  volume: { readonly volumeId: string; readonly volume: { readonly name: string } },
+  fqn: string,
+  reconcile: ownership.ReconcileState,
+) =>
+  ownership.beforeCreate(
+    {
+      kind: "volume",
+      environmentId,
+      name: volume.volume.name,
+      id: volume.volumeId,
+      creator: { fqn },
+    },
+    reconcile,
+  );
 
 export const findDatabaseVolume = Effect.fn(function* (input: {
   readonly environmentId: string;
@@ -1818,6 +1867,7 @@ export const reconcileDatabaseCreate = <
   readonly environmentId: string;
   readonly name: string;
   readonly propsName: string | undefined;
+  readonly olds: unknown;
   readonly output:
     | {
         readonly serviceId?: string;
@@ -1830,7 +1880,8 @@ export const reconcileDatabaseCreate = <
   readonly onNotCreated: () => NotCreatedE;
 }) =>
   Effect.gen(function* () {
-    const { id, fqn, resourceType, projectId, environmentId, name, propsName, output } = input;
+    const { id, fqn, resourceType, projectId, environmentId, name, propsName, olds, output } =
+      input;
     const byId =
       output?.serviceId !== undefined && output.serviceId.length > 0
         ? yield* getDatabaseServiceById(output.serviceId)
@@ -1861,78 +1912,102 @@ export const reconcileDatabaseCreate = <
         });
       }
     }
-    const existing: DatabaseCloudService | undefined =
-      byId ??
-      (byName !== undefined
-        ? yield* resolveRacedCreate(byName, {
-            name,
-            fqn,
-            generated:
-              propsName === undefined && (!output?.serviceId || matchesAlchemyPhysicalName(name)),
-            projectId,
-            resourceType,
-            logicalId: id,
-          })
-        : undefined);
-    if (existing !== undefined) {
-      const existingLinked = yield* isDatabaseTemplateLinked(existing);
-      if (!existingLinked) {
-        return yield* Effect.fail(input.onTemplateMismatch(existing));
-      }
-      if (input.beforeExisting !== undefined) {
-        yield* input.beforeExisting(existing);
-      }
-    }
+    const owned = {
+      kind: "service",
+      environmentId,
+      name,
+      creator: { fqn, userGiven: propsName !== undefined },
+    } as const;
+    const reconcile = { output, olds };
 
-    let current: CloudService | undefined = existing;
-    const created = current === undefined;
-    if (current === undefined) {
-      current = yield* input.deployTemplate().pipe(
-        Effect.catchIf(isOutcomeUnknown, (error) =>
-          findByName(projectId, name).pipe(
-            Effect.flatMap(
-              Effect.fnUntraced(function* (raced) {
-                if (raced === undefined) {
-                  return yield* failNothingFound(error, resourceType, name);
-                }
-                const racedInstance = yield* waitForDatabaseInstance(environmentId, raced.id);
-                if (racedInstance === undefined) {
-                  return yield* new DatabaseServiceInOtherEnvironment({
-                    resourceType,
-                    resourceName: name,
-                    projectId,
-                    environmentId,
-                    serviceId: raced.id,
-                  });
-                }
-                const owned = yield* resolveRacedCreate(raced, {
-                  name,
-                  fqn,
-                  generated:
-                    propsName === undefined &&
-                    (!output?.serviceId || matchesAlchemyPhysicalName(name)),
-                  projectId,
-                  resourceType,
-                  logicalId: id,
-                });
-                const racedLinked = yield* isDatabaseTemplateLinked(owned);
-                if (!racedLinked) {
-                  return yield* Effect.fail(input.onTemplateMismatch(owned));
-                }
-                existingInstance = racedInstance;
-                return owned;
-              }),
+    const { current, created, previousName } = yield* ownership.withCreateClaim(
+      { ...owned, id: output?.serviceId },
+      reconcile,
+      findByName(projectId, name).pipe(Effect.map((found) => found !== undefined)),
+    )(
+      Effect.gen(function* () {
+        const existing: DatabaseCloudService | undefined =
+          byId ??
+          (byName !== undefined
+            ? yield* resolveRacedCreate(byName, {
+                target: owned,
+                generated:
+                  propsName === undefined &&
+                  (!output?.serviceId || matchesAlchemyPhysicalName(name)),
+                projectId,
+                resourceType,
+                logicalId: id,
+                reconcile,
+              })
+            : undefined);
+        if (existing !== undefined) {
+          const existingLinked = yield* isDatabaseTemplateLinked(existing);
+          if (!existingLinked) {
+            return yield* Effect.fail(input.onTemplateMismatch(existing));
+          }
+          if (input.beforeExisting !== undefined) {
+            yield* input.beforeExisting(existing);
+          }
+        }
+        let found: CloudService | undefined = existing;
+        const wasCreated = found === undefined;
+        if (found === undefined) {
+          found = yield* input.deployTemplate().pipe(
+            Effect.catchIf(isOutcomeUnknown, (error) =>
+              findByName(projectId, name).pipe(
+                Effect.flatMap(
+                  Effect.fnUntraced(function* (raced) {
+                    if (raced === undefined) {
+                      return yield* failNothingFound(error, resourceType, name);
+                    }
+                    const racedInstance = yield* waitForDatabaseInstance(environmentId, raced.id);
+                    if (racedInstance === undefined) {
+                      return yield* new DatabaseServiceInOtherEnvironment({
+                        resourceType,
+                        resourceName: name,
+                        projectId,
+                        environmentId,
+                        serviceId: raced.id,
+                      });
+                    }
+                    const ownedRaced = yield* resolveRacedCreate(raced, {
+                      target: owned,
+                      generated:
+                        propsName === undefined &&
+                        (!output?.serviceId || matchesAlchemyPhysicalName(name)),
+                      projectId,
+                      resourceType,
+                      logicalId: id,
+                      reconcile,
+                    });
+                    const racedLinked = yield* isDatabaseTemplateLinked(ownedRaced);
+                    if (!racedLinked) {
+                      return yield* Effect.fail(input.onTemplateMismatch(ownedRaced));
+                    }
+                    existingInstance = racedInstance;
+                    return ownedRaced;
+                  }),
+                ),
+              ),
             ),
-          ),
-        ),
-      );
-    }
-    if (current === undefined || isGoneService(current)) {
-      return yield* Effect.fail(input.onNotCreated());
-    }
-    if (current.name !== name) {
-      const renamed = yield* serviceUpdate(current.id, name);
-      current = { ...current, name: renamed.name };
-    }
-    return { service: current, instance: existingInstance, created };
+          );
+        }
+        if (found === undefined || isGoneService(found)) {
+          return yield* Effect.fail(input.onNotCreated());
+        }
+        const previousName = found.name;
+        if (found.name !== name) {
+          yield* ownership.beforeRename({ ...owned, name: found.name, id: found.id }, reconcile);
+          const renamed = yield* serviceUpdate(found.id, name);
+          found = { ...found, name: renamed.name };
+        }
+        return { current: found, created: wasCreated, previousName };
+      }),
+    );
+    yield* ownership.afterCreate({ ...owned, id: output?.serviceId }, current.id, reconcile);
+    const releasePreviousName = ownership.releasePreviousNames(owned, [
+      previousName,
+      output?.serviceId !== undefined && output.serviceId.length > 0 ? output.name : undefined,
+    ]);
+    return { service: current, instance: existingInstance, created, releasePreviousName };
   });

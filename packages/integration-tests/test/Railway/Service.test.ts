@@ -37,7 +37,7 @@ import { doWork, OtelCollector, waitForWorkSpan, withCollectorUrl } from "../Uti
 import RedactedRuntimeApi, { RuntimeSecret } from "./fixtures/redacted-runtime.ts";
 import { Partition, Site } from "./fixtures/suite-env.ts";
 import TracedApi from "./fixtures/traced-api.ts";
-import { fixtureEnvironment } from "./interruptedCreate.ts";
+import { fixtureEnvironment, interruptOnceFound } from "./interruptedCreate.ts";
 import { railwayApi } from "./limit.ts";
 import { NotServing } from "./notServing.ts";
 import { environmentCreate, makeRailwayPartitionTest } from "./railwayTest.ts";
@@ -1274,6 +1274,45 @@ inPartition.skipIf(!!process.env.FAST)(
       "live",
     ],
     timeout: 480_000,
+  },
+);
+
+// A user-given name is not the generated shape, so only the stage's claim marks the service as this create's.
+test.provider(
+  "a named Service whose create is interrupted once the service exists is deleted by destroy",
+  (stack) =>
+    Effect.gen(function* () {
+      yield* stack.destroy();
+      const NAME = testName("ir-named");
+      const project = yield* stack.deploy(suiteProject);
+      const environment = yield* fixtureEnvironment(project.projectId, "named", stack.stage);
+
+      const service = yield* interruptOnceFound(
+        stack.deploy(
+          Railway.Service("InterruptedNamed", {
+            project,
+            environment: { environmentId: environment.id },
+            name: NAME,
+            image: "nginx:alpine",
+          }),
+        ),
+        projectServices(project.projectId, (row) => ({
+          id: row.id,
+          name: row.name,
+          deletedAt: row.deletedAt,
+        })).pipe(
+          Effect.map((services) =>
+            services.find((row) => row.name === NAME && row.deletedAt == null),
+          ),
+        ),
+      );
+
+      yield* stack.destroy();
+      expect(yield* waitUntilGone(service.id)).toEqual("gone");
+    }).pipe(Effect.ensuring(stack.destroy().pipe(Effect.ignore)), Effect.scoped, logLevel),
+  {
+    tags: ["provider:railway", "provider:railway:service", "live"],
+    timeout: 240_000,
   },
 );
 

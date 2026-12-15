@@ -19,7 +19,8 @@ import {
   ResourceDeletionPending,
 } from "./GraphQL.ts";
 import { deleteDomainRetrying } from "./internal/domainDelete.ts";
-import { refuseRacedCreate, resolveAdopt } from "./internal/racedCreate.ts";
+import * as ownership from "./internal/ownershipClaims.ts";
+import { refuseRacedCreate } from "./internal/racedCreate.ts";
 import { sanitizeRailwayName } from "./Metadata.ts";
 import type { Providers } from "./Providers.ts";
 import { retryDeleteOnShortRateLimit, withEnvironmentConfigLock } from "./transient.ts";
@@ -719,10 +720,11 @@ const ServiceDomainResource = Resource<ServiceDomain>("Railway.ServiceDomain");
  * the new Service. `targetPort` and `subdomain` change in place.
  * :::
  *
- * :::caution[Existing service domains require `--adopt`]
+ * :::caution[Existing service domains and foreign-owned Services require `--adopt`]
  * If a matching `subdomain` already exists on the Service outside Alchemy state,
- * greenfield deploys fail with `OwnedBySomeoneElse` unless you pass `--adopt`
- * or wrap the resource in `adopt(true)`.
+ * or the target Service is owned by a foreign Railway IaC partial, deploys fail
+ * with `OwnedBySomeoneElse` unless you pass `--adopt` or wrap the resource in
+ * `adopt(true)`.
  * :::
  *
  * @resource
@@ -839,7 +841,15 @@ export const ServiceDomainProvider = () =>
           message: "ServiceDomain requires a service with its project and environment",
         });
       }
-      const adopt = yield* resolveAdopt(fqn);
+      const adopt = yield* ownership.resolveAdopt(fqn);
+      yield* ownership.beforeWriteToService(
+        {
+          environmentId: service.environmentId,
+          serviceId: service.serviceId,
+          resourceType: "Railway.ServiceDomain",
+        },
+        { adopt },
+      );
       const { listed, owned } = yield* observeOwned({
         service,
         domainId: output?.domainId,
@@ -866,7 +876,15 @@ export const ServiceDomainProvider = () =>
       return toAttributes(record, service);
     }),
 
-    delete: Effect.fn(function* ({ output }) {
+    delete: Effect.fn(function* ({ output, force }) {
+      yield* ownership.beforeWriteToService(
+        {
+          environmentId: output.environmentId,
+          serviceId: output.serviceId,
+          resourceType: "Railway.ServiceDomain",
+        },
+        { adopt: true, force },
+      );
       yield* deleteOwnedServiceDomain({
         projectId: output.projectId,
         environmentId: output.environmentId,

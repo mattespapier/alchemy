@@ -23,6 +23,7 @@ import {
   matchesAlchemyEnvironmentName,
   matchesAlchemyPhysicalName,
 } from "@alchemy.run/railway/Metadata";
+import { stagePartialName } from "@alchemy.run/railway/Ownership";
 import { queuedUploadOf, uploadMessage } from "@alchemy.run/railway/Up";
 import { describe, expect, it } from "@alchemy.run/test";
 import { ConfigError } from "@distilled.cloud/core/errors";
@@ -154,6 +155,49 @@ describe("Railway /up upload helpers", { tags: unitTags }, () => {
       queuedUploadOf({ id: "dep-5", status: "BUILDING", meta: null }, message),
     ).toBeUndefined();
     expect(queuedUploadOf(undefined, message)).toBeUndefined();
+  });
+});
+
+const partialOf = (name: string, stage: string) => stagePartialName(name, stage);
+
+describe("Railway ownership partial names", { tags: unitTags }, () => {
+  it("gives look-alike stacks and stages their own partials", () => {
+    const lookAlikes: ReadonlyArray<ReadonlyArray<readonly [string, string]>> = [
+      [
+        ["my app", "prod"],
+        ["my-app", "prod"],
+      ],
+      [
+        ["app", "feat/x"],
+        ["app", "feat-x"],
+      ],
+      [
+        ["a-b", "c"],
+        ["a", "b-c"],
+      ],
+    ];
+    expect(
+      lookAlikes.filter(([first, second]) => partialOf(...first!) === partialOf(...second!)),
+    ).toEqual([]);
+  });
+
+  it("names a partial as Railway allows, the same on every call", () => {
+    const shapes: ReadonlyArray<readonly [string, string]> = [
+      ["my-app", "prod"],
+      ["my app", "feat/x"],
+      ["a".repeat(80), "b".repeat(80)],
+    ];
+    expect(
+      shapes.filter(([stack, stage]) => {
+        const name = partialOf(stack, stage);
+        return (
+          !/^alchemy-[a-zA-Z0-9._-]+-[0-9a-f]{8}$/.test(name) ||
+          name.length > 64 ||
+          name !== partialOf(stack, stage)
+        );
+      }),
+    ).toEqual([]);
+    expect(partialOf("my-app", "prod")).toEqual("alchemy-my-app-prod-4e306ef8");
   });
 });
 

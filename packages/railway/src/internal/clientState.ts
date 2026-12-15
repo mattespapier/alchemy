@@ -1,8 +1,9 @@
-import { Query } from "@distilled.cloud/core/query";
+import { Query, type UnwrapPlan } from "@distilled.cloud/core/query";
 import {
   Credentials,
   type Config as CredentialsConfig,
   Railway,
+  type Environment as RailwayEnvironment,
   type Project as RailwayProject,
   type Service as RailwayService,
   type VolumeInstanceBackupScheduleKind,
@@ -132,6 +133,34 @@ export const queryEnvironmentConfig = Query.fn((args: { id: string; projectId?: 
   }).config,
 }));
 
+export const queryIacPartials = Query.fn((id: string) => {
+  const environment = Railway.environment({ id });
+  return {
+    deletedAt: environment.deletedAt,
+    iacPartials: environment.iacPartials,
+    configEtag: environment.configEtag,
+  };
+});
+
+const claimEnvironmentFields = <E>(environment: Query<RailwayEnvironment, E>) => ({
+  id: environment.id,
+  name: environment.name,
+  projectId: environment.projectId,
+  isEphemeral: environment.isEphemeral,
+  deletedAt: environment.deletedAt,
+  iacPartials: environment.iacPartials,
+});
+
+export type RawClaimEnvironment = UnwrapPlan<ReturnType<typeof claimEnvironmentFields>>;
+
+export const queryProjectClaimEnvironments = (projectId: string) =>
+  Stream.runCollect(
+    Query.items(
+      Railway.project({ id: projectId })
+        .environments({ first: 50 })
+        .pipe(Query.map(claimEnvironmentFields)),
+    ),
+  ).pipe(Effect.map((items) => Array.from(items)));
 const rawProjectFields = <E>(project: Query<RailwayProject, E>) => ({
   id: project.id,
   name: project.name,
@@ -148,6 +177,18 @@ const queryWorkspaceProjects = (workspaceId: string) =>
     Query.items(
       Railway.projects({ workspaceId, first: 50, includeDeleted: false }).pipe(
         Query.map(rawProjectFields),
+      ),
+    ),
+  ).pipe(Effect.map((items) => Array.from(items)));
+
+export const queryWorkspaceProjectsWithEnvironments = (workspaceId: string) =>
+  Stream.runCollect(
+    Query.items(
+      Railway.projects({ workspaceId, first: 50, includeDeleted: false }).pipe(
+        Query.map((project) => ({
+          ...rawProjectFields(project),
+          environments: project.environments({ first: 50 }).pipe(Query.map(claimEnvironmentFields)),
+        })),
       ),
     ),
   ).pipe(Effect.map((items) => Array.from(items)));
@@ -217,7 +258,10 @@ export const withEnvironmentCreateGate: CreateGate = (digest, run) =>
 
 interface RailwayClientStateShape {
   readonly readEnvironmentConfig: typeof queryEnvironmentConfig;
+  readonly readIacPartials: typeof queryIacPartials;
+  readonly readProjectClaimEnvironments: typeof queryProjectClaimEnvironments;
   readonly readWorkspaceProjects: typeof queryWorkspaceProjects;
+  readonly readWorkspaceProjectsWithEnvironments: typeof queryWorkspaceProjectsWithEnvironments;
   readonly readProjectServices: typeof queryProjectServices;
   readonly getEnvWriteSeq: (environmentId: string) => Effect.Effect<number>;
   readonly bumpEnvWriteSeq: (environmentId: string) => Effect.Effect<void>;
@@ -226,6 +270,7 @@ interface RailwayClientStateShape {
   readonly withVolumeAttachLock: KeyedLock;
   readonly withVolumeScheduleLock: KeyedLock;
   readonly withVariableLock: KeyedLock;
+  readonly observedForeignPartials: Ref.Ref<Readonly<Record<string, string>>>;
   readonly variableClaims: Ref.Ref<Readonly<Record<string, ReadonlyArray<string>>>>;
   readonly hydratedVariableStacks: Ref.Ref<Readonly<Record<string, boolean>>>;
   readonly volumeScheduleSetters: Ref.Ref<
@@ -268,9 +313,24 @@ export const RailwayClientStateLive = Layer.effect(
       getEnvWriteSeq(args.id).pipe(
         Effect.flatMap((seq) => readEnvironmentConfigBySeq({ ...args, seq })),
       );
+    const readIacPartialsBySeq = yield* makeSingleflight({
+      key: (args: { readonly id: string; readonly seq: number }) => `${args.id}\0${args.seq}`,
+      lookup: (args: { readonly id: string; readonly seq: number }) => queryIacPartials(args.id),
+    });
+    const readIacPartials: typeof queryIacPartials = (id: string) =>
+      getEnvWriteSeq(id).pipe(Effect.flatMap((seq) => readIacPartialsBySeq({ id, seq })));
+    const readProjectClaimEnvironments = yield* makeSingleflight({
+      key: (projectId: string) => projectId,
+      lookup: queryProjectClaimEnvironments,
+    });
     const readWorkspaceProjects = yield* makeSingleflight({
       key: (workspaceId: string) => workspaceId,
       lookup: queryWorkspaceProjects,
+      capacity: 64,
+    });
+    const readWorkspaceProjectsWithEnvironments = yield* makeSingleflight({
+      key: (workspaceId: string) => workspaceId,
+      lookup: queryWorkspaceProjectsWithEnvironments,
       capacity: 64,
     });
     const readProjectServices = yield* makeSingleflight({
@@ -291,6 +351,7 @@ export const RailwayClientStateLive = Layer.effect(
     const withVolumeScheduleLock = makeKeyedLockUnsafe();
     const withVariableLock = makeKeyedLockUnsafe();
 
+    const observedForeignPartials = yield* Ref.make<Readonly<Record<string, string>>>({});
     const variableClaims = yield* Ref.make<Readonly<Record<string, ReadonlyArray<string>>>>({});
     const hydratedVariableStacks = yield* Ref.make<Readonly<Record<string, boolean>>>({});
     const volumeScheduleSetters = yield* Ref.make<
@@ -299,7 +360,10 @@ export const RailwayClientStateLive = Layer.effect(
 
     return {
       readEnvironmentConfig,
+      readIacPartials,
+      readProjectClaimEnvironments,
       readWorkspaceProjects,
+      readWorkspaceProjectsWithEnvironments,
       readProjectServices,
       getEnvWriteSeq,
       bumpEnvWriteSeq,
@@ -308,6 +372,7 @@ export const RailwayClientStateLive = Layer.effect(
       withVolumeAttachLock,
       withVolumeScheduleLock,
       withVariableLock,
+      observedForeignPartials,
       variableClaims,
       hydratedVariableStacks,
       volumeScheduleSetters,

@@ -70,6 +70,14 @@ export {
   type MountVolumeOptions,
   type ServiceBinding,
 } from "./MountVolume.ts";
+export {
+  EnvironmentInUse,
+  OwnershipClaimFailed,
+  OwnershipConflict,
+  ResourceNotClaimed,
+  type EnvironmentHeldResource,
+  type OwnershipPartials,
+} from "./Ownership.ts";
 export * from "./Postgres.ts";
 export {
   PrivateNetwork,

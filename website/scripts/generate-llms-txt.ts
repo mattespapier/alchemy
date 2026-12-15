@@ -521,7 +521,7 @@ const SECTIONS: Section[] = [
   {
     heading: "Railway — start here",
     intro:
-      "The Railway hub: overview, What is Railway? (workspaces, projects, environments, services, databases, volumes, variables, networking and how Alchemy models each), setup (workspace, API token, profile), and networking.",
+      "The Railway hub: overview, What is Railway? (workspaces, projects, environments, services, databases, volumes, variables, networking and how Alchemy models each), setup (workspace, API token, profile), networking, and migrating from Railway's own Infrastructure as Code.",
     pages: {
       slugs: [
         "railway/index",
@@ -529,6 +529,7 @@ const SECTIONS: Section[] = [
         "railway/workspaces-and-tokens",
         "railway/setup",
         "railway/networking",
+        "railway/migrate-from-railway-iac",
       ],
     },
   },

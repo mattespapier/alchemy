@@ -19,7 +19,7 @@ import {
   idOf,
   deleteProxy,
 } from "./GraphQL.ts";
-import { resolveAdopt } from "./internal/racedCreate.ts";
+import * as ownership from "./internal/ownershipClaims.ts";
 import { listLiveProjectServices } from "./internal/serviceQueries.ts";
 import { listInOwnedProjects } from "./Project.ts";
 import type { Providers } from "./Providers.ts";
@@ -219,6 +219,12 @@ const TcpProxyResource = Resource<TcpProxy>("Railway.TcpProxy");
  * });
  * ```
  *
+ * :::caution[Foreign-owned Services require `--adopt`]
+ * Targeting a Service owned by another Railway IaC partial fails with
+ * `OwnedBySomeoneElse` unless you pass `--adopt` or wrap the TcpProxy in
+ * `adopt(true)`.
+ * :::
+ *
  * @resource
  * @product Networking
  */
@@ -362,7 +368,19 @@ const waitUntilGone = (environmentId: string, serviceId: string, id: string) =>
 export const TcpProxyProvider = () =>
   Provider.succeed(TcpProxy, {
     stables: ["id", "domain", "proxyPort", "serviceId", "environmentId"],
-    nuke: { dependsOn: ["Railway.Project"] },
+    nuke: {
+      dependsOn: [
+        "Railway.Service",
+        "Railway.Function",
+        "Railway.Postgres",
+        "Railway.MySQL",
+        "Railway.Redis",
+        "Railway.Mongo",
+        "Railway.Template",
+        "Railway.Environment",
+        "Railway.Project",
+      ],
+    },
 
     list: () =>
       listInOwnedProjects("service", ({ project, environmentIds, owns }) =>
@@ -452,6 +470,11 @@ export const TcpProxyProvider = () =>
       if (!Number.isInteger(applicationPort) || applicationPort < 1 || applicationPort > 65535) {
         return yield* new TcpProxyInvalidPort({ serviceId, environmentId, applicationPort });
       }
+      const adoptTarget = yield* ownership.resolveAdopt(fqn);
+      yield* ownership.beforeWriteToService(
+        { environmentId, serviceId, resourceType: "Railway.TcpProxy" },
+        { adopt: adoptTarget },
+      );
 
       const ownedId = output?.id;
       const listed = yield* listProxies(environmentId, serviceId);
@@ -461,7 +484,6 @@ export const TcpProxyProvider = () =>
           : undefined;
 
       if (current === undefined) {
-        const adoptTarget = yield* resolveAdopt(fqn);
         const foreign = listed.find((proxy) => proxy.applicationPort === applicationPort);
         if (foreign !== undefined) {
           if (!adoptTarget) {
@@ -529,9 +551,17 @@ export const TcpProxyProvider = () =>
       return toAttrs(active);
     }),
 
-    delete: Effect.fn(function* ({ output }) {
+    delete: Effect.fn(function* ({ output, force }) {
       const id = output.id;
       if (id.length === 0) return;
+      yield* ownership.beforeWriteToService(
+        {
+          environmentId: output.environmentId,
+          serviceId: output.serviceId,
+          resourceType: "Railway.TcpProxy",
+        },
+        { adopt: true, force },
+      );
       const observed = yield* readTcpProxies(output.environmentId, output.serviceId).pipe(
         Effect.map((items) => items.find((proxy) => proxy.id === id)),
         Effect.catchTag("RailwayNotFound", () => Effect.undefined),

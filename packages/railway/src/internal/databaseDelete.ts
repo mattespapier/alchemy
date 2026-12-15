@@ -11,7 +11,11 @@ import {
 } from "../GraphQL.ts";
 import { optionalRailwayName } from "../Metadata.ts";
 import { retryDeleteOnShortRateLimit, withEnvironmentConfigLock } from "../transient.ts";
-import { deleteRecoveryBucket, recoveryBucketRef } from "./databaseRecovery.ts";
+import {
+  deleteRecoveryBucket,
+  prepareRecoveryBucketDelete,
+  recoveryBucketRef,
+} from "./databaseRecovery.ts";
 import {
   type CloudInstance,
   deleteListedProxy,
@@ -24,7 +28,8 @@ import {
   readOptionalEnvironmentConfig,
 } from "./databaseService.ts";
 import { deleteVolumeInEnvironment } from "./environmentVolume.ts";
-import { type CloudService, getById } from "./serviceQueries.ts";
+import * as ownership from "./ownershipClaims.ts";
+import { type CloudService, getById, serviceInstanceGone } from "./serviceQueries.ts";
 
 export const readStagedChanges = Query.fn((environmentId: string) => {
   const patch = Railway.environmentStagedChanges({ environmentId });
@@ -443,13 +448,19 @@ export const discardStagedDatabaseChanges = <AwaitE = never, AwaitR = never>(inp
             bucketNamesById !== undefined ? bucketNamesById.has(bucketId) : true,
           )
         : parts.bucketIds;
+    const knownBuckets =
+      bucketNamesById !== undefined
+        ? [...bucketNamesById.entries()].map(([id, name]) => ({ id, name }))
+        : undefined;
     yield* Effect.forEach(confirmedBucketIds, (bucketId) =>
       deleteRecoveryBucket({
         projectId: input.projectId,
         environmentId: input.environmentId,
         bucketId,
         commitMessage: `Alchemy: delete staged ${input.engine} point-in-time recovery bucket`,
+        force: false,
         skipPresentCheck: true,
+        knownBuckets,
       }),
     );
     return { discarded: parts };
@@ -507,6 +518,102 @@ interface DiscardedStagedDelete {
   readonly volumeIds?: never;
 }
 
+const resolveClusterMembers = Effect.fn(function* (input: {
+  readonly projectId: string;
+  readonly environmentId: string;
+  readonly memberIds: ReadonlyArray<string>;
+  readonly mountedVolumeIds?: ReadonlyArray<string>;
+  readonly detachedVolumeIds?: ReadonlyArray<string>;
+  readonly excludeVolumeId?: string;
+  readonly preloaded?: {
+    readonly members?: ReadonlyArray<CloudService | undefined>;
+    readonly volumes?: ReadonlyArray<CloudInstance>;
+  };
+}) {
+  const { projectId, environmentId, memberIds, excludeVolumeId } = input;
+  const isCandidateVolume = (candidate: string) =>
+    candidate.length > 0 && candidate !== excludeVolumeId;
+  const knownMountedVolumeIds = [...new Set(input.mountedVolumeIds ?? [])].filter(
+    isCandidateVolume,
+  );
+  const members =
+    input.preloaded?.members ??
+    (memberIds.length > 0
+      ? yield* Effect.forEach(memberIds, getById, { concurrency: 4 })
+      : ([] as ReadonlyArray<CloudService | undefined>));
+  const foundMembers = members.filter((member): member is CloudService => member !== undefined);
+  const allVolumes =
+    input.preloaded?.volumes ??
+    (projectId.length > 0 && (memberIds.length > 0 || knownMountedVolumeIds.length > 0)
+      ? yield* listVolumeInstances(environmentId, projectId)
+      : []);
+  const attachedVolumes = allVolumes.filter(
+    (row) =>
+      isCandidateVolume(row.volumeId) &&
+      ((row.serviceId != null && memberIds.includes(row.serviceId)) ||
+        knownMountedVolumeIds.includes(row.volumeId)),
+  );
+  const attachedIds = new Set(attachedVolumes.map((row) => row.volumeId));
+  const detachedVolumeIds = [
+    ...new Set([...knownMountedVolumeIds, ...(input.detachedVolumeIds ?? [])]),
+  ].filter((candidate) => isCandidateVolume(candidate) && !attachedIds.has(candidate));
+  return { members, foundMembers, attachedVolumes, detachedVolumeIds };
+});
+
+const toMemberTargets = (
+  environmentId: string,
+  members: ReadonlyArray<CloudService | undefined>,
+  attachedVolumes: ReadonlyArray<CloudInstance>,
+  detachedVolumeIds: ReadonlyArray<string>,
+): ReadonlyArray<ownership.OwnedTarget> => [
+  ...members.flatMap((member) =>
+    member === undefined
+      ? []
+      : [{ kind: "service" as const, environmentId, name: member.name, id: member.id }],
+  ),
+  ...attachedVolumes.map((row) => ({
+    kind: "volume" as const,
+    environmentId,
+    name: row.volume.name,
+    id: row.volumeId,
+  })),
+  ...detachedVolumeIds.map((volumeId) => ({
+    kind: "volume" as const,
+    environmentId,
+    name: "",
+    id: volumeId,
+  })),
+];
+
+/**
+ * Resolves live HA/pooler member services and their attached (plus any known
+ * detached) volumes in `environmentId` into ownership targets for
+ * {@link ownership.claimCluster}, {@link ownership.beforeDeleteCluster}, and
+ * {@link ownership.releaseCluster}.
+ */
+export const clusterMemberTargets = Effect.fn(function* (
+  environmentId: string,
+  projectId: string,
+  memberIds: ReadonlyArray<string>,
+  extraVolumeIds?: ReadonlyArray<string>,
+  preloaded?: {
+    readonly members?: ReadonlyArray<CloudService | undefined>;
+    readonly volumes?: ReadonlyArray<CloudInstance>;
+  },
+) {
+  const extra = (extraVolumeIds ?? []).filter((id) => id.length > 0);
+  if (memberIds.length === 0 && extra.length === 0) {
+    return [] as ReadonlyArray<ownership.OwnedTarget>;
+  }
+  const { members, attachedVolumes, detachedVolumeIds } = yield* resolveClusterMembers({
+    projectId,
+    environmentId,
+    memberIds,
+    mountedVolumeIds: extra,
+    preloaded,
+  });
+  return toMemberTargets(environmentId, members, attachedVolumes, detachedVolumeIds);
+});
 const resolveDatabaseDeleteBatch = (input: {
   readonly projectId: string;
   readonly environmentId: string;
@@ -517,29 +624,21 @@ const resolveDatabaseDeleteBatch = (input: {
   readonly memberVolumeLabel: (volumeId: string, row: CloudInstance | undefined) => string;
 }) =>
   Effect.gen(function* () {
-    const { projectId, environmentId, memberIds, rootVolumeId } = input;
-    const isCandidateVolume = (candidate: string) =>
-      candidate.length > 0 && candidate !== rootVolumeId;
-    const knownMountedVolumeIds = [...new Set(input.mountedVolumeIds)].filter(isCandidateVolume);
-    const members =
-      memberIds.length > 0
-        ? yield* Effect.forEach(memberIds, getById, { concurrency: 4 })
-        : ([] as ReadonlyArray<CloudService | undefined>);
-    const foundMembers = members.filter((member): member is CloudService => member !== undefined);
-    const allVolumes =
-      projectId.length > 0 && (memberIds.length > 0 || knownMountedVolumeIds.length > 0)
-        ? yield* listVolumeInstances(environmentId, projectId)
-        : [];
-    const attachedVolumes = allVolumes.filter(
-      (row) =>
-        isCandidateVolume(row.volumeId) &&
-        ((row.serviceId != null && memberIds.includes(row.serviceId)) ||
-          knownMountedVolumeIds.includes(row.volumeId)),
+    const { members, foundMembers, attachedVolumes, detachedVolumeIds } =
+      yield* resolveClusterMembers({
+        projectId: input.projectId,
+        environmentId: input.environmentId,
+        memberIds: input.memberIds,
+        mountedVolumeIds: input.mountedVolumeIds,
+        detachedVolumeIds: input.detachedVolumeIds,
+        excludeVolumeId: input.rootVolumeId,
+      });
+    const targets = toMemberTargets(
+      input.environmentId,
+      members,
+      attachedVolumes,
+      detachedVolumeIds,
     );
-    const attachedIds = new Set(attachedVolumes.map((row) => row.volumeId));
-    const detachedVolumeIds = [
-      ...new Set([...knownMountedVolumeIds, ...input.detachedVolumeIds]),
-    ].filter((candidate) => isCandidateVolume(candidate) && !attachedIds.has(candidate));
     const volumes: DatabaseMemberVolume[] = [
       ...attachedVolumes.map((row) => ({
         volumeId: row.volumeId,
@@ -551,15 +650,17 @@ const resolveDatabaseDeleteBatch = (input: {
         label: input.memberVolumeLabel(volumeId, undefined),
       })),
     ];
-    return { foundMembers, volumes };
+    return { foundMembers, volumes, targets };
   });
 
 /**
  * Shared provider `delete` lifecycle across Postgres, MySQL, Redis, and Mongo:
- * inspects the cluster, cancels any active deployment, discards staged changes,
- * gathers member services/volumes/PITR buckets/groups, and tears them down in
- * order (members -> root -> PITR buckets -> TCP proxies -> member volumes ->
- * root volume -> groups).
+ * checks root ownership, inspects cluster & PITR, checks `beforeDeleteCluster`
+ * and `prepareRecoveryBucketDelete` before any mutation, cancels any active
+ * deployment, discards staged changes (re-checking only newly discovered
+ * staged-only IDs), tears down resources in order (members -> root -> PITR
+ * buckets -> TCP proxies -> member volumes -> root volume -> groups), and
+ * releases ownership last.
  */
 export const deleteDatabaseLifecycle = <
   InspectE,
@@ -572,6 +673,8 @@ export const deleteDatabaseLifecycle = <
   AwaitR = never,
 >(input: {
   readonly id: string;
+  readonly fqn: string;
+  readonly force?: boolean | undefined;
   readonly resourceType: "Postgres" | "MySQL" | "Redis" | "Mongo";
   readonly resourceName: string;
   readonly projectId: string;
@@ -582,6 +685,7 @@ export const deleteDatabaseLifecycle = <
   readonly rootVolume: {
     readonly volumeId: string;
     readonly volumeInstanceId: string;
+    readonly name?: string | undefined;
   };
   readonly recordedMemberIds: ReadonlyArray<string>;
   readonly recordedVolumeIds: ReadonlyArray<string>;
@@ -601,7 +705,31 @@ export const deleteDatabaseLifecycle = <
   ) => Effect.Effect<void, AwaitE, AwaitR>;
 }) =>
   Effect.gen(function* () {
-    const { projectId, environmentId, serviceId, rootVolume } = input;
+    const { projectId, environmentId, serviceId, rootVolume, fqn, force } = input;
+    const owned: ownership.OwnedTarget = {
+      kind: "service",
+      environmentId,
+      name: input.resourceName,
+      id: serviceId,
+      creator: { fqn },
+    };
+    const alongside: ReadonlyArray<ownership.OwnedTarget> =
+      rootVolume.volumeId.length > 0 || rootVolume.name !== undefined
+        ? [
+            {
+              kind: "volume",
+              environmentId,
+              name: rootVolume.name ?? "",
+              id: rootVolume.volumeId,
+            },
+          ]
+        : [];
+    yield* ownership.beforeDelete(owned, {
+      force,
+      alongside,
+      isGone: serviceInstanceGone(environmentId, serviceId),
+    });
+
     const canInspect = environmentId.length > 0 && serviceId.length > 0;
     const clusterGroupName = canInspect ? yield* optionalRailwayName(`${input.id}-ha`) : undefined;
     const memberServices: DatabaseMemberService[] = [];
@@ -611,6 +739,12 @@ export const deleteDatabaseLifecycle = <
         volumeId,
         label: input.memberVolumeLabel(volumeId, undefined),
       }));
+    let clusterTargets: ownership.OwnedTarget[] = memberVolumes.map((volume) => ({
+      kind: "volume" as const,
+      environmentId,
+      name: "",
+      id: volume.volumeId,
+    }));
     const groupIds: string[] = input.recordedGroupId !== undefined ? [input.recordedGroupId] : [];
     const stagedGroupIds: string[] = [];
     const stagedBucketIds: string[] = [];
@@ -620,7 +754,7 @@ export const deleteDatabaseLifecycle = <
       | undefined;
 
     const checkedMemberIds = new Set<string>();
-    const checkedVolumeIds = new Set<string>();
+    const checkedVolumeIds = new Set<string>(memberVolumes.map((volume) => volume.volumeId));
     const checkedGroupIds = new Set<string>(groupIds);
 
     if (canInspect) {
@@ -651,6 +785,9 @@ export const deleteDatabaseLifecycle = <
       });
       memberServices.push(...resolved.foundMembers);
       memberVolumes = [...resolved.volumes];
+      clusterTargets = [...resolved.targets];
+      checkedMemberIds.clear();
+      checkedVolumeIds.clear();
       for (const memberId of memberIds) checkedMemberIds.add(memberId);
       for (const volume of resolved.volumes) checkedVolumeIds.add(volume.volumeId);
       for (const groupId of inspected.groupIds) {
@@ -659,7 +796,27 @@ export const deleteDatabaseLifecycle = <
           groupIds.push(groupId);
         }
       }
+    }
 
+    if (environmentId.length > 0 && (clusterTargets.length > 0 || groupIds.length > 0)) {
+      yield* ownership.beforeDeleteCluster(
+        { environmentId, fqn },
+        { members: clusterTargets, groupIds },
+        { force },
+      );
+    }
+
+    const preparedRecoveryBucket =
+      recoveryBucketId !== undefined && recoveryBucketId.length > 0 && environmentId.length > 0
+        ? yield* prepareRecoveryBucketDelete({
+            projectId,
+            environmentId,
+            bucketId: recoveryBucketId,
+            force,
+          })
+        : undefined;
+
+    if (canInspect) {
       yield* cancelActiveDatabaseDeployment(environmentId, serviceId);
 
       const staged =
@@ -713,29 +870,48 @@ export const deleteDatabaseLifecycle = <
         if (
           newMemberIds.length > 0 ||
           newMountedVolumeIds.length > 0 ||
-          newDetachedVolumeIds.length > 0
+          newDetachedVolumeIds.length > 0 ||
+          newGroupIds.length > 0
         ) {
-          const resolvedExtra = yield* resolveDatabaseDeleteBatch({
-            projectId,
-            environmentId,
-            rootVolumeId: rootVolume.volumeId,
-            memberIds: newMemberIds,
-            mountedVolumeIds: newMountedVolumeIds,
-            detachedVolumeIds: newDetachedVolumeIds,
-            memberVolumeLabel: input.memberVolumeLabel,
-          });
-          memberServices.push(...resolvedExtra.foundMembers);
-          for (const volume of resolvedExtra.volumes) {
-            if (!checkedVolumeIds.has(volume.volumeId)) {
-              checkedVolumeIds.add(volume.volumeId);
-              memberVolumes.push(volume);
-            }
+          const resolvedExtra =
+            newMemberIds.length > 0 ||
+            newMountedVolumeIds.length > 0 ||
+            newDetachedVolumeIds.length > 0
+              ? yield* resolveDatabaseDeleteBatch({
+                  projectId,
+                  environmentId,
+                  rootVolumeId: rootVolume.volumeId,
+                  memberIds: newMemberIds,
+                  mountedVolumeIds: newMountedVolumeIds,
+                  detachedVolumeIds: newDetachedVolumeIds,
+                  memberVolumeLabel: input.memberVolumeLabel,
+                })
+              : { foundMembers: [], volumes: [], targets: [] };
+          const extraVolumes = resolvedExtra.volumes.filter(
+            (volume) => !checkedVolumeIds.has(volume.volumeId),
+          );
+          const extraTargets = resolvedExtra.targets.filter(
+            (target) =>
+              target.kind !== "volume" ||
+              target.id === undefined ||
+              !checkedVolumeIds.has(target.id),
+          );
+          if (environmentId.length > 0 && (extraTargets.length > 0 || newGroupIds.length > 0)) {
+            yield* ownership.beforeDeleteCluster(
+              { environmentId, fqn },
+              { members: extraTargets, groupIds: newGroupIds },
+              { force },
+            );
           }
+          memberServices.push(...resolvedExtra.foundMembers);
+          memberVolumes.push(...extraVolumes);
+          clusterTargets.push(...extraTargets);
           for (const memberId of newMemberIds) checkedMemberIds.add(memberId);
-        }
-        for (const groupId of newGroupIds) {
-          checkedGroupIds.add(groupId);
-          stagedGroupIds.push(groupId);
+          for (const volume of extraVolumes) checkedVolumeIds.add(volume.volumeId);
+          for (const groupId of newGroupIds) {
+            checkedGroupIds.add(groupId);
+            stagedGroupIds.push(groupId);
+          }
         }
         for (const bucketId of staged.bucketIds ?? []) {
           if (bucketId.length > 0) stagedBucketIds.push(bucketId);
@@ -776,21 +952,24 @@ export const deleteDatabaseLifecycle = <
         environmentId,
         bucketId: recoveryBucketId,
         commitMessage: recoveryBucketCommitMessage,
+        force: Boolean(force),
+        prepared: preparedRecoveryBucket,
       });
     }
     const extraStagedBucketIds = [
       ...new Set(stagedBucketIds.filter((id) => id.length > 0 && id !== recoveryBucketId)),
     ];
     if (extraStagedBucketIds.length > 0 && environmentId.length > 0) {
-      const confirmedBucketIds =
+      const liveBuckets =
         projectId.length > 0
-          ? yield* projectBuckets(projectId, (bucket) => bucket.id).pipe(
-              Effect.map((ids) => {
-                const live = new Set(ids);
-                return extraStagedBucketIds.filter((id) => live.has(id));
-              }),
-              Effect.catchTag("RailwayNotFound", () => Effect.succeed([] as ReadonlyArray<string>)),
-            )
+          ? yield* projectBuckets(projectId, (bucket) => ({
+              id: bucket.id,
+              name: bucket.name,
+            })).pipe(Effect.catchTag("RailwayNotFound", () => Effect.succeed([])))
+          : undefined;
+      const confirmedBucketIds =
+        liveBuckets !== undefined
+          ? extraStagedBucketIds.filter((id) => liveBuckets.some((bucket) => bucket.id === id))
           : extraStagedBucketIds;
       yield* Effect.forEach(confirmedBucketIds, (bucketId) =>
         deleteRecoveryBucket({
@@ -798,7 +977,9 @@ export const deleteDatabaseLifecycle = <
           environmentId,
           bucketId,
           commitMessage: recoveryBucketCommitMessage,
+          force: Boolean(force),
           skipPresentCheck: true,
+          knownBuckets: liveBuckets,
         }),
       );
     }
@@ -856,6 +1037,16 @@ export const deleteDatabaseLifecycle = <
     });
     // 7. HA / named / point-in-time recovery groups + uniform waitUntilDeleted
     const extraGroupIds = resolveExtraGroupIds !== undefined ? yield* resolveExtraGroupIds : [];
+    const newExtraGroupIds = extraGroupIds.filter(
+      (id) => !groupIds.includes(id) && !stagedGroupIds.includes(id),
+    );
+    if (newExtraGroupIds.length > 0 && environmentId.length > 0) {
+      yield* ownership.beforeDeleteCluster(
+        { environmentId, fqn },
+        { members: [], groupIds: newExtraGroupIds },
+        { force },
+      );
+    }
     const allGroupIds = [...new Set([...groupIds, ...extraGroupIds])];
     if (allGroupIds.length > 0 && environmentId.length > 0) {
       yield* deleteDatabaseGroups({
@@ -874,5 +1065,14 @@ export const deleteDatabaseLifecycle = <
       groupIds: stagedOnlyGroupIds,
       commitMessage: groupCommitMessage,
       awaitWorkflow: input.awaitGroupWorkflow,
+    });
+    // 8. Ownership release last
+    const allReleasedGroupIds = [...new Set([...allGroupIds, ...stagedOnlyGroupIds])];
+    yield* ownership.afterDelete(owned, {
+      alongside,
+      ...(clusterTargets.length > 0 || allReleasedGroupIds.length > 0
+        ? { cluster: { fqn, members: clusterTargets, groupIds: allReleasedGroupIds } }
+        : {}),
+      force,
     });
   });

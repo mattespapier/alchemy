@@ -596,7 +596,7 @@ const serviceDeletedAt = Query.fn((id: string) => ({
   deletedAt: Railway.service({ id }).deletedAt,
 }));
 
-const serviceInstanceDeletedAt = Query.fn((environmentId: string, serviceId: string) => ({
+export const serviceInstanceDeletedAt = Query.fn((environmentId: string, serviceId: string) => ({
   deletedAt: Railway.serviceInstance({ environmentId, serviceId }).deletedAt,
 }));
 

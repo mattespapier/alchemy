@@ -1,5 +1,4 @@
 import type { EnvironmentConfig } from "@distilled.cloud/railway";
-import { Unowned } from "alchemy/AdoptPolicy";
 import * as Provider from "alchemy/Provider";
 import { Resource } from "alchemy/Resource";
 import * as Data from "effect/Data";
@@ -23,9 +22,10 @@ import {
   withClusterMemberNames,
   waitForWorkflow,
 } from "./internal/databaseCluster.ts";
-import { deleteDatabaseLifecycle } from "./internal/databaseDelete.ts";
+import { clusterMemberTargets, deleteDatabaseLifecycle } from "./internal/databaseDelete.ts";
 import {
   awaitDatabaseRedeployment,
+  claimDatabaseVolume,
   type CloudAttributeInstance,
   type CloudInstance,
   type CloudProxy,
@@ -38,6 +38,7 @@ import {
   findProxy,
   getDatabaseInstance,
   getVolumeByInstanceId,
+  judgeFoundDatabase,
   listDatabase,
   lookupDatabase,
   namedGroupIdsIn,
@@ -61,7 +62,7 @@ import {
   waitForDatabaseInstance,
   waitForDatabaseVolume,
 } from "./internal/databaseService.ts";
-import { matchesAlchemyPhysicalName } from "./Metadata.ts";
+import * as ownership from "./internal/ownershipClaims.ts";
 import { observePrivateHost } from "./PrivateNetwork.ts";
 import type { Project, ProjectRef } from "./Project.ts";
 import type { Providers } from "./Providers.ts";
@@ -515,6 +516,21 @@ const RedisResource = Resource<Redis>("Railway.Redis");
  * `Railway.DeleteNeedsAdmin` and the Redis stays in state. Destroy again with
  * an Admin token.
  *
+ * ### Railway Infrastructure as Code ownership <!-- api-prose -->
+ * Alchemy claims the Redis's name, at `service.<name>` and
+ * `database.<name>`, under this stage's named partial,
+ * `alchemy-<stack>-<stage>-<hash>`, so `railway config apply` leaves it
+ * alone. A name another partial claims fails with
+ * `Railway.OwnershipConflict`. An existing Redis with no state under a
+ * foreign claim is taken over only with `--adopt`, which also moves the
+ * claim to this stage. While it creates a Redis under a `name` you give,
+ * the stage also claims a placeholder address,
+ * `service.alchemy-pending-<fqnHash>-<nameHash>`, so the next deploy after an interrupted
+ * create finds the service it left. Both show in
+ * `railway config partials list`. Destroy releases them. Releasing needs
+ * environment `ADMIN`: without it the claims stay, and the destroy logs the
+ * `railway config partials release` command an admin can run.
+ *
  * ### Looking up an existing Redis service
  * `Redis.lookup` references a Redis service Alchemy doesn't manage (created in
  * the Railway dashboard or by another stack). It is read during
@@ -920,11 +936,13 @@ const observeOutputs = Effect.fn(function* (input: {
  */
 const readRedisAttributes = Effect.fn(function* ({
   id,
+  fqn,
   olds,
   output,
   previous,
 }: {
   id: string;
+  fqn?: string;
   olds?: RedisProps;
   output?: Partial<Redis["Attributes"]>;
   previous?: Partial<Redis["Attributes"]>;
@@ -932,13 +950,6 @@ const readRedisAttributes = Effect.fn(function* ({
   const target = yield* readDatabaseTarget({ id, olds, output });
   if (target === undefined) return undefined;
   const { projectId, environmentId, service: found, instance } = target;
-  if (
-    output === undefined &&
-    previous?.serviceId === found.id &&
-    previous.environmentId === environmentId
-  ) {
-    return undefined;
-  }
   const placement = yield* readServicePlacement({
     environmentId,
     projectId,
@@ -974,7 +985,7 @@ const readRedisAttributes = Effect.fn(function* ({
     config: observedCluster.config ?? placement.config,
   });
   if (output !== undefined) return attrs;
-  return matchesAlchemyPhysicalName(found.name) ? attrs : Unowned(attrs);
+  return yield* judgeFoundDatabase(attrs, fqn, previous);
 });
 
 const awaitStartCommandCleared = (environmentId: string, serviceId: string) =>
@@ -1013,6 +1024,7 @@ const failUnreadyMembers = (
  */
 const enableCluster = Effect.fn(function* (input: {
   id: string;
+  fqn: string;
   projectId: string;
   environmentId: string;
   serviceId: string;
@@ -1027,6 +1039,7 @@ const enableCluster = Effect.fn(function* (input: {
   const groupName = yield* clusterGroupName(input.id);
   yield* enableHighAvailability({
     engine: "Redis",
+    fqn: input.fqn,
     projectId: input.projectId,
     environmentId,
     serviceId,
@@ -1099,6 +1112,7 @@ const enableCluster = Effect.fn(function* (input: {
  * Railway leaves: their services, and their volumes, which it detaches.
  */
 const disableCluster = Effect.fn(function* (input: {
+  fqn: string;
   projectId: string;
   environmentId: string;
   serviceId: string;
@@ -1121,6 +1135,7 @@ const disableCluster = Effect.fn(function* (input: {
   ];
   yield* disableHighAvailability({
     resourceType: "Redis",
+    fqn: input.fqn,
     projectId,
     environmentId,
     serviceId,
@@ -1160,7 +1175,7 @@ const disableCluster = Effect.fn(function* (input: {
 export const RedisProvider = () =>
   Provider.succeed(Redis, {
     stables: ["serviceId", "projectId", "environmentId", "volumeId"],
-    nuke: { dependsOn: ["Railway.Project"] },
+    nuke: { dependsOn: ["Railway.Project", "Railway.Environment", "Railway.Group"] },
 
     diff: Effect.fn(function* ({ id, news, olds, output }) {
       return yield* diffDatabaseCommonProps({
@@ -1242,10 +1257,12 @@ export const RedisProvider = () =>
         onProjectRequired: (message) => new RedisProjectRequired({ message }),
       });
 
+      const reconcile = { output, olds };
       const {
         service: current,
         instance: existingInstance,
         created,
+        releasePreviousName,
       } = yield* reconcileDatabaseCreate({
         id,
         fqn,
@@ -1255,6 +1272,7 @@ export const RedisProvider = () =>
         name,
         propsName: props.name,
         output,
+        olds,
         onTemplateMismatch: (candidate) =>
           new RedisTemplateMismatch({ serviceId: candidate.id, resourceName: candidate.name }),
         beforeExisting: (existing) => {
@@ -1309,6 +1327,7 @@ export const RedisProvider = () =>
         interval: "3 seconds",
         onNotCreated: () => new RedisVolumeNotCreated({ serviceId }),
       });
+      yield* claimDatabaseVolume(environmentId, rootVolume, fqn, reconcile);
       const moved = yield* syncDatabaseVolumeMove({
         resource: "Railway.Redis",
         projectId,
@@ -1330,6 +1349,7 @@ export const RedisProvider = () =>
       if (shape !== undefined && cluster === undefined) {
         yield* enableCluster({
           id,
+          fqn,
           projectId,
           environmentId,
           serviceId,
@@ -1412,6 +1432,7 @@ export const RedisProvider = () =>
       ) {
         const groupName = yield* clusterGroupName(id);
         yield* disableCluster({
+          fqn,
           projectId,
           environmentId,
           serviceId,
@@ -1432,6 +1453,7 @@ export const RedisProvider = () =>
         const groupName = yield* clusterGroupName(id);
         yield* cleanupRecordedHighAvailability({
           resourceType: "Redis",
+          fqn,
           projectId,
           environmentId,
           recorded: output.highAvailability,
@@ -1444,6 +1466,23 @@ export const RedisProvider = () =>
         serviceMutated = true;
         observedCluster = yield* observeDatabaseCluster(environmentId, serviceId);
         cluster = observedCluster.cluster;
+      }
+      if (cluster !== undefined) {
+        const clusterMemberIds = [
+          ...(cluster.proxyServiceId !== undefined ? [cluster.proxyServiceId] : []),
+          ...cluster.replicaServiceIds,
+        ];
+        const clusterGroupIds = cluster.groupId !== undefined ? [cluster.groupId] : [];
+        if (clusterMemberIds.length > 0 || clusterGroupIds.length > 0) {
+          yield* ownership.claimCluster(
+            { environmentId, fqn },
+            {
+              members: clusterMemberTargets(environmentId, projectId, clusterMemberIds),
+              groupIds: clusterGroupIds,
+            },
+            reconcile,
+          );
+        }
       }
 
       const desiredBackups = props.backups ?? (olds?.backups !== undefined ? [] : undefined);
@@ -1533,7 +1572,7 @@ export const RedisProvider = () =>
         volumeGrew && rootVolume.id.length > 0
           ? ((yield* getVolumeByInstanceId(rootVolume.id)) ?? rootVolume)
           : rootVolume;
-      return yield* observeOutputs({
+      const attrs = yield* observeOutputs({
         service: current,
         instance: latestInstance,
         volume: latestVolume,
@@ -1544,19 +1583,19 @@ export const RedisProvider = () =>
         region: resolvedRegion,
         config: settledConfig,
       });
+      yield* releasePreviousName;
+      return attrs;
     }),
 
-    delete: Effect.fn(function* ({ id, output }) {
+    delete: Effect.fn(function* ({ id, fqn, output, force }) {
       const { serviceId, environmentId, projectId } = output;
-      const volume =
-        !output.volumeId || !output.volumeInstanceId
-          ? yield* findDatabaseVolume({
-              environmentId,
-              projectId,
-              serviceId,
-              volumeInstanceId: output.volumeInstanceId,
-            })
-          : undefined;
+      const volume = yield* findDatabaseVolume({
+        environmentId,
+        projectId,
+        serviceId,
+        volumeInstanceId: output.volumeInstanceId,
+        volumeId: output.volumeId,
+      });
       const volumeId =
         output.volumeId !== undefined && output.volumeId.length > 0
           ? output.volumeId
@@ -1571,6 +1610,8 @@ export const RedisProvider = () =>
           : [output.highAvailability.proxyServiceId, ...output.highAvailability.replicaServiceIds];
       yield* deleteDatabaseLifecycle({
         id,
+        fqn,
+        force,
         resourceType: "Redis",
         resourceName: output.name,
         projectId,
@@ -1578,7 +1619,7 @@ export const RedisProvider = () =>
         serviceId,
         frontServiceId: output.frontServiceId,
         tcpProxyId: output.tcpProxyId,
-        rootVolume: { volumeId, volumeInstanceId },
+        rootVolume: { volumeId, volumeInstanceId, name: volume?.volume.name },
         recordedMemberIds,
         recordedVolumeIds: output.highAvailability?.volumeIds ?? [],
         recordedGroupId: output.highAvailability?.groupId,

@@ -6,7 +6,6 @@ import {
 } from "@alchemy.run/sql/Migrations";
 import { Query } from "@distilled.cloud/core/query";
 import { Railway, type EnvironmentConfig } from "@distilled.cloud/railway";
-import { Unowned } from "alchemy/AdoptPolicy";
 import { isResolved } from "alchemy/Diff";
 import * as Provider from "alchemy/Provider";
 import { Resource } from "alchemy/Resource";
@@ -32,22 +31,26 @@ import {
   waitForWorkflow,
 } from "./internal/databaseCluster.ts";
 import {
+  clusterMemberTargets,
   deleteDatabaseGroups,
   deleteDatabaseLifecycle,
   discardStagedDatabaseChanges,
 } from "./internal/databaseDelete.ts";
 import {
   awaitRecoveryWorkflow,
+  claimRecoveryBucket,
   deleteRecoveryBucket,
   disableClusterRecovery,
   enableClusterRecovery,
   liveBucketIds,
+  prepareRecoveryBucketDelete,
   recoveryGroupIds,
   resolveRecoveryBucketId,
   unusedRecoveryGroupIds,
 } from "./internal/databaseRecovery.ts";
 import {
   awaitDatabaseRedeployment,
+  claimDatabaseVolume,
   type CloudAttributeInstance,
   type CloudInstance,
   type CloudProxy,
@@ -60,6 +63,7 @@ import {
   findProxy,
   getDatabaseInstance,
   getVolumeByInstanceId,
+  judgeFoundDatabase,
   listDatabase,
   lookupDatabase,
   namedGroupIdsIn,
@@ -87,13 +91,13 @@ import {
   waitForDatabaseInstance,
   waitForDatabaseVolume,
 } from "./internal/databaseService.ts";
+import * as ownership from "./internal/ownershipClaims.ts";
 import { listVariableMap } from "./internal/serviceInstance.ts";
 import type { CloudService } from "./internal/serviceQueries.ts";
 import {
   applySqlMigrationsAndImports,
   diffSqlMigrationsAndImports,
 } from "./internal/sqlMigrations.ts";
-import { matchesAlchemyPhysicalName } from "./Metadata.ts";
 import type { Project, ProjectRef } from "./Project.ts";
 import type { Providers } from "./Providers.ts";
 import {
@@ -706,6 +710,21 @@ const MySQLResource = Resource<MySQL>("Railway.MySQL");
  * `Railway.DeleteNeedsAdmin` and the MySQL stays in state. Destroy again with
  * an Admin token.
  *
+ * ### Railway Infrastructure as Code ownership <!-- api-prose -->
+ * Alchemy claims the MySQL's name, at `service.<name>` and
+ * `database.<name>`, under this stage's named partial,
+ * `alchemy-<stack>-<stage>-<hash>`, so `railway config apply` leaves it
+ * alone. A name another partial claims fails with
+ * `Railway.OwnershipConflict`. An existing MySQL with no state under a
+ * foreign claim is taken over only with `--adopt`, which also moves the
+ * claim to this stage. While it creates a MySQL under a `name` you give,
+ * the stage also claims a placeholder address,
+ * `service.alchemy-pending-<fqnHash>-<nameHash>`, so the next deploy after an interrupted
+ * create finds the service it left. Both show in
+ * `railway config partials list`. Destroy releases them. Releasing needs
+ * environment `ADMIN`: without it the claims stay, and the destroy logs the
+ * `railway config partials release` command an admin can run.
+ *
  * ### Looking up an existing MySQL service
  * `MySQL.lookup` references a MySQL service Alchemy doesn't manage (created in
  * the Railway dashboard or by another stack). It is read during
@@ -1251,11 +1270,13 @@ const observeMySQL = Effect.fn(function* (input: {
  */
 const readMySQLAttributes = Effect.fn(function* ({
   id,
+  fqn,
   olds,
   output,
   previous,
 }: {
   id: string;
+  fqn?: string;
   olds?: MySQLProps;
   output?: Partial<MySQL["Attributes"]>;
   previous?: Partial<MySQL["Attributes"]>;
@@ -1263,13 +1284,6 @@ const readMySQLAttributes = Effect.fn(function* ({
   const target = yield* readDatabaseTarget({ id, olds, output });
   if (target === undefined) return undefined;
   const { projectId, environmentId, service: found, instance } = target;
-  if (
-    output === undefined &&
-    previous?.serviceId === found.id &&
-    previous.environmentId === environmentId
-  ) {
-    return undefined;
-  }
   const attrs = yield* observeMySQL({
     service: found,
     projectId,
@@ -1280,7 +1294,7 @@ const readMySQLAttributes = Effect.fn(function* ({
   });
   if (attrs === undefined) return undefined;
   if (output !== undefined) return attrs;
-  return matchesAlchemyPhysicalName(found.name) ? attrs : Unowned(attrs);
+  return yield* judgeFoundDatabase(attrs, fqn, previous);
 });
 
 const isMysqlImage = (image: string | null | undefined) =>
@@ -1378,23 +1392,26 @@ const clusterMembers = (cluster: MySQLCluster) => [
  * primary, so they are deleted by id and stop billing.
  */
 const disableCluster = Effect.fn(function* (input: {
+  fqn: string;
   projectId: string;
   environmentId: string;
   service: CloudService;
   cluster: MySQLCluster;
-  config: EnvironmentConfig | undefined;
+  config?: EnvironmentConfig;
   groupName: string;
 }) {
   const { projectId, environmentId, service, cluster } = input;
-  const before = (yield* getDatabaseInstance(environmentId, service.id))?.latestDeployment?.id;
+  const liveConfig = input.config ?? (yield* readOptionalEnvironmentConfig(environmentId));
   const groupIds = [
     ...new Set([
       ...(cluster.groupId !== undefined ? [cluster.groupId] : []),
-      ...namedGroupIdsIn(input.config, input.groupName),
+      ...namedGroupIdsIn(liveConfig, input.groupName),
     ]),
   ];
+  const before = (yield* getDatabaseInstance(environmentId, service.id))?.latestDeployment?.id;
   yield* disableHighAvailability({
     resourceType: "MySQL",
+    fqn: input.fqn,
     projectId,
     environmentId,
     serviceId: service.id,
@@ -1488,6 +1505,7 @@ const pinMinorVersion = Effect.fn(function* (input: {
 });
 
 const enableCluster = Effect.fn(function* (input: {
+  fqn: string;
   projectId: string;
   environmentId: string;
   service: CloudService;
@@ -1500,6 +1518,7 @@ const enableCluster = Effect.fn(function* (input: {
   const beforeInstance = yield* getDatabaseInstance(environmentId, service.id);
   yield* enableHighAvailability({
     engine: "MySQL",
+    fqn: input.fqn,
     projectId,
     environmentId,
     serviceId: service.id,
@@ -1604,19 +1623,29 @@ const RECOVERY_GROUP_NAME = "MySQL PITR";
 const deleteUnusedRecoveryGroups = Effect.fn(function* (
   projectId: string,
   environmentId: string,
+  fqn: string,
   knownGroupIds: ReadonlyArray<string>,
 ) {
   const removable = yield* unusedRecoveryGroupIds({
     projectId,
     environmentId,
+    fqn,
     groupName: RECOVERY_GROUP_NAME,
     knownGroupIds,
   });
+  if (removable.length > 0 && environmentId.length > 0) {
+    yield* ownership.beforeDeleteCluster(
+      { environmentId, fqn },
+      { members: [], groupIds: removable },
+      { force: undefined },
+    );
+  }
   yield* deleteDatabaseGroups({
     environmentId,
     groupIds: removable,
     commitMessage: "Alchemy: delete the MySQL point-in-time recovery group",
   });
+  return removable;
 });
 
 /**
@@ -1626,6 +1655,8 @@ const deleteUnusedRecoveryGroups = Effect.fn(function* (
  * deletes both. Returns the bucket PITR archives to, when enabled.
  */
 const syncRecovery = Effect.fn(function* (input: {
+  fqn: string;
+  reconcile: ownership.ReconcileState;
   projectId: string;
   environmentId: string;
   service: CloudService;
@@ -1658,21 +1689,42 @@ const syncRecovery = Effect.fn(function* (input: {
       return { bucketId, config };
     });
   if (input.desired === undefined || (input.desired && input.enabled)) {
-    if (!input.enabled) return { bucketId: undefined, config: input.config, mutated: false };
+    if (!input.enabled) {
+      return {
+        bucketId: undefined,
+        config: input.config,
+        mutated: false,
+        claimedBucketId: undefined,
+        claimedGroupIds: [] as ReadonlyArray<string>,
+      };
+    }
     const priorEntry =
       input.bucketId !== undefined ? input.config?.buckets?.[input.bucketId] : undefined;
     if (priorEntry != null && priorEntry.isDeleted !== true) {
-      return { bucketId: input.bucketId, config: input.config, mutated: false };
+      return {
+        bucketId: input.bucketId,
+        config: input.config,
+        mutated: false,
+        claimedBucketId: undefined,
+        claimedGroupIds: [] as ReadonlyArray<string>,
+      };
     }
     const resolved = yield* resolveLiveBucketId(input.config);
     return {
       bucketId: resolved.bucketId ?? (resolved.config === undefined ? input.bucketId : undefined),
       config: resolved.config,
       mutated: false,
+      claimedBucketId: undefined,
+      claimedGroupIds: [] as ReadonlyArray<string>,
     };
   }
   const target = { environmentId, projectId, rootServiceId: service.id };
   if (input.desired) {
+    let claimedBucketId: string | undefined;
+    let claimedGroupIds: ReadonlyArray<string> = [];
+    let resolved:
+      | { readonly bucketId: string | undefined; readonly config: EnvironmentConfig | undefined }
+      | undefined;
     if (cluster !== undefined) {
       yield* enableClusterRecovery(target);
       yield* awaitClusterRecovery(environmentId, service);
@@ -1721,13 +1773,50 @@ const syncRecovery = Effect.fn(function* (input: {
           Effect.map(({ enabled }) => enabled),
         ),
       });
+      const committed = yield* resolveLiveBucketId();
+      const projectBucketRows =
+        committed.bucketId !== undefined
+          ? yield* claimRecoveryBucket({
+              projectId,
+              environmentId,
+              bucketId: committed.bucketId,
+              reconcile: input.reconcile,
+              fqn: input.fqn,
+            })
+          : undefined;
+      claimedBucketId = committed.bucketId;
+      const groupIds = yield* recoveryGroupIds({
+        projectId,
+        config: committed.config,
+        serviceId: service.id,
+        bucketId: committed.bucketId,
+        groupName: RECOVERY_GROUP_NAME,
+        ...(projectBucketRows !== undefined ? { knownBuckets: projectBucketRows } : {}),
+      });
+      if (groupIds.length > 0) {
+        yield* ownership.claimCluster(
+          { environmentId, fqn: input.fqn },
+          { members: Effect.succeed([]), groupIds },
+          input.reconcile,
+        );
+        claimedGroupIds = groupIds;
+      }
       yield* requireRedeployed(environmentId, service.id, pinned);
+      if (committed.bucketId !== undefined) {
+        resolved = committed;
+      }
     }
-    const enabled = yield* resolveLiveBucketId();
-    return { ...enabled, mutated: true };
+    const enabled = resolved ?? (yield* resolveLiveBucketId());
+    return { ...enabled, mutated: true, claimedBucketId, claimedGroupIds };
   }
   if (!input.enabled && input.bucketId === undefined) {
-    return { bucketId: undefined, config: input.config, mutated: false };
+    return {
+      bucketId: undefined,
+      config: input.config,
+      mutated: false,
+      claimedBucketId: undefined,
+      claimedGroupIds: [] as ReadonlyArray<string>,
+    };
   }
   const configBefore = input.config ?? (yield* readOptionalEnvironmentConfig(environmentId));
   const resolvedBucketId = input.bucketId ?? (yield* resolveLiveBucketId(configBefore)).bucketId;
@@ -1738,6 +1827,22 @@ const syncRecovery = Effect.fn(function* (input: {
     bucketId: resolvedBucketId,
     groupName: RECOVERY_GROUP_NAME,
   });
+  const preparedBucket =
+    resolvedBucketId !== undefined && resolvedBucketId.length > 0
+      ? yield* prepareRecoveryBucketDelete({
+          projectId,
+          environmentId,
+          bucketId: resolvedBucketId,
+          force: false,
+        })
+      : undefined;
+  if (ownedGroups.length > 0) {
+    yield* ownership.beforeDeleteCluster(
+      { environmentId, fqn: input.fqn },
+      { members: [], groupIds: ownedGroups },
+      { force: undefined },
+    );
+  }
   if (input.enabled) {
     if (cluster !== undefined) {
       yield* disableClusterRecovery(target);
@@ -1785,16 +1890,36 @@ const syncRecovery = Effect.fn(function* (input: {
       environmentId,
       bucketId: resolvedBucketId,
       commitMessage: "Alchemy: delete the MySQL point-in-time recovery bucket",
+      force: false,
+      ...(preparedBucket !== undefined ? { prepared: preparedBucket } : {}),
     });
   }
-  yield* deleteUnusedRecoveryGroups(projectId, environmentId, ownedGroups);
-  return { bucketId: undefined, config: undefined, mutated: input.enabled };
+  const removed = yield* deleteUnusedRecoveryGroups(
+    projectId,
+    environmentId,
+    input.fqn,
+    ownedGroups,
+  );
+  const releasedGroupIds = [...new Set([...ownedGroups, ...removed])];
+  if (releasedGroupIds.length > 0) {
+    yield* ownership.releaseCluster(
+      { environmentId, fqn: input.fqn },
+      { members: [], groupIds: releasedGroupIds },
+    );
+  }
+  return {
+    bucketId: undefined,
+    config: undefined,
+    mutated: input.enabled,
+    claimedBucketId: undefined,
+    claimedGroupIds: [] as ReadonlyArray<string>,
+  };
 });
 
 export const MySQLProvider = () =>
   Provider.succeed(MySQL, {
     stables: ["serviceId", "projectId", "environmentId", "volumeId"],
-    nuke: { dependsOn: ["Railway.Project"] },
+    nuke: { dependsOn: ["Railway.Project", "Railway.Environment", "Railway.Group"] },
 
     diff: Effect.fn(function* ({ id, news, olds, output }) {
       const common = yield* diffDatabaseCommonProps({
@@ -1867,10 +1992,12 @@ export const MySQLProvider = () =>
         return yield* new MySQLMigrationsNeedPublic({ resourceName: name });
       }
 
+      const reconcile = { output, olds };
       const {
         service,
         instance: existingInstance,
         created,
+        releasePreviousName,
       } = yield* reconcileDatabaseCreate({
         id,
         fqn,
@@ -1879,6 +2006,7 @@ export const MySQLProvider = () =>
         environmentId,
         name,
         propsName: props.name,
+        olds,
         output,
         onTemplateMismatch: (candidate) =>
           new MySQLTemplateMismatch({ serviceId: candidate.id, resourceName: candidate.name }),
@@ -1939,6 +2067,7 @@ export const MySQLProvider = () =>
           requireSettled: false,
           onNotCreated: () => new MySQLVolumeNotCreated({ serviceId }),
         }));
+      yield* claimDatabaseVolume(environmentId, attached, fqn, reconcile);
       const regionSynced = yield* syncDatabaseVolumeMove({
         resource: "Railway.MySQL",
         projectId,
@@ -1992,6 +2121,8 @@ export const MySQLProvider = () =>
         );
         if (initialRecovery.enabled) {
           preDisabledRecovery = yield* syncRecovery({
+            fqn,
+            reconcile,
             projectId,
             environmentId,
             service,
@@ -2006,6 +2137,7 @@ export const MySQLProvider = () =>
       }
       if (wantDisableCluster && initialObserved.cluster !== undefined) {
         yield* disableCluster({
+          fqn,
           projectId,
           environmentId,
           service,
@@ -2021,6 +2153,7 @@ export const MySQLProvider = () =>
       ) {
         yield* cleanupRecordedHighAvailability({
           resourceType: "MySQL",
+          fqn,
           projectId,
           environmentId,
           recorded: output.highAvailability,
@@ -2031,6 +2164,7 @@ export const MySQLProvider = () =>
         clusterMutated = true;
       } else if (shape !== undefined && initialObserved.cluster === undefined) {
         yield* enableCluster({
+          fqn,
           projectId,
           environmentId,
           service,
@@ -2117,13 +2251,19 @@ export const MySQLProvider = () =>
         bucketId: pointInTimeRecoveryBucketId,
         config: observedConfig,
         mutated: recoveryMutated,
+        claimedBucketId: claimedRecoveryBucketId,
+        claimedGroupIds: claimedRecoveryGroupIds,
       } = preDisabledRecovery !== undefined
         ? {
             bucketId: preDisabledRecovery.bucketId,
             config: clusterConfig,
             mutated: preDisabledRecovery.mutated,
+            claimedBucketId: undefined,
+            claimedGroupIds: [] as ReadonlyArray<string>,
           }
         : yield* syncRecovery({
+            fqn,
+            reconcile,
             projectId,
             environmentId,
             service,
@@ -2133,6 +2273,53 @@ export const MySQLProvider = () =>
             desired: desiredRecovery,
             bucketId: output?.pointInTimeRecoveryBucketId,
           });
+      const clusterMemberIds = cluster === undefined ? [] : clusterMembers(cluster);
+      const liveConfigForClaims =
+        cluster !== undefined ||
+        (pointInTimeRecoveryBucketId !== undefined &&
+          claimedRecoveryBucketId !== pointInTimeRecoveryBucketId)
+          ? (observedConfig ??
+            (recoveryMutated ? yield* readOptionalEnvironmentConfig(environmentId) : clusterConfig))
+          : undefined;
+      let recoveryClaimGroupIds: ReadonlyArray<string> = [];
+      if (
+        pointInTimeRecoveryBucketId !== undefined &&
+        claimedRecoveryBucketId !== pointInTimeRecoveryBucketId
+      ) {
+        const projectBucketRows = yield* claimRecoveryBucket({
+          projectId,
+          environmentId,
+          bucketId: pointInTimeRecoveryBucketId,
+          reconcile,
+          fqn,
+        });
+        recoveryClaimGroupIds = yield* recoveryGroupIds({
+          projectId,
+          config: liveConfigForClaims,
+          serviceId,
+          bucketId: pointInTimeRecoveryBucketId,
+          groupName: RECOVERY_GROUP_NAME,
+          knownBuckets: projectBucketRows,
+        });
+      }
+      const claimedGroupSet = new Set(claimedRecoveryGroupIds);
+      const clusterGroupIds = [
+        ...new Set([
+          ...(cluster !== undefined && cluster.groupId !== undefined ? [cluster.groupId] : []),
+          ...(cluster !== undefined ? namedGroupIdsIn(liveConfigForClaims, groupName) : []),
+          ...recoveryClaimGroupIds,
+        ]),
+      ].filter((id) => !claimedGroupSet.has(id));
+      if (clusterMemberIds.length > 0 || clusterGroupIds.length > 0) {
+        yield* ownership.claimCluster(
+          { environmentId, fqn },
+          {
+            members: clusterMemberTargets(environmentId, projectId, clusterMemberIds),
+            groupIds: clusterGroupIds,
+          },
+          reconcile,
+        );
+      }
       const desiredBackups = props.backups ?? (olds?.backups !== undefined ? [] : undefined);
       const dataVolumes =
         desiredBackups !== undefined || props.volumeSizeMB !== undefined
@@ -2232,6 +2419,37 @@ export const MySQLProvider = () =>
       if (observed === undefined) {
         return yield* new MySQLNotCreated({ resourceName: name, projectId });
       }
+      if (
+        observed.pointInTimeRecovery &&
+        observed.pointInTimeRecoveryBucketId !== undefined &&
+        observed.pointInTimeRecoveryBucketId !== pointInTimeRecoveryBucketId
+      ) {
+        const projectBucketRows = yield* claimRecoveryBucket({
+          projectId,
+          environmentId,
+          bucketId: observed.pointInTimeRecoveryBucketId,
+          reconcile,
+          fqn,
+        });
+        const recoveryConfig =
+          observedConfig ??
+          (recoveryMutated ? yield* readOptionalEnvironmentConfig(environmentId) : clusterConfig);
+        const catchupGroupIds = yield* recoveryGroupIds({
+          projectId,
+          config: recoveryConfig,
+          serviceId,
+          bucketId: observed.pointInTimeRecoveryBucketId,
+          groupName: RECOVERY_GROUP_NAME,
+          knownBuckets: projectBucketRows,
+        });
+        if (catchupGroupIds.length > 0) {
+          yield* ownership.claimCluster(
+            { environmentId, fqn },
+            { members: Effect.succeed([]), groupIds: catchupGroupIds },
+            reconcile,
+          );
+        }
+      }
       const sql = yield* applySqlMigrationsAndImports({
         engine: "mysql",
         migrationsInput,
@@ -2240,17 +2458,30 @@ export const MySQLProvider = () =>
         output: previousSql,
         onMissingUri: () => new MySQLPublicUriMissing({ serviceId: observed.serviceId }),
       });
+      yield* releasePreviousName;
       return { ...observed, ...sql };
     }),
 
-    delete: Effect.fn(function* ({ id, output }) {
+    delete: Effect.fn(function* ({ id, fqn, output, force }) {
       const { serviceId, environmentId, projectId } = output;
+      const volume = yield* findDatabaseVolume({
+        environmentId,
+        projectId,
+        serviceId,
+        volumeInstanceId: output.volumeInstanceId,
+        volumeId: output.volumeId,
+      });
+      const volumeId = output.volumeId.length > 0 ? output.volumeId : (volume?.volumeId ?? "");
+      const volumeInstanceId =
+        output.volumeInstanceId.length > 0 ? output.volumeInstanceId : (volume?.id ?? "");
       const recordedMemberIds =
         output.highAvailability === undefined
           ? []
           : [output.highAvailability.proxyServiceId, ...output.highAvailability.replicaServiceIds];
       yield* deleteDatabaseLifecycle({
         id,
+        fqn,
+        force,
         resourceType: "MySQL",
         resourceName: output.name,
         projectId,
@@ -2258,10 +2489,7 @@ export const MySQLProvider = () =>
         serviceId,
         frontServiceId: output.frontServiceId,
         tcpProxyId: output.tcpProxyId,
-        rootVolume: {
-          volumeId: output.volumeId,
-          volumeInstanceId: output.volumeInstanceId,
-        },
+        rootVolume: { volumeId, volumeInstanceId, name: volume?.volume.name },
         recordedMemberIds,
         recordedVolumeIds: output.highAvailability?.volumeIds ?? [],
         recordedGroupId: output.highAvailability?.groupId,
@@ -2321,8 +2549,10 @@ export const MySQLProvider = () =>
                     resolveExtraGroupIds: unusedRecoveryGroupIds({
                       projectId,
                       environmentId,
+                      fqn,
                       groupName: RECOVERY_GROUP_NAME,
                       knownGroupIds: [],
+                      force,
                     }),
                   }
                 : {}),

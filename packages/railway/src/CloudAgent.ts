@@ -14,6 +14,7 @@ import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import * as Redacted from "effect/Redacted";
 import { waitUntilDeleted, idPending, environmentIdOf, projectIdOf } from "./GraphQL.ts";
+import * as ownership from "./internal/ownershipClaims.ts";
 import { resolveRacedCreate } from "./internal/racedCreate.ts";
 import { createRailwayName, matchesAlchemyPhysicalName, sanitizeRailwayName } from "./Metadata.ts";
 import { listInOwnedProjects } from "./Project.ts";
@@ -182,6 +183,12 @@ const CloudAgentResource = Resource<CloudAgent>("Railway.CloudAgent");
  * yield* Railway.wakeCloudAgent(cloudAgentId);
  * ```
  *
+ * ### Railway Infrastructure as Code ownership <!-- api-prose -->
+ * Alchemy claims the agent at `cloudAgent.<cloudAgentId>` under this stage's
+ * named partial, `alchemy-<stack>-<stage>-<hash>`. An existing agent with no
+ * state under another partial's claim is taken over only with `--adopt`,
+ * which also moves the claim to this stage. Destroy releases the claim.
+ *
  * ### Module-scope declarations
  * Resource-valued props accept the resource or an Effect producing it.
  *
@@ -318,7 +325,7 @@ export const wakeCloudAgent = Effect.fn(function* (
 export const CloudAgentProvider = () =>
   Provider.succeed(CloudAgent, {
     stables: ["cloudAgentId", "environmentId", "projectId", "createdAt"],
-    nuke: { dependsOn: ["Railway.Project"] },
+    nuke: { dependsOn: ["Railway.Project", "Railway.Environment"] },
 
     diff: Effect.fn(function* ({ id, news, olds, output }) {
       if (news === undefined || output === undefined) return undefined;
@@ -380,6 +387,11 @@ export const CloudAgentProvider = () =>
           output?.projectId ?? (olds !== undefined ? projectIdOf(olds.environment) : undefined),
       });
       if (output !== undefined) return attrs;
+      const judged = yield* ownership.judgeFound(
+        { kind: "cloudAgent", environmentId, name, id: found.id },
+        attrs,
+      );
+      if (judged !== undefined) return judged;
       if (previous?.cloudAgentId === found.id) return attrs;
       return olds?.name === undefined && matchesAlchemyPhysicalName(found.name)
         ? attrs
@@ -424,53 +436,75 @@ export const CloudAgentProvider = () =>
         olds === undefined || olds.name === undefined ? output?.name : undefined,
       );
       const projectId = projectIdOf(props.environment) ?? output?.projectId ?? "";
-
+      const reconcile = { output, olds };
+      const owned = {
+        kind: "cloudAgent",
+        environmentId,
+        name,
+        creator: { fqn, userGiven: props.name !== undefined },
+      } as const;
       const gateColdAgent = (found: CloudRow) =>
         resolveRacedCreate(found, {
-          name,
-          fqn,
+          target: { ...owned, id: found.id },
           generated:
             (output?.cloudAgentId === undefined || output.cloudAgentId.length === 0) &&
             props.name === undefined,
           resourceType: "Railway.CloudAgent",
           logicalId: id,
+          reconcile,
         });
 
-      let current: CloudRow | undefined;
-      if (output?.cloudAgentId !== undefined && output.cloudAgentId.length > 0) {
-        current = yield* findById(environmentId, output.cloudAgentId);
-      } else {
-        const byName = yield* findByName(environmentId, name);
-        current = byName === undefined ? undefined : yield* gateColdAgent(byName);
-      }
+      const hasRecordedId = output?.cloudAgentId !== undefined && output.cloudAgentId.length > 0;
+      const byId = hasRecordedId ? yield* findById(environmentId, output.cloudAgentId) : undefined;
+      const liveById = byId !== undefined && !isGone(byId) ? byId : undefined;
 
-      if (current === undefined || isGone(current)) {
-        const created = yield* cloudAgentCreate({
-          environmentId,
-          name,
-          ...(props.variables !== undefined ? { variables: props.variables } : {}),
-        }).pipe(
-          Effect.catchTag("RailwayValidationError", (error) =>
-            findByName(environmentId, name).pipe(
-              Effect.flatMap((found) =>
-                found !== undefined ? gateColdAgent(found) : Effect.fail(error),
+      let current: CloudRow;
+      if (liveById !== undefined) {
+        yield* ownership.beforeCreate({ ...owned, id: liveById.id }, reconcile);
+        current = liveById;
+      } else {
+        let found: CloudRow | undefined;
+        if (!hasRecordedId) {
+          const byName = yield* findByName(environmentId, name);
+          found = byName === undefined ? undefined : yield* gateColdAgent(byName);
+        }
+
+        if (found === undefined || isGone(found)) {
+          const created = yield* cloudAgentCreate({
+            environmentId,
+            name,
+            ...(props.variables !== undefined ? { variables: props.variables } : {}),
+          }).pipe(
+            Effect.catchTag("RailwayValidationError", (error) =>
+              findByName(environmentId, name).pipe(
+                Effect.flatMap((existing) =>
+                  existing !== undefined ? gateColdAgent(existing) : Effect.fail(error),
+                ),
               ),
             ),
-          ),
-        );
-        current = !isGone(created) ? created : yield* findByName(environmentId, name);
-      }
-
-      if (current === undefined || isGone(current)) {
-        return yield* new CloudAgentNotCreated({ resourceName: name, environmentId });
+          );
+          found = !isGone(created) ? created : yield* findByName(environmentId, name);
+        }
+        if (found === undefined || isGone(found)) {
+          return yield* new CloudAgentNotCreated({ resourceName: name, environmentId });
+        }
+        current = found;
+        yield* ownership.afterCreate({ ...owned, id: output?.cloudAgentId }, current.id, reconcile);
       }
 
       return toAttrs(current, { name, environmentId, projectId });
     }),
 
-    delete: Effect.fn(function* ({ output }) {
+    delete: Effect.fn(function* ({ output, force }) {
       const cloudAgentId = output.cloudAgentId;
       if (cloudAgentId.length === 0) return;
+      const owned = {
+        kind: "cloudAgent",
+        environmentId: output.environmentId,
+        name: output.name,
+        id: cloudAgentId,
+      } as const;
+      yield* ownership.beforeDelete(owned, { force });
       let present = output.environmentId.length === 0;
       if (!present) {
         const found = yield* findById(output.environmentId, cloudAgentId);
@@ -482,5 +516,6 @@ export const CloudAgentProvider = () =>
           yield* waitUntilGone(output.environmentId, cloudAgentId);
         }
       }
+      yield* ownership.afterDelete(owned, { force });
     }),
   });

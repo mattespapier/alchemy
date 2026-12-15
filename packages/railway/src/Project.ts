@@ -9,15 +9,13 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 import { RailwayEnvironment } from "./Environment.ts";
-import { deleteResendingOnGatewayError, projectEnvironments, waitUntilDeleted } from "./GraphQL.ts";
-import { RailwayClientState } from "./internal/clientState.ts";
-import { resolveAdopt } from "./internal/racedCreate.ts";
+import { deleteResendingOnGatewayError, waitUntilDeleted } from "./GraphQL.ts";
 import {
-  createRailwayName,
-  matchesAlchemyEnvironmentName,
-  matchesAlchemyPhysicalName,
-  sanitizeRailwayName,
-} from "./Metadata.ts";
+  queryWorkspaceProjectsWithEnvironments,
+  RailwayClientState,
+} from "./internal/clientState.ts";
+import * as ownership from "./internal/ownershipClaims.ts";
+import { createRailwayName, matchesAlchemyPhysicalName, sanitizeRailwayName } from "./Metadata.ts";
 import type { Providers } from "./Providers.ts";
 import { retryDeleteOnShortRateLimit, waitOutProjectCreateRateLimit } from "./transient.ts";
 
@@ -215,6 +213,12 @@ export type ProjectLookup =
  * A project created outside Alchemy under the same explicit `name` is never
  * taken over silently. A deploy with no recorded state fails with
  * `OwnedBySomeoneElse` unless you opt in with `--adopt` (or `adopt(true)`).
+ *
+ * ### Destroying a shared project <!-- api-prose -->
+ * Before deleting a Project, Alchemy checks every environment in the project
+ * for Railway IaC partial claims belonging to other stages or tools. If any
+ * foreign claim holds live objects, destroy fails with
+ * `Railway.EnvironmentInUse` before deleting the project.
  *
  * @resource
  * @product Project
@@ -448,36 +452,20 @@ const workspaceLiveProjects = Effect.fn(function* () {
     .map((project) => toAttrs(project, { workspaceId }));
 });
 
-type OwnedKind =
-  | "project"
-  | "environment"
-  | "service"
-  | "volume"
-  | "bucket"
-  | "group"
-  | "sharedVariable"
-  | "privateNetwork"
-  | "cloudAgent"
-  | "sandbox"
-  | "sandboxCheckpoint";
-
-interface OwnedObject {
-  readonly name: string;
-  readonly id?: string | undefined;
-}
-
-interface ListedEnvironment {
-  readonly id: string;
-  readonly name: string;
-  readonly projectId: string;
-  readonly isEphemeral: boolean;
-}
-
-interface ListScope {
-  readonly environmentIds: ReadonlyArray<string>;
-  readonly environments: ReadonlyArray<ListedEnvironment>;
-  readonly owns: (kind: OwnedKind, object: OwnedObject, environmentId?: string) => boolean;
-}
+/** Every live workspace project along with its first page of claim environments. */
+const workspaceLiveProjectsWithEnvironments = Effect.fn(function* () {
+  const workspaceId = yield* currentWorkspaceId();
+  const state = yield* Effect.serviceOption(RailwayClientState);
+  const projects = Option.isSome(state)
+    ? yield* state.value.readWorkspaceProjectsWithEnvironments(workspaceId)
+    : yield* queryWorkspaceProjectsWithEnvironments(workspaceId);
+  return projects
+    .filter((project) => !isGone(project))
+    .map((project) => ({
+      project: toAttrs(project, { workspaceId }),
+      environments: project.environments,
+    }));
+});
 
 /**
  * A project a child `list()` searches: the environments to read and how to
@@ -486,39 +474,9 @@ interface ListScope {
 interface ProjectScan {
   readonly project: Project["Attributes"];
   readonly environmentIds: ReadonlyArray<string>;
-  readonly environments: ReadonlyArray<ListedEnvironment>;
-  readonly owns: ListScope["owns"];
+  readonly environments: ownership.ListScope["environments"];
+  readonly owns: ownership.ListScope["owns"];
 }
-
-const ownedByName: ListScope["owns"] = (kind, object) =>
-  kind === "environment"
-    ? matchesAlchemyEnvironmentName(object.name)
-    : matchesAlchemyPhysicalName(object.name);
-
-const nameScope = Effect.fn(function* (project: Project["Attributes"]) {
-  const generated = matchesAlchemyPhysicalName(project.name);
-  const raw = yield* projectEnvironments(project.projectId, (environment) => ({
-    id: environment.id,
-    name: environment.name,
-    projectId: environment.projectId,
-    isEphemeral: environment.isEphemeral,
-    deletedAt: environment.deletedAt,
-  }));
-  const environments: ReadonlyArray<ListedEnvironment> = raw
-    .filter((environment) => environment.deletedAt == null)
-    .map((environment) => ({
-      id: environment.id,
-      name: environment.name,
-      projectId: environment.projectId || project.projectId,
-      isEphemeral: environment.isEphemeral,
-    }));
-  return {
-    environmentIds: environments.map((environment) => environment.id),
-    environments,
-    owns: (kind: OwnedKind, object: OwnedObject) =>
-      (generated || kind !== "privateNetwork") && ownedByName(kind, object),
-  };
-});
 
 const catchDeletedProject =
   <B>(projectId: string, fallback: B) =>
@@ -540,24 +498,23 @@ const catchDeletedProject =
     );
 
 /**
- * Collect a child kind from the workspace projects that may hold Alchemy's
- * resources. By default that is every project, and `owns` judges an object by
- * its own generated name, except a private network, which is kept only in a
- * project with a generated name. A project deleted mid-scan yields nothing, and
- * of rows sharing a `key` the first is kept.
+ * Collect a child kind from workspace projects whose environments hold
+ * `alchemy-*` `iacPartials` claims (or, for `"environment"`, Alchemy-named
+ * environments that hold no unowned or foreign resources). A project deleted
+ * mid-scan yields nothing, and of rows sharing a `key` the first is kept.
  */
 export const listInOwnedProjects = <A, E extends { readonly _tag: string }, R>(
-  _kind: OwnedKind,
+  kind: Exclude<ownership.OwnedKind, "project">,
   collect: (scan: ProjectScan) => Effect.Effect<ReadonlyArray<A>, E, R>,
   key?: (row: A) => string,
 ) =>
   Effect.gen(function* () {
-    const projects = yield* workspaceLiveProjects();
+    const projects = yield* workspaceLiveProjectsWithEnvironments();
     const rows = yield* Effect.forEach(
       projects,
-      (project) =>
+      ({ project, environments }) =>
         Effect.gen(function* () {
-          const scope = yield* nameScope(project);
+          const scope = yield* ownership.judgeListed(project.projectId, kind, environments);
           if (scope.environmentIds.length === 0) return [];
           return yield* collect({ project, ...scope });
         }).pipe(catchDeletedProject(project.projectId, [])),
@@ -574,7 +531,8 @@ export const listInOwnedProjects = <A, E extends { readonly _tag: string }, R>(
   });
 
 /**
- * Workspace projects whose name has the shape Alchemy generates.
+ * Workspace projects whose name has the shape Alchemy generates. A name is not
+ * proof of ownership, so `list()` checks claims as well.
  */
 export const ownedProjects = Effect.fn(function* () {
   const projects = yield* workspaceLiveProjects();
@@ -582,9 +540,24 @@ export const ownedProjects = Effect.fn(function* () {
 });
 
 /**
- * The projects `alchemy nuke` may delete: name-shaped projects.
+ * The projects `alchemy nuke` may delete: name-shaped projects whose live
+ * resources are all claimed by Alchemy stages.
  */
-export const listOwnedProjects = () => ownedProjects();
+export const listOwnedProjects = () =>
+  Effect.gen(function* () {
+    const projects = (yield* workspaceLiveProjectsWithEnvironments()).filter(({ project }) =>
+      matchesAlchemyPhysicalName(project.name),
+    );
+    const owned = yield* Effect.filter(
+      projects,
+      ({ project, environments }) =>
+        ownership
+          .alchemyClaimsEveryResource(project.projectId, environments)
+          .pipe(catchDeletedProject(project.projectId, false)),
+      { concurrency: 4 },
+    );
+    return owned.map(({ project }) => project);
+  });
 
 /**
  * Live environment ids under a project, including the stamped primary.
@@ -684,7 +657,7 @@ export const ProjectProvider = () =>
         output?.projectId === undefined &&
         current !== undefined &&
         props.name !== undefined &&
-        !(yield* resolveAdopt(fqn))
+        !(yield* ownership.resolveAdopt(fqn))
       ) {
         return yield* new OwnedBySomeoneElse({
           message:
@@ -711,7 +684,7 @@ export const ProjectProvider = () =>
           output?.projectId === undefined ? yield* firstByName(workspaceId, name) : undefined;
         if (first !== undefined && first.id !== created.id) {
           yield* deleteProjectById(created.id);
-          if (props.name !== undefined && !(yield* resolveAdopt(fqn))) {
+          if (props.name !== undefined && !(yield* ownership.resolveAdopt(fqn))) {
             return yield* new OwnedBySomeoneElse({
               message:
                 `Cannot create Railway project '${name}': another deploy created one under ` +
@@ -753,9 +726,19 @@ export const ProjectProvider = () =>
       );
     }),
 
-    delete: Effect.fn(function* ({ output }) {
+    delete: Effect.fn(function* ({ output, force }) {
       const projectId = output.projectId;
       if (projectId.length === 0) return;
+      yield* ownership.beforeDelete(
+        {
+          kind: "project",
+          environmentId: output.environmentId,
+          name: output.name,
+          id: projectId,
+          projectId,
+        },
+        { force },
+      );
       yield* deleteProjectById(projectId);
     }),
   });

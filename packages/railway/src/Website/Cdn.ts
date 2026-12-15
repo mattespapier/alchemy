@@ -17,7 +17,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Schedule from "effect/Schedule";
 import { idPending, placementChanged, environmentIdOf, idOf } from "../GraphQL.ts";
-import { resolveAdopt } from "../internal/racedCreate.ts";
+import * as ownership from "../internal/ownershipClaims.ts";
 import { writeEdgeSetting } from "../internal/serviceEdge.ts";
 import type { Providers } from "../Providers.ts";
 
@@ -106,10 +106,11 @@ const CdnResource = Resource<Cdn>("Railway.Website.Cdn");
  * the new one.
  * :::
  *
- * :::caution[Existing CDN configuration requires `--adopt`]
- * If CDN caching is already enabled on the Service outside Alchemy state,
- * greenfield deploys fail with `OwnedBySomeoneElse` unless you pass `--adopt`
- * or wrap the resource in `adopt(true)`.
+ * :::caution[Existing CDN configuration and foreign-owned Services require `--adopt`]
+ * If CDN caching is already enabled on the Service outside Alchemy state, or
+ * the target Service is owned by a foreign Railway IaC partial, deploys fail
+ * with `OwnedBySomeoneElse` unless you pass `--adopt` or wrap the resource in
+ * `adopt(true)`.
  * :::
  *
  * ### Enabling the CDN
@@ -355,9 +356,13 @@ export const CdnProvider = () =>
           message: "Railway.Website.Cdn requires a Service and environment.",
         });
       }
+      const adopt = yield* ownership.resolveAdopt(fqn);
+      yield* ownership.beforeWriteToService(
+        { environmentId, serviceId, resourceType: "Railway.Website.Cdn" },
+        { adopt },
+      );
       const config = { caching: cachingInput(news) };
       let current = yield* getReadyConfig(serviceId, environmentId);
-      const adopt = yield* resolveAdopt(fqn);
       if (output === undefined && cachingOn(current) && !adopt) {
         return yield* new OwnedBySomeoneElse({
           message:
@@ -425,8 +430,16 @@ export const CdnProvider = () =>
       );
     }),
 
-    delete: Effect.fn(function* ({ output }) {
+    delete: Effect.fn(function* ({ output, force }) {
       if (output === undefined) return;
+      yield* ownership.beforeWriteToService(
+        {
+          environmentId: output.environmentId,
+          serviceId: output.serviceId,
+          resourceType: "Railway.Website.Cdn",
+        },
+        { adopt: true, force },
+      );
       yield* disableIfCaching(output.serviceId, output.environmentId);
     }),
   });

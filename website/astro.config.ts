@@ -1283,6 +1283,7 @@ export default defineConfig({
               items: [
                 { label: "Workspaces and tokens", link: "/railway/workspaces-and-tokens" },
                 { label: "Variables", link: "/railway/data/variables" },
+                { label: "Migrate from Railway IaC", link: "/railway/migrate-from-railway-iac" },
               ],
             },
             {

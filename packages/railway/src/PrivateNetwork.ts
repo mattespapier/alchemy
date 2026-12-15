@@ -27,7 +27,8 @@ import {
   projectIdOf,
 } from "./GraphQL.ts";
 import { decodeServiceConfigSlice } from "./internal/environmentPatch.ts";
-import { refuseRacedCreate, resolveAdopt } from "./internal/racedCreate.ts";
+import * as ownership from "./internal/ownershipClaims.ts";
+import { refuseRacedCreate } from "./internal/racedCreate.ts";
 import { listLiveProjectServices } from "./internal/serviceQueries.ts";
 import { sanitizeRailwayName } from "./Metadata.ts";
 import { isRailwayHost } from "./MountVolume.ts";
@@ -307,6 +308,16 @@ const PrivateNetworkResource = Resource<PrivateNetwork>("Railway.PrivateNetwork"
  * });
  * ```
  *
+ * ### Railway Infrastructure as Code ownership <!-- api-prose -->
+ * Alchemy claims the network at `privateNetwork.<name>` (`privateNetwork.railway`)
+ * under this stage's named partial, `alchemy-<stack>-<stage>-<hash>`, so one
+ * stage manages an environment's networking setting. An address another
+ * partial claims fails with `Railway.OwnershipConflict` on tracked or
+ * unobserved writes; an existing network with no state under a foreign partial
+ * fails with `OwnedBySomeoneElse` unless taken over with `--adopt` (or
+ * `adopt(true)`), which moves the claim to this stage. Destroy releases the
+ * claim. `alchemy nuke` never lists the platform network.
+ *
  * ### Module-scope declarations
  * Resource-valued props accept the resource or an Effect producing it.
  *
@@ -475,7 +486,7 @@ export const PrivateNetworkProvider = () =>
       }
       const found = yield* observeNetwork({ environmentId, publicId: output?.publicId, name });
       if (found === undefined) return undefined;
-      return {
+      const attrs = {
         ...toNetworkAttrs(found, {
           name,
           projectId: output?.projectId ?? projectIdOf(olds?.environment),
@@ -486,6 +497,16 @@ export const PrivateNetworkProvider = () =>
             ? previous.previousPrivateNetworkDisabled
             : undefined),
       };
+      if (output !== undefined) return attrs;
+      const judged = yield* ownership.judgeFound(
+        { kind: "privateNetwork", environmentId, name: attrs.name },
+        attrs,
+      );
+      if (judged !== undefined) return judged;
+      if (previous?.publicId === found.publicId && previous.environmentId === environmentId) {
+        return undefined;
+      }
+      return attrs;
     }),
 
     // Every environment has the platform network, and nuke must never be handed it.
@@ -509,7 +530,7 @@ export const PrivateNetworkProvider = () =>
         (row) => row.publicId,
       ),
 
-    reconcile: Effect.fn(function* ({ news, output }) {
+    reconcile: Effect.fn(function* ({ fqn, news, olds, output }) {
       const props = news;
       const environmentId = environmentIdOf(props.environment) ?? output?.environmentId;
       const projectId = projectIdOf(props.environment) ?? output?.projectId;
@@ -520,7 +541,10 @@ export const PrivateNetworkProvider = () =>
         });
       }
       const name = yield* resolveNetworkName(props.name ?? output?.name);
-      const current = yield* ensureNetwork(environmentId);
+      const owned = { kind: "privateNetwork", environmentId, name, creator: { fqn } } as const;
+      const current = yield* ownership.withCreateClaim(owned, { output, olds })(
+        ensureNetwork(environmentId),
+      );
       return {
         ...toNetworkAttrs(current.network, { name, projectId }),
         previousPrivateNetworkDisabled:
@@ -528,10 +552,16 @@ export const PrivateNetworkProvider = () =>
       };
     }),
 
-    delete: Effect.fn(function* ({ output }) {
+    delete: Effect.fn(function* ({ output, force }) {
+      const owned = {
+        kind: "privateNetwork",
+        environmentId: output.environmentId,
+        name: output.name,
+      } as const;
+      yield* ownership.beforeDelete(owned, { force });
       // Legacy named-network state has no environment setting to restore.
       if (output.previousPrivateNetworkDisabled !== true) {
-        return;
+        return yield* ownership.afterDelete(owned, { force });
       }
       yield* withEnvironmentConfigLock(
         output.environmentId,
@@ -560,6 +590,7 @@ export const PrivateNetworkProvider = () =>
           );
         }),
       ).pipe(Effect.catchTag("RailwayNotFound", () => Effect.void));
+      yield* ownership.afterDelete(owned, { force });
     }),
   });
 
@@ -713,10 +744,11 @@ const PrivateNetworkEndpointResource = Resource<PrivateNetworkEndpoint>(
  * platform-managed endpoint is deleted.
  * :::
  *
- * :::caution[Existing DNS overrides require `--adopt`]
+ * :::caution[Existing DNS overrides and foreign-owned Services require `--adopt`]
  * If the Service already has a custom private DNS prefix outside Alchemy state,
- * greenfield deploys fail with `OwnedBySomeoneElse` unless you pass `--adopt`
- * or wrap the resource in `adopt(true)`.
+ * or another partial owns the target Service, deploys fail with
+ * `OwnedBySomeoneElse` unless you pass `--adopt` or wrap the resource in
+ * `adopt(true)`.
  * :::
  *
  * @resource
@@ -987,6 +1019,12 @@ export const PrivateNetworkEndpointProvider = () =>
         });
       }
 
+      const adopt = yield* ownership.resolveAdopt(fqn);
+      yield* ownership.beforeWriteToService(
+        { environmentId, serviceId, resourceType: "Railway.PrivateNetworkEndpoint" },
+        { adopt },
+      );
+
       const serviceName = yield* resolveServiceName(serviceId, serviceNameOf(props.service));
       const desiredOverride = props.name === undefined ? null : sanitizeRailwayName(props.name);
       const desiredPrefix = desiredOverride ?? sanitizeRailwayName(serviceName);
@@ -999,7 +1037,6 @@ export const PrivateNetworkEndpointProvider = () =>
         });
       }
 
-      const adopt = olds === undefined ? yield* resolveAdopt(fqn) : false;
       const previousDnsPrefix = yield* withEnvironmentConfigLock(
         environmentId,
         Effect.gen(function* () {
@@ -1075,7 +1112,15 @@ export const PrivateNetworkEndpointProvider = () =>
       };
     }),
 
-    delete: Effect.fn(function* ({ olds, output }) {
+    delete: Effect.fn(function* ({ olds, output, force }) {
+      yield* ownership.beforeWriteToService(
+        {
+          environmentId: output.environmentId,
+          serviceId: output.serviceId,
+          resourceType: "Railway.PrivateNetworkEndpoint",
+        },
+        { adopt: true, force },
+      );
       const managedPrefix = olds.name === undefined ? null : sanitizeRailwayName(olds.name);
       if (output.previousDnsPrefix === undefined) {
         const configured = yield* waitForPatches(output.environmentId).pipe(

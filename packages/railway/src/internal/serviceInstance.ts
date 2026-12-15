@@ -204,6 +204,8 @@ export const syncMounts = Effect.fn(function* (input: {
   projectId: string;
   serviceId: string;
   mounts: MountSpec[];
+  resourceType: "Railway.Service" | "Railway.Function";
+  adopt: boolean;
 }) {
   let attachedAny = false;
   for (const mount of input.mounts) {
@@ -214,6 +216,8 @@ export const syncMounts = Effect.fn(function* (input: {
       serviceId: input.serviceId,
       volumeId: mount.volumeId,
       mountPath: mount.path,
+      resourceType: input.resourceType,
+      adopt: input.adopt,
     });
     if (!attached) continue;
     attachedAny = true;

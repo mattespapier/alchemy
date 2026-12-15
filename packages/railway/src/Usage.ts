@@ -17,7 +17,7 @@ import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import { RailwayEnvironment, resolveWorkspace } from "./Environment.ts";
 import { waitUntilDeleted } from "./GraphQL.ts";
-import { resolveAdopt } from "./internal/racedCreate.ts";
+import { resolveAdopt } from "./internal/ownershipClaims.ts";
 import type { Providers } from "./Providers.ts";
 
 const usageFields = <E>(row: Query<AggregatedUsage, E>) => ({

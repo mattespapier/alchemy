@@ -16,6 +16,7 @@ import {
 import { withEnvironmentConfigLock } from "../transient.ts";
 import { namedGroupIdsIn, readOptionalEnvironmentConfig } from "./databaseService.ts";
 import { parseEnvironmentConfig } from "./environmentPatch.ts";
+import * as ownership from "./ownershipClaims.ts";
 
 const RECOVERY_BUCKET_REF =
   /\$\{\{\s*([^.{}\r\n]+?)\.(?:BUCKET|ACCESS_KEY_ID|SECRET_ACCESS_KEY|ENDPOINT|REGION)\s*\}\}/;
@@ -144,20 +145,63 @@ export const resolveRecoveryBucketId = <E = never, R = never>(input: {
   });
 
 /**
- * Deletes a point-in-time recovery archive bucket from the environment config
- * and waits until Railway reports it gone. Set `skipPresentCheck: true` when
- * rolling back a staged-only `isCreated: true` bucket confirmed in
- * `projectBuckets` that does not yet appear in committed `environment.config`.
+ * Claims a point-in-time recovery archive bucket under this stage's IaC partial
+ * (`bucket.<name>` and `bucketId.<id>`) so `Bucket.list` includes it and forced
+ * deletion passes `assertAlchemyClaimed`.
  */
-export const deleteRecoveryBucket = Effect.fn(function* (input: {
+export const claimRecoveryBucket = Effect.fn(function* (input: {
   readonly projectId: string;
   readonly environmentId: string;
   readonly bucketId: string;
-  readonly commitMessage: string;
-  readonly skipPresentCheck?: boolean;
+  readonly reconcile: ownership.ReconcileState;
+  readonly fqn?: string;
 }) {
   const { projectId, environmentId, bucketId } = input;
-  if (bucketId.length === 0 || environmentId.length === 0) return;
+  if (bucketId.length === 0 || environmentId.length === 0 || projectId.length === 0) {
+    return [] as ReadonlyArray<{
+      readonly id: string;
+      readonly name: string;
+      readonly groupId: string | null;
+    }>;
+  }
+  const buckets = yield* projectBuckets(projectId, (bucket) => ({
+    id: bucket.id,
+    name: bucket.name,
+    groupId: bucket.groupId,
+  })).pipe(Effect.catchTag("RailwayNotFound", () => Effect.succeed([])));
+  const found = buckets.find((bucket) => bucket.id === bucketId);
+  if (found === undefined || found.name.length === 0) return buckets;
+  yield* ownership.beforeCreate(
+    {
+      kind: "bucket",
+      environmentId,
+      name: found.name,
+      id: bucketId,
+      ...(input.fqn !== undefined ? { creator: { fqn: input.fqn } } : {}),
+    },
+    input.reconcile,
+  );
+  return buckets;
+});
+
+export const prepareRecoveryBucketDelete = Effect.fn(function* (input: {
+  readonly projectId: string;
+  readonly environmentId: string;
+  readonly bucketId: string;
+  readonly force: boolean | undefined;
+  readonly skipPresentCheck?: boolean;
+  readonly knownBuckets?: ReadonlyArray<{ readonly id: string; readonly name: string }>;
+}) {
+  const { projectId, environmentId, bucketId, force } = input;
+  const buckets =
+    input.knownBuckets ??
+    (projectId.length > 0
+      ? yield* projectBuckets(projectId, (bucket) => ({
+          id: bucket.id,
+          name: bucket.name,
+        })).pipe(Effect.catchTag("RailwayNotFound", () => Effect.succeed([])))
+      : []);
+  const found = buckets.find((bucket) => bucket.id === bucketId);
 
   const isBucketGone = () =>
     input.skipPresentCheck === true && projectId.length > 0
@@ -174,7 +218,61 @@ export const deleteRecoveryBucket = Effect.fn(function* (input: {
           Effect.catchTag("RailwayNotFound", () => Effect.succeed(true)),
         );
 
-  if (input.skipPresentCheck !== true && (yield* isBucketGone())) return;
+  const owned = {
+    kind: "bucket",
+    environmentId,
+    name: found?.name ?? "",
+    id: bucketId,
+  } as const;
+
+  if (input.skipPresentCheck !== true && (yield* isBucketGone())) {
+    return { owned, isBucketGone, alreadyGone: true } as const;
+  }
+
+  yield* ownership.beforeDelete(owned, {
+    force,
+    isGone: isBucketGone(),
+    ...(input.skipPresentCheck === true ? { requireClaim: false } : {}),
+  });
+  return { owned, isBucketGone, alreadyGone: false } as const;
+});
+
+type PreparedRecoveryBucketDelete = Effect.Success<ReturnType<typeof prepareRecoveryBucketDelete>>;
+
+/**
+ * Deletes a point-in-time recovery archive bucket after checking
+ * `ownership.beforeDelete` so a foreign-claimed bucket is never deleted without
+ * authorization. Set `skipPresentCheck: true` when rolling back a staged-only
+ * `isCreated: true` bucket confirmed in `projectBuckets` that does not yet
+ * appear in committed `environment.config`.
+ */
+export const deleteRecoveryBucket = Effect.fn(function* (input: {
+  readonly projectId: string;
+  readonly environmentId: string;
+  readonly bucketId: string;
+  readonly commitMessage: string;
+  readonly force: boolean;
+  readonly skipPresentCheck?: boolean;
+  readonly prepared?: PreparedRecoveryBucketDelete;
+  readonly knownBuckets?: ReadonlyArray<{ readonly id: string; readonly name: string }>;
+}) {
+  const { projectId, environmentId, bucketId, force } = input;
+  if (bucketId.length === 0 || environmentId.length === 0) return;
+  const { owned, isBucketGone, alreadyGone } =
+    input.prepared ??
+    (yield* prepareRecoveryBucketDelete({
+      projectId,
+      environmentId,
+      bucketId,
+      force,
+      skipPresentCheck: input.skipPresentCheck,
+      knownBuckets: input.knownBuckets,
+    }));
+
+  if (alreadyGone) {
+    yield* ownership.afterDelete(owned, { force });
+    return;
+  }
 
   yield* withEnvironmentConfigLock(
     environmentId,
@@ -187,6 +285,7 @@ export const deleteRecoveryBucket = Effect.fn(function* (input: {
   ).pipe(Effect.catchTag("RailwayNotFound", () => Effect.void));
 
   yield* waitUntilDeleted("Bucket", bucketId, isBucketGone());
+  yield* ownership.afterDelete(owned, { force });
 });
 
 export const enableClusterRecovery = Query.fn(
@@ -260,6 +359,7 @@ export const recoveryGroupIds = Effect.fn(function* (input: {
   readonly serviceId: string;
   readonly bucketId: string | undefined;
   readonly groupName: string;
+  readonly knownBuckets?: ReadonlyArray<{ readonly id: string; readonly groupId: string | null }>;
 }) {
   const liveGroups = namedGroupIdsIn(input.config, input.groupName);
   if (liveGroups.length === 0) return [] as ReadonlyArray<string>;
@@ -267,7 +367,7 @@ export const recoveryGroupIds = Effect.fn(function* (input: {
   const serviceGroup = input.config?.services?.[input.serviceId]?.groupId ?? undefined;
   if (serviceGroup !== undefined) candidates.add(serviceGroup);
   if (input.bucketId !== undefined) {
-    const buckets = yield* readProjectBucketGroups(input.projectId);
+    const buckets = input.knownBuckets ?? (yield* readProjectBucketGroups(input.projectId));
     const bucketGroup =
       buckets.find((bucket) => bucket.id === input.bucketId)?.groupId ?? undefined;
     if (bucketGroup !== undefined) candidates.add(bucketGroup);
@@ -277,13 +377,16 @@ export const recoveryGroupIds = Effect.fn(function* (input: {
 
 /**
  * Finds live PITR groups named `groupName` that are either in `knownGroupIds`
- * or no longer occupied by any live service or live bucket.
+ * or no longer occupied by any live service or live bucket (filtering out
+ * foreign-owned unoccupied groups via ownership claims).
  */
 export const unusedRecoveryGroupIds = Effect.fn(function* (input: {
   readonly projectId: string;
   readonly environmentId: string;
+  readonly fqn: string;
   readonly groupName: string;
   readonly knownGroupIds: ReadonlyArray<string>;
+  readonly force?: boolean | undefined;
 }) {
   const config = yield* readOptionalEnvironmentConfig(input.environmentId);
   const liveGroups = namedGroupIdsIn(config, input.groupName);
@@ -300,5 +403,14 @@ export const unusedRecoveryGroupIds = Effect.fn(function* (input: {
   for (const bucket of projectBucketRows) {
     if (liveBuckets.has(bucket.id) && bucket.groupId != null) occupied.add(bucket.groupId);
   }
-  return liveGroups.filter((id) => input.knownGroupIds.includes(id) || !occupied.has(id));
+  const owned = liveGroups.filter((id) => input.knownGroupIds.includes(id));
+  const unoccupied = liveGroups.filter(
+    (id) => !input.knownGroupIds.includes(id) && !occupied.has(id),
+  );
+  const deletableUnoccupied = yield* ownership.filterDeletableClusterGroups(
+    { environmentId: input.environmentId, fqn: input.fqn },
+    unoccupied,
+    { force: input.force, groupName: input.groupName },
+  );
+  return [...owned, ...deletableUnoccupied];
 });

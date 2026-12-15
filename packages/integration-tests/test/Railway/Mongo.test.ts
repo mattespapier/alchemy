@@ -124,6 +124,13 @@ const readEnvironmentConfig = Query.fn((id: string) => ({
   config: RailwayApi.environment({ id }).config,
 }));
 
+const readIacPartials = Query.fn((id: string) => ({
+  iacPartials: RailwayApi.environment({ id }).iacPartials,
+}));
+
+const owners = (environmentId: string) =>
+  readIacPartials(environmentId).pipe(Effect.map((environment) => environment.iacPartials ?? {}));
+
 const listVolumes = (environmentId: string, projectId: string) =>
   environmentVolumes(environmentId, projectId, (volume) => ({
     id: volume.id,
@@ -491,7 +498,24 @@ inPartition.skipIf(!!process.env.FAST)(
         ),
       }).toEqual({ rootListed: true, membersListed: [] });
 
+      const clusterIds = [db.serviceId, ...cluster.proxies, ...cluster.replicas];
+      const serviceNames = yield* Effect.forEach(clusterIds, (id) =>
+        readService(id).pipe(Effect.map((service) => service.name)),
+      );
       const allVolumes = yield* listVolumes(db.environmentId, db.projectId);
+      const clusterVolumeNames = allVolumes
+        .filter((row) => row.serviceId != null && clusterIds.includes(row.serviceId))
+        .map((row) => row.name);
+      const claims = yield* owners(db.environmentId);
+      const stageClaim = claims[`service.${db.name}`];
+      expect(stageClaim).toMatch(/^alchemy-/);
+      expect(
+        [
+          ...serviceNames.map((name) => `service.${name}`),
+          ...clusterVolumeNames.map((name) => `volume.${name}`),
+          `groupId.${haGroupId}`,
+        ].filter((address) => claims[address] !== stageClaim),
+      ).toEqual([]);
 
       const keepHaPlan = yield* stack.plan(program({ withDb: true, highAvailability: true }));
       expect(keepHaPlan.resources.HaLifecycle?.action).toEqual("noop");

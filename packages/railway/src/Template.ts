@@ -37,7 +37,9 @@ import {
   projectIdOf,
 } from "./GraphQL.ts";
 import { deleteVolumeInEnvironment } from "./internal/environmentVolume.ts";
-import { createRailwayName, matchesAlchemyPhysicalName } from "./Metadata.ts";
+import * as ownership from "./internal/ownershipClaims.ts";
+import { serviceInstanceGone } from "./internal/serviceQueries.ts";
+import { createRailwayName } from "./Metadata.ts";
 import {
   listInOwnedProjects,
   createProject,
@@ -156,10 +158,20 @@ export type Template = Resource<
     /** Service ids created from the template. */
     serviceIds: string[];
     /**
+     * Service names keyed by service id at the last deploy or read, so destroy
+     * can still release their ownership claims if a service was deleted out of band.
+     */
+    serviceNames?: Record<string, string>;
+    /**
      * Volume ids mounted on the template's services at the last deploy or read.
      * Delete removes them even after their service is gone.
      */
     volumeIds: string[];
+    /**
+     * Volume names keyed by volume id at the last deploy or read, so destroy
+     * can still release their ownership claims if a volume was deleted out of band.
+     */
+    volumeNames?: Record<string, string>;
     /**
      * True when Alchemy created the Project because `project` was
      * omitted. Delete then removes that Project.
@@ -303,6 +315,16 @@ const TemplateResource = Resource<Template>("Railway.Template");
  * `Railway.DeleteNeedsAdmin` and the Template stays in state. Destroy again
  * with an Admin token.
  *
+ * ### Railway Infrastructure as Code ownership <!-- api-prose -->
+ * Alchemy claims each deployed service (`service.<name>`, `database.<name>`,
+ * `serviceId.<id>`) and mounted volume (`volume.<name>`, `volumeId.<id>`)
+ * under this stage's named partial, `alchemy-<stack>-<stage>-<hash>`, so
+ * `railway config apply` leaves them alone. An address another partial claims
+ * fails with `Railway.OwnershipConflict`. Claims show in
+ * `railway config partials list`. Destroy checks ownership and releases each
+ * claim. Releasing needs environment `ADMIN`: without it the claim stays, and
+ * destroy logs the `railway config partials release` command an admin can run.
+ *
  * @resource
  * @product Project
  */
@@ -399,7 +421,9 @@ const toAttrs = (input: {
   environmentId: string;
   workspaceId: string;
   serviceIds: string[];
+  serviceNames: Record<string, string>;
   volumeIds: string[];
+  volumeNames: Record<string, string>;
   workflowId: string | undefined;
   ownsProject: boolean;
 }): Template["Attributes"] => ({
@@ -411,7 +435,9 @@ const toAttrs = (input: {
   workspaceId: input.workspaceId || projectWorkspaceId(input.project) || "",
   workflowId: input.workflowId,
   serviceIds: input.serviceIds,
+  serviceNames: input.serviceNames,
   volumeIds: [...input.volumeIds].sort(),
+  volumeNames: input.volumeNames,
   ownsProject: input.ownsProject,
   url: `https://railway.com/project/${input.project.id}`,
 });
@@ -640,6 +666,37 @@ const servicesIn = (projectId: string, environmentId: string, ids: readonly stri
     return yield* hydrateServices(ids.filter((id) => live.has(id)));
   });
 
+const readEnvironmentVolumeRows = (projectId: string, environmentId: string) =>
+  projectId.length === 0 || environmentId.length === 0
+    ? Effect.succeed([])
+    : environmentVolumes(environmentId, projectId, (instance) => ({
+        id: instance.id,
+        volumeId: instance.volumeId,
+        serviceId: instance.serviceId,
+        name: instance.volume.name,
+        deletedAt: instance.deletedAt,
+        state: instance.state,
+      })).pipe(Effect.catchTag("RailwayNotFound", () => Effect.succeed([])));
+
+const isLiveVolumeRow = (row: {
+  readonly deletedAt: string | null;
+  readonly state: string | null;
+}) => row.deletedAt == null && row.state !== "DELETED" && row.state !== "DELETING";
+
+const isLiveTemplateVolume = (
+  row: {
+    readonly volumeId: string;
+    readonly serviceId: string | null;
+    readonly deletedAt: string | null;
+    readonly state: string | null;
+  },
+  serviceIds: readonly string[],
+  volumeIds: readonly string[],
+) =>
+  isLiveVolumeRow(row) &&
+  (volumeIds.includes(row.volumeId) ||
+    (row.serviceId != null && serviceIds.includes(row.serviceId)));
+
 // Railway keeps a template database's volume, detached, when its service is
 // deleted, so stored volume ids are kept as well.
 const templateVolumes = Effect.fn(function* (input: {
@@ -655,22 +712,8 @@ const templateVolumes = Effect.fn(function* (input: {
   ) {
     return [];
   }
-  const rows = yield* environmentVolumes(input.environmentId, input.projectId, (instance) => ({
-    id: instance.id,
-    volumeId: instance.volumeId,
-    serviceId: instance.serviceId,
-    name: instance.volume.name,
-    deletedAt: instance.deletedAt,
-    state: instance.state,
-  })).pipe(Effect.catchTag("RailwayNotFound", () => Effect.succeed([])));
-  return rows.filter(
-    (row) =>
-      row.deletedAt == null &&
-      row.state !== "DELETED" &&
-      row.state !== "DELETING" &&
-      (input.volumeIds.includes(row.volumeId) ||
-        (row.serviceId != null && input.serviceIds.includes(row.serviceId))),
-  );
+  const rows = yield* readEnvironmentVolumeRows(input.projectId, input.environmentId);
+  return rows.filter((row) => isLiveTemplateVolume(row, input.serviceIds, input.volumeIds));
 });
 
 // When Railway stamps the new services with the template, only stamped ones
@@ -811,7 +854,7 @@ export const TemplateProvider = () =>
       const resolveTemplate = (ref: string) => Cache.get(templateCache, ref);
       return {
         stables: ["templateId", "code", "projectId", "workspaceId"],
-        nuke: { dependsOn: ["Railway.Project"] },
+        nuke: { dependsOn: ["Railway.Project", "Railway.Environment", "Railway.Group"] },
 
         diff: Effect.fn(function* ({ news, olds, output }) {
           if (news === undefined || output === undefined) return undefined;
@@ -916,7 +959,11 @@ export const TemplateProvider = () =>
             environmentId,
             workspaceId: output?.workspaceId ?? projectWorkspaceId(project),
             serviceIds,
+            serviceNames: Object.fromEntries(services.map((service) => [service.id, service.name])),
             volumeIds: volumes.map((volume) => volume.volumeId),
+            volumeNames: Object.fromEntries(
+              volumes.map((volume) => [volume.volumeId, volume.name]),
+            ),
             workflowId: output?.workflowId,
             ownsProject,
           });
@@ -973,9 +1020,7 @@ export const TemplateProvider = () =>
                       environmentId,
                       services: templateServices.filter(
                         (service) =>
-                          liveIds.has(service.id) &&
-                          (owns("service", service, environmentId) ||
-                            matchesAlchemyPhysicalName(project.name)),
+                          liveIds.has(service.id) && owns("service", service, environmentId),
                       ),
                     };
                   })
@@ -1013,7 +1058,11 @@ export const TemplateProvider = () =>
                           environmentId,
                           workspaceId: project.workspaceId,
                           serviceIds: members.map((service) => service.id),
+                          serviceNames: Object.fromEntries(
+                            members.map((service) => [service.id, service.name]),
+                          ),
                           volumeIds: [],
+                          volumeNames: {},
                           workflowId: undefined,
                           ownsProject: false,
                         });
@@ -1026,7 +1075,7 @@ export const TemplateProvider = () =>
           );
         },
 
-        reconcile: Effect.fn(function* ({ id, news, output }) {
+        reconcile: Effect.fn(function* ({ id, fqn, news, olds, output }) {
           const props = news ?? ({} as TemplateProps);
           const templateRef =
             (props.templateId === output?.templateId ? output?.code : undefined) ??
@@ -1127,6 +1176,9 @@ export const TemplateProvider = () =>
               return yield* new TemplateConfigRequired({ templateId: marketplace.id });
             }
             const serializedConfig = ownsProject ? config : withServiceNames(config, names);
+            // Hold the environment's write lock until Railway's workflow ends: a claim another
+            // resource applies mid-deploy is accepted against the config from before the
+            // template landed, and drops the new services from the environment.
             services = [
               ...(yield* withEnvironmentConfigLock(
                 environmentId,
@@ -1188,7 +1240,6 @@ export const TemplateProvider = () =>
               )),
             ];
           }
-
           const serviceIds = services.map((service) => service.id);
           const volumes = yield* templateVolumes({
             projectId,
@@ -1196,6 +1247,25 @@ export const TemplateProvider = () =>
             serviceIds,
             volumeIds: stored !== undefined ? (output?.volumeIds ?? []) : [],
           });
+          yield* ownership.claimTargets(
+            environmentId,
+            [
+              ...services.map((service) => ({
+                kind: "service" as const,
+                environmentId,
+                name: service.name,
+                id: service.id,
+              })),
+              ...volumes.map((volume) => ({
+                kind: "volume" as const,
+                environmentId,
+                name: volume.name,
+                id: volume.volumeId,
+              })),
+            ],
+            { output, olds },
+            fqn,
+          );
 
           return toAttrs({
             template: marketplace,
@@ -1203,16 +1273,30 @@ export const TemplateProvider = () =>
             environmentId,
             workspaceId,
             serviceIds,
+            serviceNames: Object.fromEntries(services.map((service) => [service.id, service.name])),
             volumeIds: volumes.map((volume) => volume.volumeId),
+            volumeNames: Object.fromEntries(
+              volumes.map((volume) => [volume.volumeId, volume.name]),
+            ),
             workflowId,
             ownsProject,
           });
         }),
 
-        delete: Effect.fn(function* ({ output }) {
+        delete: Effect.fn(function* ({ output, force }) {
           if (output.ownsProject) {
             const projectId = output.projectId;
             if (projectId.length === 0) return;
+            yield* ownership.beforeDelete(
+              {
+                kind: "project",
+                environmentId: output.environmentId,
+                name: "",
+                id: projectId,
+                projectId,
+              },
+              { force },
+            );
             const gone = getProject(projectId).pipe(Effect.map((project) => project === undefined));
             yield* deleteResendingOnGatewayError(
               projectDelete(projectId).pipe(Effect.catchTag("RailwayNotFound", () => Effect.void)),
@@ -1222,33 +1306,148 @@ export const TemplateProvider = () =>
             return;
           }
           const serviceIds = output.serviceIds ?? [];
-          const volumes = yield* templateVolumes({
-            projectId: output.projectId,
-            environmentId: output.environmentId,
-            serviceIds,
-            volumeIds: output.volumeIds ?? [],
+          const storedVolumeIds = output.volumeIds ?? [];
+          const volumeRows = yield* readEnvironmentVolumeRows(
+            output.projectId,
+            output.environmentId,
+          );
+          const volumes = volumeRows.filter((row) =>
+            isLiveTemplateVolume(row, serviceIds, storedVolumeIds),
+          );
+          const volumeNamesById = new Map(volumeRows.map((row) => [row.volumeId, row.name]));
+          const services = yield* Effect.forEach(
+            serviceIds.filter((serviceId) => serviceId.length > 0),
+            (serviceId) =>
+              readService(serviceId).pipe(
+                Effect.catchTag("RailwayNotFound", () => Effect.undefined),
+                Effect.map((service) => {
+                  const live = service !== undefined && !isGoneService(service);
+                  return {
+                    serviceId,
+                    observedName: service?.name,
+                    owned: live
+                      ? ({
+                          kind: "service",
+                          environmentId: output.environmentId,
+                          name: service.name,
+                          id: serviceId,
+                        } as const)
+                      : undefined,
+                  };
+                }),
+              ),
+            { concurrency: 4 },
+          );
+          const ownedVolumes = volumes.map((volume) => ({
+            volume,
+            owned: {
+              kind: "volume",
+              environmentId: output.environmentId,
+              name: volume.name,
+              id: volume.volumeId,
+            } as const,
+          }));
+          const deleteTargets = [
+            ...services.flatMap(({ owned }) => (owned !== undefined ? [owned] : [])),
+            ...ownedVolumes.map(({ owned }) => owned),
+          ];
+          if (deleteTargets.length > 0) {
+            yield* Effect.forEach(
+              deleteTargets,
+              (target) =>
+                ownership.beforeDelete(target, {
+                  force,
+                  isGone:
+                    target.kind === "service"
+                      ? serviceInstanceGone(output.environmentId, target.id ?? "")
+                      : readEnvironmentVolumeRows(output.projectId, output.environmentId).pipe(
+                          Effect.map(
+                            (rows) =>
+                              !rows.some(
+                                (row) => row.volumeId === target.id && isLiveVolumeRow(row),
+                              ),
+                          ),
+                        ),
+                }),
+              { concurrency: "unbounded", discard: true },
+            );
+          }
+          const releasedTargets: Array<ownership.OwnedTarget> = [];
+          let released = false;
+          const releaseTargets = Effect.suspend(() => {
+            if (released || releasedTargets.length === 0) return Effect.void;
+            released = true;
+            return ownership.afterDelete(releasedTargets[0]!, {
+              alongside: releasedTargets.slice(1),
+              force,
+            });
           });
-          for (const serviceId of serviceIds) {
-            if (serviceId.length === 0) continue;
-            const service = yield* hydrateService(serviceId);
-            if (service === undefined) continue;
-            yield* deleteServiceInEnvironment({
-              serviceId,
-              environmentId: output.environmentId,
-              projectId: output.projectId,
-              resourceType: "Template",
-              resourceName: service.name,
-            });
-          }
-          for (const volume of volumes) {
-            yield* deleteVolumeInEnvironment({
-              volumeId: volume.volumeId,
-              volumeInstanceId: volume.id,
-              environmentId: output.environmentId,
-              projectId: output.projectId,
-              label: `volume ${volume.name}`,
-            });
-          }
+          yield* Effect.gen(function* () {
+            for (const { serviceId, observedName, owned } of services) {
+              if (owned !== undefined) {
+                yield* deleteServiceInEnvironment({
+                  serviceId,
+                  environmentId: output.environmentId,
+                  projectId: output.projectId,
+                  resourceType: "Template",
+                  resourceName: observedName ?? output.serviceNames?.[serviceId] ?? serviceId,
+                });
+              }
+              releasedTargets.push(
+                ...ownership.templateReleaseTargets({
+                  kind: "service",
+                  environmentId: output.environmentId,
+                  id: serviceId,
+                  observedName,
+                  recordedName: output.serviceNames?.[serviceId],
+                }),
+              );
+            }
+            const deletedVolumeIds = new Set<string>();
+            for (const { volume } of ownedVolumes) {
+              yield* deleteVolumeInEnvironment({
+                volumeId: volume.volumeId,
+                volumeInstanceId: volume.id,
+                environmentId: output.environmentId,
+                projectId: output.projectId,
+                label: `volume ${volume.name}`,
+              });
+              releasedTargets.push(
+                ...ownership.templateReleaseTargets({
+                  kind: "volume",
+                  environmentId: output.environmentId,
+                  id: volume.volumeId,
+                  observedName: volume.name,
+                  recordedName: output.volumeNames?.[volume.volumeId],
+                }),
+              );
+              deletedVolumeIds.add(volume.volumeId);
+            }
+            for (const volumeId of storedVolumeIds) {
+              if (volumeId.length === 0 || deletedVolumeIds.has(volumeId)) continue;
+              releasedTargets.push(
+                ...ownership.templateReleaseTargets({
+                  kind: "volume",
+                  environmentId: output.environmentId,
+                  id: volumeId,
+                  observedName: volumeNamesById.get(volumeId),
+                  recordedName: output.volumeNames?.[volumeId],
+                }),
+              );
+            }
+            yield* releaseTargets;
+          }).pipe(
+            Effect.ensuring(
+              releaseTargets.pipe(
+                Effect.catch((error) =>
+                  Effect.logWarning(
+                    "Railway: could not release partial ownership for deleted template resources",
+                    error,
+                  ),
+                ),
+              ),
+            ),
+          );
         }),
       };
     }),

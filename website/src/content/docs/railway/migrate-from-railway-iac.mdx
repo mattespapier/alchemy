@@ -1,0 +1,317 @@
+---
+title: Migrate from Railway IaC
+description: Move resources from Railway's `.railway/railway.ts` Infrastructure as Code to Alchemy, and run both on one environment while you move.
+---
+
+import PackageManagers from "../../../components/PackageManagers.astro";
+
+Railway has its own Infrastructure as Code (IaC): a `.railway/railway.ts`
+authoring file that `railway config apply` turns into changes to one
+environment. Move resources from `.railway/railway.ts` to Alchemy one at
+a time while both run on the same environment.
+
+Railway records which named partial owns each resource in the
+environment's ownership map, keyed by address (`service.api`,
+`database.cache`, `volume.data`, `bucket.media`). A file that exports
+`const partial = "<name>"` is a named partial: its first apply claims
+ownership of every resource it declares, and it deletes only resources
+it owns. A file without a partial export manages the whole project and
+deletes every service, database, bucket and group it does not declare. It leaves
+volumes in place with a warning. Alchemy claims what it manages in the
+same map, under one partial per stage, `alchemy-<stack>-<stage>-<hash>`,
+so the two tools never fight over a resource.
+
+## Move a resource from Railway IaC to Alchemy
+
+1. Declare the resource in Alchemy with the same name Railway shows.
+
+   ```ts
+   // alchemy.run.ts
+   import * as Railway from "@alchemy.run/railway";
+   import * as Alchemy from "alchemy";
+   import * as Effect from "effect/Effect";
+
+   export const Site = Railway.Project.lookup({ name: "my-app" });
+
+   export const Worker = Railway.Service("Worker", {
+     project: Site,
+     name: "worker",
+     image: "ghcr.io/acme/worker:1",
+   });
+
+   export default Alchemy.Stack(
+     "my-app",
+     { providers: Railway.providers(), state: Alchemy.localState() },
+     Effect.gen(function* () {
+       const worker = yield* Worker;
+       return { serviceId: worker.serviceId };
+     }),
+   );
+   ```
+
+2. Deploy with `--adopt` (or pipe the resource through `adopt(true)`).
+   Alchemy takes the service over and transfers its address from the
+   `ops` partial to `alchemy-<stack>-<stage>-<hash>`. Without `--adopt` the
+   deploy fails instead of taking it.
+
+   <PackageManagers run="alchemy deploy --adopt" />
+
+3. Remove the resource from `.railway/railway.ts`. If the file still
+   declares it, its next apply fails with "already managed by partial",
+   which is the reminder to delete it.
+
+:::caution[Remove it from the file only after the adopt]
+While the partial still owns the address, an apply of a file that no
+longer declares the resource deletes it, data included. Deploy with
+`--adopt` first, and edit the file after.
+:::
+
+A resource that a file without a partial export created has no owner in
+the map, so step 2 just claims it. A resource that
+`railway config partials list` shows under `*`, Railway's whole-project
+owner, can't be transferred, so Alchemy refuses it: give that file a
+partial export and apply it, then deploy with `--adopt`.
+
+## Move a resource back
+
+Retain the resource so Alchemy forgets it without deleting it, then
+hand its address to a named partial:
+
+```diff lang="typescript"
+// alchemy.run.ts
+import * as Railway from "@alchemy.run/railway";
+import * as Alchemy from "alchemy";
++import * as RemovalPolicy from "alchemy/RemovalPolicy";
+import * as Effect from "effect/Effect";
+
+export const Site = Railway.Project.lookup({ name: "my-app" });
+
+export const Worker = Railway.Service("Worker", {
+  project: Site,
+  name: "worker",
+  image: "ghcr.io/acme/worker:1",
+-});
++}).pipe(RemovalPolicy.retain());
+```
+
+Deploy once with `RemovalPolicy.retain()`, then remove the declaration
+and deploy again: the service stays on Railway and Alchemy keeps no
+state for it. Its claim stays with the stage, since Alchemy is not called
+when a retained resource leaves the stack, and until it moves Railway
+refuses a file without a partial export. Move its name claims to the
+target partial, then release the bound `serviceId.<id>` claim (and any
+`service.alchemy-pending-*` mark shown by `railway config partials list`):
+
+```sh
+railway config partials transfer alchemy-my-app-prod-4e306ef8 ops --resource service.worker --resource database.worker
+railway config partials release alchemy-my-app-prod-4e306ef8 --resource serviceId.<service-id>
+```
+
+Then declare `worker` in the `ops` file and run `railway config plan`
+before applying it: a named partial deletes what it owns and its file
+omits.
+
+Another Alchemy stack or stage takes it over like a resource a named
+partial owns: declare it and deploy with `--adopt`.
+`railway config partials release alchemy-my-app-prod-4e306ef8` releases all of a
+stage's ownership, for a stage that is gone for good.
+`railway config partials list` shows what each partial holds.
+
+## What Alchemy claims
+
+Every Service, Function, Postgres, MySQL, Mongo, Redis, Volume, Bucket,
+Group, shared `Variable`, `Sandbox`, `SandboxCheckpoint`, `PrivateNetwork`,
+and `CloudAgent` that Alchemy creates or adopts, and every service and mounted
+volume a [`Template`](/providers/railway/template) deploys, is claimed under one
+partial per stage:
+
+```txt
+alchemy-<stack>-<stage>-<hash>
+```
+
+Railway allows only letters, digits, `.`, `_` and `-` in a partial name,
+up to 64 characters, so other characters become `-` and a long name is
+cut. The hash is of the exact stack and stage name. Without it,
+look-alike names such as `my app` and `my-app`, or branch stages
+`feat/x` and `feat-x`, would share one partial and take over each
+other's resources. `railway config partials list` shows the full name,
+for example `alchemy-my-app-prod-4e306ef8`.
+
+:::caution[Reserve `alchemy-*` for Alchemy stages]
+Do not name your own `.railway/railway.ts` partials `alchemy-*`. `alchemy nuke`
+treats every partial starting with `alchemy-` as Alchemy-owned, so it releases
+those partials and deletes their resources.
+
+Renaming an Alchemy stack or stage also changes its partial name, which orphans
+the previous stage's claims until you release them with
+`railway config partials release <old-partial>`.
+:::
+
+A Service or database is claimed under both of its name addresses,
+`service.<name>` and `database.<name>`, because Railway's CLI pairs the
+two by name, plus its bound ID address `serviceId.<id>`. A Volume,
+including a Postgres, MySQL, Redis or Mongo database's own volume, is
+claimed as `volume.<name>` and `volumeId.<id>`. A Bucket is claimed as
+`bucket.<name>` and `bucketId.<id>`. A Group is claimed as `group.<name>`
+and `groupId.<id>`, and Alchemy creates it through a ChangeSet that names
+the same partial. The bound `<kind>Id.<id>` addresses tie `alchemy nuke`
+to the specific resource ID so a stale name claim cannot match a
+replacement resource. Shared variables, private networks, sandboxes,
+sandbox checkpoints, and cloud agents are claimed under
+`sharedVariable.<name>`, `privateNetwork.<name>`, `sandbox.<id>`,
+`sandboxCheckpoint.<id>`, and `cloudAgent.<id>`. The claim changes
+ownership only: no config change, no deploy. Like any ownership
+change, it makes a saved `railway config plan --out` stale, so plan
+again before applying. `alchemy destroy` gives the
+claim back after it deletes the resource, and a rename moves the claim to
+the new address.
+
+## A file without a partial export stops at Alchemy's claim
+
+Alchemy's claims are made under a named partial, and Railway's rule is
+that once any partial in an environment has a name, every file that
+targets that environment must export one. So deploying Alchemy into an
+environment requires every authoring file there to use a named partial,
+and that holds until all of Alchemy's ownership in it is released.
+
+Once Alchemy has deployed into an environment, a `railway config apply`
+from a file without a partial export fails before it changes anything:
+
+```txt
+partial: This environment already has named IaC partials. Export
+`const partial = "<name>"` from this file instead of managing the
+whole project.
+```
+
+Railway refuses the same ChangeSet server-side, so an older CLI or a
+script calling the API is stopped too. Without that claim, the
+whole-project apply would delete every service, database, bucket
+and group Alchemy created.
+
+:::caution[Deployed before Alchemy claimed?]
+Normal `alchemy destroy` works immediately on stacks deployed before this
+release, because state still records every resource to delete.
+
+`alchemy nuke` (state-lost cleanup) and full Railway IaC coexistence are
+different: `alchemy nuke` deletes only resources claimed under an `alchemy-*`
+partial in `iacPartials`, and stages last deployed without claims own nothing
+in the map until a deploy reconciles their resources. An unchanged stack
+deploys nothing, and updating a single resource without `--force` claims only
+that resource, which activates Railway's named-partials mode in the
+environment while leaving every unchanged pre-upgrade resource unclaimed. Run
+`alchemy deploy --force` once after upgrading so every existing resource in
+the stage is claimed in `iacPartials` before relying on `alchemy nuke` or
+running `railway config apply` in that environment.
+:::
+
+## Run both side by side
+
+Give the Railway file a `partial` export and declare only the resources
+it should manage:
+
+```ts title=".railway/railway.ts"
+import { project, service, image } from "railway/iac";
+
+export const partial = "ops";
+
+export default project("my-app", {
+  resources: [service("worker", { source: image("ghcr.io/acme/worker:1") })],
+});
+```
+
+`railway config apply` now manages `worker` and leaves Alchemy's
+resources alone. Declaring one of them fails with
+`Cannot manage service "api": already managed by partial
+"alchemy-my-app-prod-4e306ef8"`. In the other direction, Alchemy fails with
+`Railway.OwnershipConflict` before it changes or deletes a resource
+the `ops` partial owns. `--adopt` does not apply there, because Alchemy
+already tracks the resource; the error names the
+`railway config partials transfer` command that hands it to the stage.
+
+## Variables, proxies, domains and mounts on a Railway-owned service
+
+A partial manages everything inside a service it declares.
+`railway config apply` deletes each variable its file does not declare,
+unless the file keeps it with `preserve()` or a `variables.ignore`
+policy, and it removes a volume mount its file does not declare. So a
+`Variable`, `TcpProxy`, `CustomDomain`, `ServiceDomain`, `PrivateNetworkEndpoint`, or `Website.Cdn` on a service a partial owns, a `Volume` attached to one with `service`, or a `VolumeBackup` on a volume a partial owns fails with
+`OwnedBySomeoneElse` before Alchemy writes anything.
+
+When the file keeps what Alchemy sets, adopt the resource with
+`adopt(true)`, or deploy with `--adopt`. Once adopted it is the
+stack's, so removing it or destroying the stack deletes it without
+either:
+
+```ts title=".railway/railway.ts"
+import { image, preserve, project, service } from "railway/iac";
+
+export const partial = "ops";
+
+export default project("my-app", {
+  resources: [
+    service("worker", {
+      source: image("ghcr.io/acme/worker:1"),
+      env: { DATABASE_URL: preserve() },
+    }),
+  ],
+});
+```
+
+```ts
+// alchemy.run.ts
+import * as Railway from "@alchemy.run/railway";
+import * as Alchemy from "alchemy";
+import { adopt } from "alchemy/AdoptPolicy";
+import * as Effect from "effect/Effect";
+
+export const Site = Railway.Project.lookup({ name: "my-app" });
+export const Db = Railway.Postgres("Db", { project: Site });
+
+// The worker service the `ops` partial owns, by its Railway service id.
+export const WorkerDatabaseUrl = Railway.Variable(
+  "WorkerDatabaseUrl",
+  Effect.gen(function* () {
+    const db = yield* Db;
+    return {
+      project: Site,
+      service: { serviceId: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee" },
+      name: "DATABASE_URL",
+      value: db.connectionUri,
+    };
+  }),
+).pipe(adopt(true));
+
+export default Alchemy.Stack(
+  "my-app",
+  { providers: Railway.providers(), state: Alchemy.localState() },
+  Effect.gen(function* () {
+    yield* WorkerDatabaseUrl;
+  }),
+);
+```
+
+Without `preserve()` in the file, the next `railway config apply`
+deletes the variable again.
+
+## Destroying an environment a partial still uses
+
+Railway deletes every resource of an environment along with it. So
+`alchemy destroy`, or removing a `Railway.Environment` or
+`Railway.Project` from the stack, fails with
+`Railway.EnvironmentInUse` while another partial holds a resource in
+that environment that still exists. The error lists the addresses and
+the `railway config partials release` (or `transfer`) command that hands
+them over. Both need environment `ADMIN` access and change only
+ownership metadata. After that, the destroy deletes them with the environment. To
+keep them, keep the environment with `RemovalPolicy.retain()`.
+
+A claim left by a resource that is already gone does not block the
+destroy. A resource made by hand, which no partial claims, is deleted
+with the environment.
+
+## Ownership that outlives a resource
+
+Deleting a service from the dashboard, or with the API, leaves its
+address in the ownership map. Alchemy releases its own claims when it
+deletes a resource, but a claim left by a resource deleted another way
+stays until `railway config partials release` removes it.

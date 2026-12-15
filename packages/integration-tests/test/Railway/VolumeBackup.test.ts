@@ -3,6 +3,7 @@ import { assert, describe, expect } from "@alchemy.run/test";
 import { Query } from "@distilled.cloud/core/query";
 import { type EnvironmentConfig, Railway as RailwayApi } from "@distilled.cloud/railway";
 import * as Alchemy from "alchemy";
+import { adopt } from "alchemy/AdoptPolicy";
 import * as Drift from "alchemy/Drift";
 import * as Provider from "alchemy/Provider";
 import * as Effect from "effect/Effect";
@@ -646,7 +647,7 @@ describe.sequential.skipIf(!!process.env.FAST)(
                 environment: base.environment,
                 name,
                 schedules: ["DAILY"],
-              });
+              }).pipe(adopt(true));
               return { backup };
             });
 
@@ -686,12 +687,12 @@ describe.sequential.skipIf(!!process.env.FAST)(
                 volume: base.volume,
                 environment: base.environment,
                 schedules: ["DAILY"],
-              });
+              }).pipe(adopt(true));
               const weeklyBackup = yield* Railway.VolumeBackup("Weekly", {
                 volume: base.volume,
                 environment: base.environment,
                 schedules: weekly,
-              });
+              }).pipe(adopt(true));
               return { nightly, weekly: weeklyBackup };
             });
 
@@ -740,7 +741,7 @@ describe.sequential.skipIf(!!process.env.FAST)(
                 volume: base.volume,
                 environment: base.environment,
                 schedules: ["DAILY"],
-              });
+              }).pipe(adopt(true));
               const other =
                 second === undefined
                   ? undefined
@@ -748,7 +749,7 @@ describe.sequential.skipIf(!!process.env.FAST)(
                       volume: base.volume,
                       environment: base.environment,
                       schedules: second,
-                    });
+                    }).pipe(adopt(true));
               return { first, second: other };
             });
 

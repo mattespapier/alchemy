@@ -5,7 +5,6 @@ import {
   type MigrationsInput,
 } from "@alchemy.run/sql/Migrations";
 import type { EnvironmentConfig } from "@distilled.cloud/railway";
-import { Unowned } from "alchemy/AdoptPolicy";
 import { isResolved } from "alchemy/Diff";
 import * as Provider from "alchemy/Provider";
 import { Resource } from "alchemy/Resource";
@@ -40,19 +39,23 @@ import {
   waitForWorkflow,
 } from "./internal/databaseCluster.ts";
 import {
+  clusterMemberTargets,
   deleteDatabaseLifecycle,
   discardStagedDatabaseChanges,
 } from "./internal/databaseDelete.ts";
 import {
   awaitRecoveryWorkflow,
+  claimRecoveryBucket,
   deleteRecoveryBucket,
   disableClusterRecovery,
   enableClusterRecovery,
   liveBucketIds,
+  prepareRecoveryBucketDelete,
   resolveRecoveryBucketId,
 } from "./internal/databaseRecovery.ts";
 import {
   awaitDatabaseRedeployment,
+  claimDatabaseVolume,
   type CloudAttributeInstance,
   type CloudInstance,
   type CloudProxy,
@@ -65,6 +68,7 @@ import {
   findProxy,
   getDatabaseInstance,
   getVolumeByInstanceId,
+  judgeFoundDatabase,
   listDatabase,
   lookupDatabase,
   namedGroupIdsIn,
@@ -93,13 +97,13 @@ import {
   waitForDatabaseInstance,
   waitForDatabaseVolume,
 } from "./internal/databaseService.ts";
+import * as ownership from "./internal/ownershipClaims.ts";
 import { listVariableMap } from "./internal/serviceInstance.ts";
 import type { CloudService } from "./internal/serviceQueries.ts";
 import {
   applySqlMigrationsAndImports,
   diffSqlMigrationsAndImports,
 } from "./internal/sqlMigrations.ts";
-import { matchesAlchemyPhysicalName } from "./Metadata.ts";
 import type { Project, ProjectRef } from "./Project.ts";
 import type { Providers } from "./Providers.ts";
 import {
@@ -730,6 +734,21 @@ const PostgresResource = Resource<Postgres>("Railway.Postgres");
  * `Railway.DeleteNeedsAdmin` and the Postgres stays in state. Destroy again with
  * an Admin token. Destroy deletes the cluster's replicas, PgBouncer, their
  * volumes and the PITR bucket with the database.
+ *
+ * ### Railway Infrastructure as Code ownership <!-- api-prose -->
+ * Alchemy claims the Postgres's name, at `service.<name>` and
+ * `database.<name>`, under this stage's named partial,
+ * `alchemy-<stack>-<stage>-<hash>`, so `railway config apply` leaves it
+ * alone. A name another partial claims fails with
+ * `Railway.OwnershipConflict`. An existing Postgres with no state under a
+ * foreign claim is taken over only with `--adopt`, which also moves the
+ * claim to this stage. While it creates a Postgres under a `name` you give,
+ * the stage also claims a placeholder address,
+ * `service.alchemy-pending-<fqnHash>-<nameHash>`, so the next deploy after an interrupted
+ * create finds the service it left. Both show in
+ * `railway config partials list`. Destroy releases them. Releasing needs
+ * environment `ADMIN`: without it the claims stay, and the destroy logs the
+ * `railway config partials release` command an admin can run.
  *
  * ### Looking up an existing Postgres service
  * `Postgres.lookup` references a Postgres service Alchemy doesn't manage (created in
@@ -1448,7 +1467,14 @@ const recoveryApplied = (placed: Placed, on: boolean) =>
     Effect.map((t) => t.recovery === on),
   );
 
-const enableRecovery = Effect.fn(function* (placed: Placed, topology: Topology) {
+const enableRecovery = Effect.fn(function* (
+  placed: Placed,
+  topology: Topology,
+  fqn: string,
+  reconcile: ownership.ReconcileState,
+) {
+  let claimedBucketId: string | undefined;
+  let claimedGroupIds: ReadonlyArray<string> = [];
   if (topology.clustered) {
     yield* enableClusterRecovery({
       environmentId: placed.environmentId,
@@ -1471,24 +1497,54 @@ const enableRecovery = Effect.fn(function* (placed: Placed, topology: Topology) 
         stageTemplate({ ...placed, code: RECOVERY_TEMPLATE, groupsBefore }),
       applied: recoveryApplied(placed, true),
     });
+    const committed = yield* readTopology(placed.projectId, placed.environmentId, placed.serviceId);
+    claimedBucketId = yield* resolveRecoveryBucketId({
+      projectId: placed.projectId,
+      environmentId: placed.environmentId,
+      config: committed.config,
+      candidateUnrenderedVars: committed.recoveryUnrenderedVars,
+      renderedVars: readDatabaseVariables(placed.projectId, placed.environmentId, placed.serviceId),
+      archivePrefix: "WAL",
+    });
+    if (claimedBucketId !== undefined) {
+      yield* claimRecoveryBucket({
+        projectId: placed.projectId,
+        environmentId: placed.environmentId,
+        bucketId: claimedBucketId,
+        reconcile,
+        fqn,
+      });
+    }
+    const groupIds = committed.groupIds(placed.groupName);
+    if (groupIds.length > 0) {
+      yield* ownership.claimCluster(
+        { environmentId: placed.environmentId, fqn },
+        { members: Effect.succeed([]), groupIds },
+        reconcile,
+      );
+      claimedGroupIds = groupIds;
+    }
     yield* requireRedeployed(placed.environmentId, placed.serviceId, before);
   }
   const after = yield* readTopology(placed.projectId, placed.environmentId, placed.serviceId);
-  const bucketId = yield* resolveRecoveryBucketId({
-    projectId: placed.projectId,
-    environmentId: placed.environmentId,
-    config: after.config,
-    candidateUnrenderedVars: after.recoveryUnrenderedVars,
-    renderedVars: readDatabaseVariables(placed.projectId, placed.environmentId, placed.serviceId),
-    archivePrefix: "WAL",
-  });
-  return { bucketId, topology: after };
+  const bucketId =
+    claimedBucketId ??
+    (yield* resolveRecoveryBucketId({
+      projectId: placed.projectId,
+      environmentId: placed.environmentId,
+      config: after.config,
+      candidateUnrenderedVars: after.recoveryUnrenderedVars,
+      renderedVars: readDatabaseVariables(placed.projectId, placed.environmentId, placed.serviceId),
+      archivePrefix: "WAL",
+    }));
+  return { bucketId, topology: after, claimedBucketId, claimedGroupIds };
 });
 
 const disableRecovery = Effect.fn(function* (
   placed: Placed,
   topology: Topology,
   bucketId: string | undefined,
+  fqn: string,
 ) {
   const resolvedBucketId =
     bucketId ??
@@ -1500,6 +1556,16 @@ const disableRecovery = Effect.fn(function* (
       renderedVars: readDatabaseVariables(placed.projectId, placed.environmentId, placed.serviceId),
       archivePrefix: "WAL",
     }));
+  const preparedBucket =
+    resolvedBucketId !== undefined && resolvedBucketId.length > 0
+      ? yield* prepareRecoveryBucketDelete({
+          projectId: placed.projectId,
+          environmentId: placed.environmentId,
+          bucketId: resolvedBucketId,
+          force: false,
+        })
+      : undefined;
+  let after: Topology | undefined;
   if (topology.clustered) {
     yield* disableClusterRecovery({
       environmentId: placed.environmentId,
@@ -1522,6 +1588,13 @@ const disableRecovery = Effect.fn(function* (
           g !== topology.entryGroupId &&
           (topology.poolerId === undefined || g !== topology.poolerGroupId),
       );
+    if (candidateGroupIds.length > 0) {
+      yield* ownership.beforeDeleteCluster(
+        { environmentId: placed.environmentId, fqn },
+        { members: [], groupIds: candidateGroupIds },
+        { force: undefined },
+      );
+    }
     yield* stageAndCommit({
       ...placed,
       step: "disabling point-in-time recovery",
@@ -1531,6 +1604,18 @@ const disableRecovery = Effect.fn(function* (
       applied: recoveryApplied(placed, false),
     });
     yield* requireRedeployed(placed.environmentId, placed.serviceId, before);
+    if (candidateGroupIds.length > 0) {
+      after = yield* readTopology(placed.projectId, placed.environmentId, placed.serviceId);
+      const removedGroupIds = candidateGroupIds.filter(
+        (g) => after!.config?.groups?.[g] == null || after!.config.groups[g]?.isDeleted === true,
+      );
+      if (removedGroupIds.length > 0) {
+        yield* ownership.releaseCluster(
+          { environmentId: placed.environmentId, fqn },
+          { members: [], groupIds: removedGroupIds },
+        );
+      }
+    }
   }
   if (resolvedBucketId !== undefined) {
     yield* deleteRecoveryBucket({
@@ -1538,11 +1623,19 @@ const disableRecovery = Effect.fn(function* (
       environmentId: placed.environmentId,
       bucketId: resolvedBucketId,
       commitMessage: "Alchemy: delete the Postgres point-in-time recovery bucket",
+      force: false,
+      ...(preparedBucket !== undefined ? { prepared: preparedBucket } : {}),
     });
   }
+  return after;
 });
 
-const enablePooling = Effect.fn(function* (placed: Placed, mode: PostgresPoolMode | undefined) {
+const enablePooling = Effect.fn(function* (
+  placed: Placed,
+  mode: PostgresPoolMode | undefined,
+  fqn: string,
+  reconcile: ownership.ReconcileState,
+) {
   yield* stageAndCommit({
     ...placed,
     step: "adding PgBouncer",
@@ -1558,20 +1651,38 @@ const enablePooling = Effect.fn(function* (placed: Placed, mode: PostgresPoolMod
     ),
   });
   const config = yield* readOptionalEnvironmentConfig(placed.environmentId);
-  const poolerId = topologyOf(config, placed.serviceId).poolerId;
-  if (poolerId !== undefined) {
-    yield* waitForFirstBoot(placed.environmentId, poolerId);
+  const structure = topologyOf(config, placed.serviceId);
+  if (structure.poolerId !== undefined) {
+    yield* ownership.claimCluster(
+      { environmentId: placed.environmentId, fqn },
+      {
+        members: clusterMemberTargets(placed.environmentId, placed.projectId, [structure.poolerId]),
+        groupIds: structure.poolerGroupId !== undefined ? [structure.poolerGroupId] : [],
+      },
+      reconcile,
+    );
+    yield* waitForFirstBoot(placed.environmentId, structure.poolerId);
   }
 });
 
-const disablePooling = (placed: Placed, topology: Topology) => {
+const disablePooling = Effect.fn(function* (placed: Placed, topology: Topology, fqn: string) {
+  const poolerTargets = yield* clusterMemberTargets(
+    placed.environmentId,
+    placed.projectId,
+    topology.poolerId !== undefined ? [topology.poolerId] : [],
+  );
   const candidateGroupIds = [
     ...new Set([
       ...(topology.poolerGroupId !== undefined ? [topology.poolerGroupId] : []),
       ...topology.groupIds(placed.groupName),
     ]),
   ].filter((g) => !topology.clustered || g !== topology.entryGroupId);
-  return stageAndCommit({
+  yield* ownership.beforeDeleteCluster(
+    { environmentId: placed.environmentId, fqn },
+    { members: poolerTargets, groupIds: candidateGroupIds },
+    { force: undefined },
+  );
+  yield* stageAndCommit({
     ...placed,
     step: "removing PgBouncer",
     createsResources: false,
@@ -1582,7 +1693,16 @@ const disablePooling = (placed: Placed, topology: Topology) => {
       Effect.map((config) => topologyOf(config, placed.serviceId).poolerId === undefined),
     ),
   });
-};
+  const after = yield* readTopology(placed.projectId, placed.environmentId, placed.serviceId);
+  const removedGroupIds = candidateGroupIds.filter(
+    (g) => after.config?.groups?.[g] == null || after.config.groups[g]?.isDeleted === true,
+  );
+  yield* ownership.releaseCluster(
+    { environmentId: placed.environmentId, fqn },
+    { members: poolerTargets, groupIds: removedGroupIds },
+  );
+  return after;
+});
 
 const setPoolMode = Effect.fn(function* (placed: Placed, poolerId: string, mode: PostgresPoolMode) {
   const before = (yield* getDatabaseInstance(placed.environmentId, poolerId))?.latestDeployment?.id;
@@ -1605,11 +1725,13 @@ const enableCluster = Effect.fn(function* (
   placed: Placed,
   options: PostgresHighAvailabilityOptions,
   volume: Pick<CloudInstance, "id" | "volumeId">,
+  fqn: string,
 ) {
   const rootDeploymentBefore = (yield* getDatabaseInstance(placed.environmentId, placed.serviceId))
     ?.latestDeployment?.id;
   yield* enableHighAvailability({
     engine: "Postgres",
+    fqn,
     projectId: placed.projectId,
     environmentId: placed.environmentId,
     serviceId: placed.serviceId,
@@ -1671,7 +1793,7 @@ const enableCluster = Effect.fn(function* (
  * Reverts to standalone, then deletes the members Railway's revert leaves: their
  * services, and their volumes, which the revert detaches.
  */
-const disableCluster = Effect.fn(function* (placed: Placed, topology: Topology) {
+const disableCluster = Effect.fn(function* (placed: Placed, topology: Topology, fqn: string) {
   const before = (yield* getDatabaseInstance(placed.environmentId, placed.serviceId))
     ?.latestDeployment?.id;
   const initialGroupIds = [
@@ -1682,6 +1804,7 @@ const disableCluster = Effect.fn(function* (placed: Placed, topology: Topology) 
   ];
   yield* disableHighAvailability({
     resourceType: "Postgres",
+    fqn,
     projectId: placed.projectId,
     environmentId: placed.environmentId,
     serviceId: placed.serviceId,
@@ -1904,11 +2027,13 @@ const observeOutputs = Effect.fn(function* (input: {
  */
 const readPostgresAttributes = Effect.fn(function* ({
   id,
+  fqn,
   olds,
   output,
   previous,
 }: {
   id: string;
+  fqn?: string;
   olds?: PostgresProps;
   output?: Partial<Postgres["Attributes"]>;
   previous?: Partial<Postgres["Attributes"]>;
@@ -1916,13 +2041,6 @@ const readPostgresAttributes = Effect.fn(function* ({
   const target = yield* readDatabaseTarget({ id, olds, output });
   if (target === undefined) return undefined;
   const { projectId, environmentId, service: found, instance } = target;
-  if (
-    output === undefined &&
-    previous?.serviceId === found.id &&
-    previous.environmentId === environmentId
-  ) {
-    return undefined;
-  }
   const volume = yield* findDatabaseVolume({
     environmentId,
     projectId,
@@ -1957,7 +2075,7 @@ const readPostgresAttributes = Effect.fn(function* ({
         : undefined,
   });
   if (output !== undefined) return attrs;
-  return matchesAlchemyPhysicalName(found.name) ? attrs : Unowned(attrs);
+  return yield* judgeFoundDatabase(attrs, fqn, previous);
 });
 
 const shouldDisablePooling = (pooling: unknown, oldsPooling: PostgresProps["pooling"]): boolean => {
@@ -1968,7 +2086,7 @@ const shouldDisablePooling = (pooling: unknown, oldsPooling: PostgresProps["pool
 export const PostgresProvider = () =>
   Provider.succeed(Postgres, {
     stables: ["serviceId", "projectId", "environmentId", "volumeId"],
-    nuke: { dependsOn: ["Railway.Project"] },
+    nuke: { dependsOn: ["Railway.Project", "Railway.Environment", "Railway.Group"] },
 
     diff: Effect.fn(function* ({ id, news, olds, output }) {
       const newsPooling = news !== undefined && "pooling" in news ? news.pooling : undefined;
@@ -2069,10 +2187,12 @@ export const PostgresProvider = () =>
         return yield* new PostgresMigrationsNeedPublic({ resourceName: name });
       }
 
+      const reconcile = { output, olds };
       const {
         service: current,
         instance: existingInstance,
         created,
+        releasePreviousName,
       } = yield* reconcileDatabaseCreate({
         id,
         fqn,
@@ -2081,6 +2201,7 @@ export const PostgresProvider = () =>
         environmentId,
         name,
         propsName: props.name,
+        olds,
         output,
         onTemplateMismatch: (service) =>
           new PostgresTemplateMismatch({ serviceId: service.id, resourceName: service.name }),
@@ -2122,7 +2243,6 @@ export const PostgresProvider = () =>
         ? (yield* waitForFirstBoot(environmentId, serviceId)).instance
         : (existingInstance ?? (yield* waitForDatabaseInstance(environmentId, serviceId)));
 
-      // Sync region
       let volume = yield* waitForDatabaseVolume({
         environmentId,
         projectId,
@@ -2131,6 +2251,7 @@ export const PostgresProvider = () =>
         interval: "5 seconds",
         onNotCreated: () => new PostgresVolumeNotCreated({ serviceId }),
       });
+      yield* claimDatabaseVolume(environmentId, volume, fqn, reconcile);
       const moved = yield* syncDatabaseVolumeMove({
         resource: "Railway.Postgres",
         projectId,
@@ -2164,7 +2285,7 @@ export const PostgresProvider = () =>
       let pointInTimeRecoveryBucketId =
         !created || wantDisableRecovery ? output?.pointInTimeRecoveryBucketId : undefined;
       let serviceMutated = moved.patched && !moved.moved;
-      let topology = yield* observe(moved.config);
+      let topology: Topology = yield* observe(moved.config);
       if (
         desiredCluster === undefined &&
         topology.clustered &&
@@ -2172,13 +2293,18 @@ export const PostgresProvider = () =>
         topology.recovery &&
         wantDisableRecovery
       ) {
-        yield* disableRecovery(placed, topology, pointInTimeRecoveryBucketId);
+        const disabledTopology = yield* disableRecovery(
+          placed,
+          topology,
+          pointInTimeRecoveryBucketId,
+          fqn,
+        );
         pointInTimeRecoveryBucketId = undefined;
         serviceMutated = true;
-        topology = yield* observe();
+        topology = disabledTopology ?? (yield* observe());
       }
       if (desiredCluster !== undefined && !topology.clustered) {
-        yield* enableCluster(placed, desiredCluster, volume);
+        yield* enableCluster(placed, desiredCluster, volume, fqn);
         serviceMutated = true;
         topology = yield* observe();
       } else if (
@@ -2186,7 +2312,7 @@ export const PostgresProvider = () =>
         topology.clustered &&
         shouldDisableHighAvailability(props.highAvailability, olds?.highAvailability)
       ) {
-        yield* disableCluster(placed, topology);
+        yield* disableCluster(placed, topology, fqn);
         serviceMutated = true;
         topology = yield* observe();
       } else if (
@@ -2204,6 +2330,7 @@ export const PostgresProvider = () =>
             : undefined;
         yield* cleanupRecordedHighAvailability({
           resourceType: "Postgres",
+          fqn,
           projectId,
           environmentId,
           recorded: output.highAvailability,
@@ -2291,16 +2418,25 @@ export const PostgresProvider = () =>
           }
         }
       }
+      let claimedRecoveryBucketId: string | undefined;
+      let claimedRecoveryGroupIds: ReadonlyArray<string> = [];
       if (props.pointInTimeRecovery === true && !topology.recovery) {
-        const enabled = yield* enableRecovery(placed, topology);
+        const enabled = yield* enableRecovery(placed, topology, fqn, reconcile);
         pointInTimeRecoveryBucketId = enabled.bucketId;
+        claimedRecoveryBucketId = enabled.claimedBucketId;
+        claimedRecoveryGroupIds = enabled.claimedGroupIds;
         serviceMutated = true;
         topology = enabled.topology;
       } else if (topology.recovery && wantDisableRecovery) {
-        yield* disableRecovery(placed, topology, pointInTimeRecoveryBucketId);
+        const disabledTopology = yield* disableRecovery(
+          placed,
+          topology,
+          pointInTimeRecoveryBucketId,
+          fqn,
+        );
         pointInTimeRecoveryBucketId = undefined;
         serviceMutated = true;
-        topology = yield* observe();
+        topology = disabledTopology ?? (yield* observe());
       } else if (
         wantDisableRecovery &&
         !topology.recovery &&
@@ -2311,6 +2447,7 @@ export const PostgresProvider = () =>
           environmentId,
           bucketId: pointInTimeRecoveryBucketId,
           commitMessage: "Alchemy: delete the Postgres point-in-time recovery bucket",
+          force: false,
         });
         pointInTimeRecoveryBucketId = undefined;
       } else if (topology.recovery && pointInTimeRecoveryBucketId === undefined) {
@@ -2323,9 +2460,22 @@ export const PostgresProvider = () =>
           archivePrefix: "WAL",
         });
       }
+      if (
+        topology.recovery &&
+        pointInTimeRecoveryBucketId !== undefined &&
+        claimedRecoveryBucketId !== pointInTimeRecoveryBucketId
+      ) {
+        yield* claimRecoveryBucket({
+          projectId,
+          environmentId,
+          bucketId: pointInTimeRecoveryBucketId,
+          reconcile,
+          fqn,
+        });
+      }
       const pooling = poolingShape(props.pooling);
       if (pooling !== undefined && topology.poolerId === undefined) {
-        yield* enablePooling(placed, pooling.mode);
+        yield* enablePooling(placed, pooling.mode, fqn, reconcile);
         serviceMutated = true;
         topology = yield* observe();
       } else if (
@@ -2333,9 +2483,8 @@ export const PostgresProvider = () =>
         topology.poolerId !== undefined &&
         shouldDisablePooling(props.pooling, olds?.pooling)
       ) {
-        yield* disablePooling(placed, topology);
+        topology = yield* disablePooling(placed, topology, fqn);
         serviceMutated = true;
-        topology = yield* observe();
       } else if (
         pooling !== undefined &&
         topology.poolerId !== undefined &&
@@ -2353,6 +2502,24 @@ export const PostgresProvider = () =>
         yield* setPoolMode(placed, topology.poolerId, pooling.mode);
         serviceMutated = true;
         topology = yield* observe();
+      }
+      const claimedGroupSet = new Set(claimedRecoveryGroupIds);
+      const clusterGroupIds = [
+        ...new Set([
+          ...topology.groupIds(placed.groupName),
+          ...(topology.entryGroupId !== undefined ? [topology.entryGroupId] : []),
+          ...(topology.poolerGroupId !== undefined ? [topology.poolerGroupId] : []),
+        ]),
+      ].filter((id) => !claimedGroupSet.has(id));
+      if (topology.memberIds.length > 0 || clusterGroupIds.length > 0) {
+        yield* ownership.claimCluster(
+          { environmentId, fqn },
+          {
+            members: clusterMemberTargets(environmentId, projectId, topology.memberIds),
+            groupIds: clusterGroupIds,
+          },
+          reconcile,
+        );
       }
       const backups = props.backups ?? (olds?.backups !== undefined ? [] : undefined);
       const dataVolumes =
@@ -2470,6 +2637,18 @@ export const PostgresProvider = () =>
         prior: previousSql,
         pickProxy: () => settledProxy,
       });
+      if (
+        attrs.pointInTimeRecoveryBucketId !== undefined &&
+        attrs.pointInTimeRecoveryBucketId !== pointInTimeRecoveryBucketId
+      ) {
+        yield* claimRecoveryBucket({
+          projectId,
+          environmentId,
+          bucketId: attrs.pointInTimeRecoveryBucketId,
+          reconcile,
+          fqn,
+        });
+      }
       const sql = yield* applySqlMigrationsAndImports({
         engine: "postgres",
         migrationsInput,
@@ -2478,11 +2657,22 @@ export const PostgresProvider = () =>
         output: previousSql,
         onMissingUri: () => new PostgresPublicDirectUriMissing({ serviceId: attrs.serviceId }),
       });
+      yield* releasePreviousName;
       return { ...attrs, ...sql };
     }),
 
-    delete: Effect.fn(function* ({ id, output }) {
+    delete: Effect.fn(function* ({ id, fqn, output, force }) {
       const { serviceId, environmentId, projectId } = output;
+      const volume = yield* findDatabaseVolume({
+        environmentId,
+        projectId,
+        serviceId,
+        volumeInstanceId: output.volumeInstanceId,
+        volumeId: output.volumeId,
+      });
+      const volumeId = output.volumeId.length > 0 ? output.volumeId : (volume?.volumeId ?? "");
+      const volumeInstanceId =
+        output.volumeInstanceId.length > 0 ? output.volumeInstanceId : (volume?.id ?? "");
       const recordedMemberIds = [
         ...(output.highAvailability === undefined
           ? []
@@ -2495,6 +2685,8 @@ export const PostgresProvider = () =>
       ];
       yield* deleteDatabaseLifecycle({
         id,
+        fqn,
+        force,
         resourceType: "Postgres",
         resourceName: output.name,
         projectId,
@@ -2502,10 +2694,7 @@ export const PostgresProvider = () =>
         serviceId,
         frontServiceId: output.frontServiceId,
         tcpProxyId: output.tcpProxyId,
-        rootVolume: {
-          volumeId: output.volumeId,
-          volumeInstanceId: output.volumeInstanceId,
-        },
+        rootVolume: { volumeId, volumeInstanceId, name: volume?.volume.name },
         recordedMemberIds,
         recordedVolumeIds: output.highAvailability?.volumeIds ?? [],
         recordedGroupId: output.highAvailability?.groupId,

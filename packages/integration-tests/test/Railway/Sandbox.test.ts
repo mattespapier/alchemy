@@ -55,6 +55,15 @@ const buildTemplate = Query.fn((environmentId: string, instructions: string[]) =
   return { id: build.id, status: build.status };
 });
 
+const createSandbox = Query.fn((input: { environmentId: string; idleTimeoutMinutes: number }) => {
+  const sandbox = RailwayApi.sandboxCreate({ input });
+  return { environmentId: sandbox.environmentId, id: sandbox.id };
+});
+
+const destroySandbox = Query.fn((environmentId: string, id: string) => ({
+  id: RailwayApi.sandboxDestroy({ environmentId, id }).id,
+}));
+
 class NotServing extends Data.TaggedError("NotServing")<{ status: number }> {}
 
 inPartition(
@@ -122,11 +131,23 @@ inPartition(
       expect(executed.timedOut).toEqual(false);
       expect(executed.stdout).toContain("hello");
 
+      // The stage's claim marks the sandbox as Alchemy's, so nuke is handed it to delete.
       const provider = yield* Provider.findProvider(Railway.Sandbox);
       const listedSandboxes = provider
         .list()
         .pipe(Effect.map((rows) => rows.map((sandbox) => sandbox.sandboxId)));
       expect(yield* listedSandboxes).toContain(created.box.sandboxId);
+      // Nuke deletes what list() returns, and nothing marks a person's sandbox as Alchemy's.
+      const person = yield* createSandbox({
+        environmentId: created.box.environmentId,
+        idleTimeoutMinutes: 5,
+      });
+      const personListed = yield* listedSandboxes.pipe(
+        Effect.map((ids) => ids.includes(person.id)),
+        Effect.ensuring(destroySandbox(created.box.environmentId, person.id).pipe(Effect.ignore)),
+      );
+      expect(personListed).toBe(false);
+      expect(yield* waitUntilGone(created.box.environmentId, person.id)).toEqual("gone");
 
       yield* stack.destroy();
 

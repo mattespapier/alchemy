@@ -59,6 +59,7 @@ import {
   type RailwayHostRuntimeContext,
 } from "./hosted.ts";
 import { watchDeployment } from "./internal/deploymentWait.ts";
+import * as ownership from "./internal/ownershipClaims.ts";
 import { resolveRacedCreate } from "./internal/racedCreate.ts";
 import {
   addServiceInstance,
@@ -79,6 +80,7 @@ import {
   listLiveProjectServices,
   serviceCreate,
   serviceInstanceDeploy,
+  serviceInstanceGone,
   serviceUpdate,
 } from "./internal/serviceQueries.ts";
 import { matchesAlchemyPhysicalName } from "./Metadata.ts";
@@ -699,6 +701,30 @@ const resolveFunctionProps = (
  * });
  * ```
  *
+ * ### Railway Infrastructure as Code ownership
+ * Alchemy claims ownership of the Function's name under this stage's named
+ * partial, `alchemy-<stack>-<stage>-<hash>`, so `railway config apply`
+ * leaves it alone. A name another partial claims fails with
+ * `Railway.OwnershipConflict`. An existing Function with no state, under a
+ * foreign claim or a name Alchemy did not generate, is taken over only with
+ * `--adopt` (or `adopt(true)`), which also moves the claim to this stage.
+ * While it creates a Function under a `name` you give, the stage also
+ * claims a placeholder address, `service.alchemy-pending-<fqnHash>-<nameHash>`, so the
+ * next deploy after an interrupted create finds the service it left. Both
+ * show in `railway config partials list`. Destroy releases them. Releasing
+ * needs environment `ADMIN`: without it the claims stay, and the destroy
+ * logs the `railway config partials release` command an admin can run.
+ *
+ * **Example:** Take over a Function another named partial made (with `adopt` from `alchemy/AdoptPolicy`)
+ * ```typescript
+ * const job = yield* Railway.Function("Cleanup", {
+ *   project: site,
+ *   name: "cleanup",
+ *   source: `console.log("tick");`,
+ *   cronSchedule: "0 * * * *",
+ * }).pipe(adopt(true));
+ * ```
+ *
  * ### Module-scope declarations
  * Resource-valued props accept the resource or an Effect producing it.
  *
@@ -1240,6 +1266,7 @@ export const FunctionProvider = () =>
 
       const read = ({
         id,
+        fqn,
         olds,
         output,
         previous,
@@ -1263,13 +1290,6 @@ export const FunctionProvider = () =>
           const resolvedProjectId = projectId ?? "";
           const resolvedEnvId =
             environmentId ?? environmentIdOf(olds?.project) ?? output?.environmentId ?? "";
-          if (
-            output === undefined &&
-            previous?.serviceId === found.id &&
-            previous.environmentId === resolvedEnvId
-          ) {
-            return undefined;
-          }
           const instance =
             resolvedEnvId.length > 0 ? yield* getInstance(resolvedEnvId, found.id) : undefined;
           if (resolvedEnvId.length > 0 && instance === undefined) return undefined;
@@ -1347,6 +1367,21 @@ export const FunctionProvider = () =>
             }
             return attrs;
           }
+          const judged = yield* ownership.judgeFound(
+            {
+              kind: "service",
+              environmentId: attrs.environmentId,
+              name: attrs.name,
+              id: attrs.serviceId,
+              creator: { fqn },
+            },
+            attrs,
+          );
+          if (judged !== undefined && Unowned.is(judged)) return judged;
+          if (previous?.serviceId === found.id && previous.environmentId === resolvedEnvId) {
+            return undefined;
+          }
+          if (judged !== undefined) return judged;
           return olds?.name === undefined && matchesAlchemyPhysicalName(found.name)
             ? attrs
             : Unowned(attrs);
@@ -1354,7 +1389,7 @@ export const FunctionProvider = () =>
 
       return Function.Provider.of({
         stables: ["serviceId", "projectId", "environmentId"],
-        nuke: { dependsOn: ["Railway.Project"] },
+        nuke: { dependsOn: ["Railway.Project", "Railway.Environment", "Railway.Group"] },
 
         diff: Effect.fn(function* ({ news: desired, output }) {
           // Runtime exports are covered by the bundle hash, not evaluated
@@ -1585,89 +1620,110 @@ export const FunctionProvider = () =>
             [RPC_TOKEN_ENV]: rpcToken.length > 0 ? Redacted.make(rpcToken) : rpcToken,
           };
 
-          const resolveExisting = Effect.fnUntraced(function* (found: CloudService) {
+          const owned = {
+            kind: "service",
+            environmentId,
+            name,
+            creator: { fqn, userGiven: props.name !== undefined },
+          } as const;
+          const reconcile = { output, olds };
+          const resolveExisting = Effect.fnUntraced(function* (candidate: CloudService) {
             let attachSibling = false;
-            if (props.name !== undefined && matchesAlchemyPhysicalName(found.name)) {
-              const existingInstance = yield* getInstance(environmentId, found.id);
+            if (props.name !== undefined && matchesAlchemyPhysicalName(candidate.name)) {
+              const existingInstance = yield* getInstance(environmentId, candidate.id);
               attachSibling = existingInstance === undefined;
             }
-            return yield* resolveRacedCreate(found, {
-              name,
-              fqn,
+            return yield* resolveRacedCreate(candidate, {
+              target: owned,
               generated:
-                (props.name === undefined && matchesAlchemyPhysicalName(found.name)) ||
+                (props.name === undefined && matchesAlchemyPhysicalName(candidate.name)) ||
                 attachSibling,
               projectId,
               resourceType: "Railway.Function",
               logicalId: id,
+              reconcile,
             });
           });
-
-          let current: CloudService | undefined =
-            output?.serviceId !== undefined && output.serviceId.length > 0
-              ? yield* getById(output.serviceId)
-              : undefined;
-          if (current === undefined) {
-            if (!output?.serviceId) {
-              const found = yield* findByName(projectId, name);
-              if (found !== undefined) {
-                current = yield* resolveExisting(found);
+          const { current, existed, previousName } = yield* ownership.withCreateClaim(
+            { ...owned, id: output?.serviceId },
+            reconcile,
+            findByName(projectId, name).pipe(Effect.map((found) => found !== undefined)),
+          )(
+            Effect.gen(function* () {
+              let found: CloudService | undefined =
+                output?.serviceId !== undefined && output.serviceId.length > 0
+                  ? yield* getById(output.serviceId)
+                  : undefined;
+              if (found === undefined) {
+                if (!output?.serviceId) {
+                  const byName = yield* findByName(projectId, name);
+                  if (byName !== undefined) {
+                    found = yield* resolveExisting(byName);
+                  }
+                }
               }
-            }
-          }
 
-          const existed = current !== undefined;
-          if (current === undefined) {
-            const attemptCreate = serviceCreate({
-              projectId,
-              environmentId,
-              name,
-              source: { image },
-            }).pipe(
-              Effect.catchTag("RailwayNameTaken", (error) =>
-                findByName(projectId, name).pipe(
-                  Effect.repeat({
-                    schedule: Schedule.spaced("2 seconds"),
-                    until: (found) => found !== undefined,
-                    times: 5,
-                  }),
-                  Effect.flatMap(
-                    Effect.fnUntraced(function* (found) {
-                      if (found === undefined) return yield* error;
-                      return yield* resolveExisting(found);
+              const alreadyExisted = found !== undefined;
+              if (found === undefined) {
+                const attemptCreate = serviceCreate({
+                  projectId,
+                  environmentId,
+                  name,
+                  source: { image },
+                }).pipe(
+                  Effect.catchTag("RailwayNameTaken", (error) =>
+                    findByName(projectId, name).pipe(
+                      Effect.repeat({
+                        schedule: Schedule.spaced("2 seconds"),
+                        until: (existing) => existing !== undefined,
+                        times: 5,
+                      }),
+                      Effect.flatMap(
+                        Effect.fnUntraced(function* (existing) {
+                          if (existing === undefined) return yield* error;
+                          return yield* resolveExisting(existing);
+                        }),
+                      ),
+                    ),
+                  ),
+                );
+                found = yield* attemptCreate.pipe(
+                  // Concurrent same-name creates can fail with RailwayRequestProcessingError, and a
+                  // dropped connection raises RailwayNoResponse (or a statusless
+                  // GraphQLTransportError); read back before retrying once.
+                  Effect.catchIf(
+                    (error) =>
+                      error._tag === "RailwayRequestProcessingError" || isNoResponse(error),
+                    Effect.fnUntraced(function* () {
+                      const existing = yield* findByName(projectId, name).pipe(
+                        Effect.repeat({
+                          schedule: Schedule.spaced("1 second"),
+                          until: (row) => row !== undefined,
+                          times: 3,
+                        }),
+                      );
+                      if (existing === undefined) return yield* attemptCreate;
+                      return yield* resolveExisting(existing);
                     }),
                   ),
-                ),
-              ),
-            );
-            current = yield* attemptCreate.pipe(
-              // Concurrent same-name creates can fail with RailwayRequestProcessingError, and a
-              // dropped connection raises RailwayNoResponse (or a statusless GraphQLTransportError);
-              // read back before retrying once.
-              Effect.catchIf(
-                (error) => error._tag === "RailwayRequestProcessingError" || isNoResponse(error),
-                Effect.fnUntraced(function* () {
-                  const found = yield* findByName(projectId, name).pipe(
-                    Effect.repeat({
-                      schedule: Schedule.spaced("1 second"),
-                      until: (found) => found !== undefined,
-                      times: 3,
-                    }),
-                  );
-                  if (found === undefined) return yield* attemptCreate;
-                  return yield* resolveExisting(found);
-                }),
-              ),
-            );
-          }
+                );
+              }
+              if (found === undefined || isGoneService(found)) {
+                return yield* new FunctionNotCreated({ resourceName: name, projectId });
+              }
+              const previousName = found.name;
+              if (found.name !== name) {
+                yield* ownership.beforeRename(
+                  { ...owned, name: found.name, id: found.id },
+                  reconcile,
+                );
+                found = yield* serviceUpdate(found.id, name);
+              }
+              return { current: found, existed: alreadyExisted, previousName };
+            }),
+          );
 
-          if (current === undefined || isGoneService(current)) {
-            return yield* new FunctionNotCreated({ resourceName: name, projectId });
-          }
-
-          if (current.name !== name) {
-            current = yield* serviceUpdate(current.id, name);
-          }
+          yield* ownership.afterCreate({ ...owned, id: output?.serviceId }, current.id, reconcile);
 
           // The service instance must exist in this environment before a
           // domain can be generated.
@@ -1849,11 +1905,17 @@ export const FunctionProvider = () =>
             });
           }
 
+          let mountAdopt = false;
+          if (bound.mounts.length > 0) {
+            mountAdopt = yield* ownership.resolveAdopt(fqn);
+          }
           const mountsChanged = yield* syncMounts({
             environmentId,
             projectId,
             serviceId: current.id,
             mounts: bound.mounts,
+            resourceType: "Railway.Function",
+            adopt: mountAdopt,
           });
           if (mountsChanged) {
             knownConfig = undefined;
@@ -2065,7 +2127,7 @@ export const FunctionProvider = () =>
                   { known: !(postPatched || superseded), projectId },
                 );
 
-          return toAttrs({
+          const attrs = toAttrs({
             service: current,
             privateHost,
             instance,
@@ -2082,11 +2144,27 @@ export const FunctionProvider = () =>
             limits,
             boundEnvKeys: Object.keys(bound.env),
           });
+          yield* ownership.releasePreviousNames(owned, [
+            previousName,
+            output !== undefined && output.serviceId.length > 0 ? output.name : undefined,
+          ]);
+          return attrs;
         }),
 
-        delete: Effect.fn(function* ({ output }) {
+        delete: Effect.fn(function* ({ fqn, output, force }) {
           const serviceId = output.serviceId;
           if (serviceId.length === 0) return;
+          const owned = {
+            kind: "service",
+            environmentId: output.environmentId,
+            name: output.name,
+            id: serviceId,
+            creator: { fqn },
+          } as const;
+          yield* ownership.beforeDelete(owned, {
+            force,
+            isGone: serviceInstanceGone(output.environmentId, serviceId),
+          });
           yield* deleteServiceInEnvironment({
             serviceId,
             environmentId: output.environmentId,
@@ -2094,6 +2172,7 @@ export const FunctionProvider = () =>
             resourceType: "Function",
             resourceName: output.name,
           });
+          yield* ownership.afterDelete(owned, { force });
         }),
       });
     }),

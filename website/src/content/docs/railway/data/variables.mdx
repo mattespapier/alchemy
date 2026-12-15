@@ -183,7 +183,7 @@ Railway interpolates by service **name**. Set `name` on
 Postgres/Service to the LogicalId if the template must resolve to
 that service.
 
-## Sealed variables and conflicts
+## Sealed variables, conflicts, and IaC ownership
 
 Railway never returns a **sealed** variable's plaintext value. When a
 managed `Railway.Variable` is sealed, a deploy with an unchanged `value`
@@ -193,6 +193,11 @@ changed `value` overwrites it while keeping the variable sealed.
 Declaring two `Railway.Variable` resources with the same `name` in the
 same scope (the same project, environment, and optional service) fails
 with `Railway.VariableConflict`.
+
+Alchemy claims shared variables in Railway's IaC ownership map at
+`sharedVariable.<name>` under the stage's named partial (service-scoped
+variables are covered by their service's `service.<name>` claim). See
+[Migrate from Railway IaC](/railway/migrate-from-railway-iac).
 
 ## Environment
 

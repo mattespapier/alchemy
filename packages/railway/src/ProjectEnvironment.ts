@@ -20,7 +20,8 @@ import {
   projectIdOf,
 } from "./GraphQL.ts";
 import { deleteVolumeIfOrphaned } from "./internal/environmentVolume.ts";
-import { refuseRacedCreate, resolveAdopt } from "./internal/racedCreate.ts";
+import * as ownership from "./internal/ownershipClaims.ts";
+import { refuseRacedCreate } from "./internal/racedCreate.ts";
 import {
   createRailwayEnvironmentName,
   matchesAlchemyEnvironmentName,
@@ -235,6 +236,12 @@ const resolveEnvironmentProps = (
  * An environment created outside Alchemy under the same explicit `name` is
  * never taken over silently. A deploy with no recorded state fails with
  * `OwnedBySomeoneElse` unless you opt in with `--adopt` (or `adopt(true)`).
+ *
+ * ### Destroying a shared environment <!-- api-prose -->
+ * Before deleting an Environment, Alchemy checks its Railway IaC partial claims
+ * for objects owned by other stages or tools. If any foreign claim holds live
+ * objects, destroy fails with `Railway.EnvironmentInUse` before deleting the
+ * environment.
  *
  * @resource
  * @product Project
@@ -490,7 +497,11 @@ export const EnvironmentProvider = () =>
       const name = yield* resolveName(id, props.name, output?.name);
 
       const claimRaced = Effect.fnUntraced(function* (found: CloudEnvironment | undefined) {
-        if (found === undefined || props.name === undefined || (yield* resolveAdopt(fqn))) {
+        if (
+          found === undefined ||
+          props.name === undefined ||
+          (yield* ownership.resolveAdopt(fqn))
+        ) {
           return found;
         }
         return yield* refuseRacedCreate(found, {
@@ -533,7 +544,7 @@ export const EnvironmentProvider = () =>
                     if (found === undefined) {
                       return yield* failNothingFound(error, "Railway.Environment", name);
                     }
-                    const adopt = yield* resolveAdopt(fqn);
+                    const adopt = yield* ownership.resolveAdopt(fqn);
                     if (
                       storedId !== undefined &&
                       (error._tag === "RailwayNameTaken" || props.name !== undefined) &&
@@ -569,9 +580,13 @@ export const EnvironmentProvider = () =>
       return toAttrs(current, { name, projectId });
     }),
 
-    delete: Effect.fn(function* ({ output }) {
+    delete: Effect.fn(function* ({ output, force }) {
       const environmentId = output.environmentId;
       if (environmentId.length === 0) return;
+      yield* ownership.beforeDelete(
+        { kind: "environment", environmentId, name: output.name, projectId: output.projectId },
+        { force },
+      );
       const gone = getById(environmentId, output.projectId).pipe(
         Effect.map((env) => env === undefined),
       );

@@ -997,6 +997,29 @@ const createServiceRuntimeContext = (id: string): ServiceRuntimeContext => {
  * ) {}
  * ```
  *
+ * ### Railway Infrastructure as Code ownership
+ * Alchemy claims ownership of the Service's name under this stage's named
+ * partial, `alchemy-<stack>-<stage>-<hash>`, so `railway config apply`
+ * leaves it alone. A name another partial claims fails with
+ * `Railway.OwnershipConflict`. An existing Service with no state, under a
+ * foreign claim or a name Alchemy did not generate, is taken over only with
+ * `--adopt` (or `adopt(true)`), which also moves the claim to this stage.
+ * While it creates a Service under a `name` you give, the stage also
+ * claims a placeholder address, `service.alchemy-pending-<fqnHash>-<nameHash>`, so the
+ * next deploy after an interrupted create finds the service it left. Both
+ * show in `railway config partials list`. Destroy releases them. Releasing
+ * needs environment `ADMIN`: without it the claims stay, and the destroy
+ * logs the `railway config partials release` command an admin can run.
+ *
+ * **Example:** Take over a Service another named partial made (with `adopt` from `alchemy/AdoptPolicy`)
+ * ```typescript
+ * const worker = yield* Railway.Service("Worker", {
+ *   project: site,
+ *   name: "worker",
+ *   image: "ghcr.io/acme/worker:1",
+ * }).pipe(adopt(true));
+ * ```
+ *
  * ### Reference an existing Service
  * `Railway.Service.lookup` finds a service this stack does not manage, by
  * name in a project or by id, and its instance in an environment. Pass it

@@ -15,7 +15,7 @@ import {
   sandboxCheckpoints,
   type CloudCheckpoint,
 } from "./GraphQL.ts";
-import { resolveAdopt } from "./internal/racedCreate.ts";
+import * as ownership from "./internal/ownershipClaims.ts";
 import { createRailwayName } from "./Metadata.ts";
 import { listInOwnedProjects } from "./Project.ts";
 import type { Providers } from "./Providers.ts";
@@ -107,6 +107,12 @@ export type SandboxCheckpoint = Resource<
  * }).pipe(Alchemy.AdoptPolicy.adopt(true));
  * ```
  *
+ * ### Railway Infrastructure as Code ownership <!-- api-prose -->
+ * Alchemy claims the checkpoint at `sandboxCheckpoint.<sandboxCheckpointId>`
+ * under this stage's named partial, `alchemy-<stack>-<stage>-<hash>`, and moves
+ * the claim when a rename changes the id. An existing checkpoint under another
+ * partial's claim is taken over only with `--adopt`. Destroy releases the claim.
+ *
  * @see https://docs.railway.com/sandboxes#checkpoints
  *
  * @resource
@@ -169,6 +175,11 @@ const observeUnrecordedCheckpoint = Effect.fn(function* (input: {
   const found = items.find((item) => item.key === name);
   if (found === undefined) return undefined;
   const attrs = toAttrs(found, input.props?.sandbox?.sandboxId);
+  const judged = yield* ownership.judgeFound(
+    { kind: "sandboxCheckpoint", environmentId, name: found.key, id: found.id },
+    attrs,
+  );
+  if (judged !== undefined) return judged;
   if (found.key === generatedName) return attrs;
   // A delete-first replacement that keeps its name finds the generation it replaces.
   return unownedUnlessPrevious(
@@ -243,48 +254,72 @@ export const SandboxCheckpointProvider = () =>
         ).pipe(Effect.map((nested) => nested.flat())),
       ),
 
-    reconcile: Effect.fn(function* ({ id, fqn, news, output }) {
+    reconcile: Effect.fn(function* ({ id, fqn, news, olds, output }) {
       const { sandboxId, environmentId } = news.sandbox;
       const generatedName = yield* createRailwayName(id);
       const name = news.name ?? generatedName;
-      const adopt = yield* resolveAdopt(fqn);
+      const adopt = yield* ownership.resolveAdopt(fqn);
       const items = yield* sandboxCheckpoints(environmentId);
-      let current = output
+      let found = output
         ? items.find((item) => item.id === output.sandboxCheckpointId)
         : items.find((item) => item.key === name);
       if (
-        current !== undefined &&
-        (output ? !sameCapture(current, output) : current.key !== generatedName && !adopt)
+        found !== undefined &&
+        (output ? !sameCapture(found, output) : found.key !== generatedName && !adopt)
       ) {
-        return yield* conflict(id, current.key);
+        return yield* conflict(id, found.key);
       }
       const target = items.find((item) => item.key === name);
-      if (target !== undefined && target.id !== current?.id) {
+      if (target !== undefined && target.id !== found?.id) {
         // Rename can succeed before state persistence; capture time survives it.
-        if (
-          output !== undefined &&
-          current === undefined &&
-          target.createdAt === output.createdAt
-        ) {
-          current = target;
+        if (output !== undefined && found === undefined && target.createdAt === output.createdAt) {
+          found = target;
         } else {
           return yield* conflict(id, name);
         }
       }
-      if (current === undefined) {
+      const owned = {
+        kind: "sandboxCheckpoint",
+        environmentId,
+        creator: { fqn },
+      } as const;
+      const reconcile = { output, olds };
+      let current: CloudCheckpoint;
+      if (found === undefined) {
         current = yield* sandboxCheckpointCreate({ environmentId, sandboxId, name });
+      } else if (found.key !== name) {
+        yield* ownership.beforeRename({ ...owned, name: found.key, id: found.id }, reconcile);
+        current = yield* sandboxCheckpointRename({ environmentId, id: found.id, name });
+      } else {
+        current = found;
       }
-      if (current.key !== name) {
-        current = yield* sandboxCheckpointRename({ environmentId, id: current.id, name });
+      if (output === undefined || output.sandboxCheckpointId === current.id) {
+        yield* ownership.beforeCreate({ ...owned, name: current.key, id: current.id }, reconcile);
+      } else {
+        yield* ownership.afterCreate(
+          { ...owned, name: current.key, id: output.sandboxCheckpointId },
+          current.id,
+          reconcile,
+        );
       }
       return toAttrs(current, sandboxId);
     }),
 
-    delete: Effect.fn(function* ({ id, olds, output }) {
+    delete: Effect.fn(function* ({ id, olds, output, force }) {
+      const owned = {
+        kind: "sandboxCheckpoint",
+        environmentId: output.environmentId,
+        name: output.name,
+        id: output.sandboxCheckpointId,
+      } as const;
+      yield* ownership.beforeDelete(owned, { force });
       const items = yield* sandboxCheckpoints(output.environmentId);
       const current = yield* findRecordedCheckpoint(id, olds, output, items);
       if (current === undefined || current.createdAt !== output.createdAt) {
-        return;
+        return yield* ownership.afterDelete(owned, { force });
+      }
+      if (current.id !== output.sandboxCheckpointId) {
+        yield* ownership.beforeDelete({ ...owned, id: current.id }, { force });
       }
       yield* sandboxCheckpointDelete({ environmentId: output.environmentId, id: current.id });
       yield* waitUntilDeleted(
@@ -298,5 +333,9 @@ export const SandboxCheckpointProvider = () =>
         ),
         10,
       );
+      yield* ownership.afterDelete(owned, {
+        alongside: current.id !== output.sandboxCheckpointId ? [{ ...owned, id: current.id }] : [],
+        force,
+      });
     }),
   });

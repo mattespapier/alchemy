@@ -30,7 +30,8 @@ import {
   projectIdOf,
 } from "./GraphQL.ts";
 import { RailwayClientState, type VolumeScheduleSetter } from "./internal/clientState.ts";
-import { refuseRacedCreate, resolveAdopt } from "./internal/racedCreate.ts";
+import * as ownership from "./internal/ownershipClaims.ts";
+import { refuseRacedCreate } from "./internal/racedCreate.ts";
 import { createRailwayName, matchesAlchemyPhysicalName } from "./Metadata.ts";
 import { listInOwnedProjects } from "./Project.ts";
 import type { Providers } from "./Providers.ts";
@@ -319,6 +320,12 @@ const VolumeBackupResource = Resource<VolumeBackup>("Railway.VolumeBackup");
  *   volume: Data,
  * });
  * ```
+ *
+ * :::caution[Foreign-owned Volumes require `--adopt`]
+ * Targeting a Volume owned by another Railway IaC partial fails with
+ * `OwnedBySomeoneElse` unless you pass `--adopt` or wrap the VolumeBackup in
+ * `adopt(true)`.
+ * :::
  *
  * @resource
  * @product Volume
@@ -1066,7 +1073,18 @@ export const VolumeBackupProvider = () =>
       "environmentId",
       "createdAt",
     ],
-    nuke: { dependsOn: ["Railway.Volume", "Railway.Project"] },
+    nuke: {
+      dependsOn: [
+        "Railway.Volume",
+        "Railway.Postgres",
+        "Railway.MySQL",
+        "Railway.Mongo",
+        "Railway.Redis",
+        "Railway.Template",
+        "Railway.Environment",
+        "Railway.Project",
+      ],
+    },
 
     diff: Effect.fn(function* ({ id, news, olds, output }) {
       if (news === undefined || output === undefined) return undefined;
@@ -1250,6 +1268,16 @@ export const VolumeBackupProvider = () =>
       const resolvedVolumeId = instance?.volumeId ?? volumeId;
       const resolvedProjectId = instance?.volume.projectId ?? projectId;
       const resolvedEnvironmentId = instance?.environmentId ?? environmentId;
+      const adoptTarget = yield* ownership.resolveAdopt(fqn);
+      yield* ownership.beforeWriteToVolume(
+        {
+          environmentId: resolvedEnvironmentId,
+          volumeId: resolvedVolumeId,
+          volumeName: instance?.volume.name,
+          resourceType: "Railway.VolumeBackup",
+        },
+        { adopt: adoptTarget },
+      );
 
       const guardColdAdoption = Effect.fnUntraced(function* (found: CloudBackup) {
         if (
@@ -1260,7 +1288,7 @@ export const VolumeBackupProvider = () =>
         }
         const adoptable =
           (props.name === undefined && matchesAlchemyPhysicalName(found.name ?? undefined)) ||
-          (yield* resolveAdopt(fqn));
+          adoptTarget;
         if (!adoptable) {
           return yield* refuseRacedCreate(
             { id: found.id },
@@ -1353,11 +1381,25 @@ export const VolumeBackupProvider = () =>
       });
     }),
 
-    delete: Effect.fn(function* ({ fqn, instanceId, olds, output }) {
+    delete: Effect.fn(function* ({ fqn, instanceId, olds, output, force }) {
       const volumeInstanceBackupId = output.volumeInstanceBackupId;
       const volumeInstanceId = output.volumeInstanceId;
       if (volumeInstanceBackupId.length === 0 || volumeInstanceId.length === 0) {
         return;
+      }
+      if (force === true) {
+        const instance = yield* getByInstanceId(volumeInstanceId);
+        if (instance !== undefined && !isGoneInstance(instance)) {
+          yield* ownership.beforeWriteToVolume(
+            {
+              environmentId: instance.environmentId,
+              volumeId: instance.volumeId,
+              volumeName: instance.volume.name,
+              resourceType: "Railway.VolumeBackup",
+            },
+            { adopt: false, force },
+          );
+        }
       }
       if (instanceId.length > 0) {
         yield* withScheduleLock(

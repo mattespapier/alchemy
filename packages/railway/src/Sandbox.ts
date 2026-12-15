@@ -51,7 +51,7 @@ import {
   waitUntilDeleted,
   type CloudCheckpoint,
 } from "./GraphQL.ts";
-import { matchesAlchemyPhysicalName } from "./Metadata.ts";
+import * as ownership from "./internal/ownershipClaims.ts";
 import { isRailwayHost } from "./MountVolume.ts";
 import { listInOwnedProjects } from "./Project.ts";
 import type { Providers } from "./Providers.ts";
@@ -364,6 +364,12 @@ const SandboxResource = Resource<Sandbox>("Railway.Sandbox");
  *   command: "echo hello",
  * });
  * ```
+ *
+ * ### Railway Infrastructure as Code ownership <!-- api-prose -->
+ * Alchemy claims the sandbox at `sandbox.<sandboxId>` under this stage's
+ * named partial, `alchemy-<stack>-<stage>-<hash>`, as soon as Railway returns
+ * its id. A sandbox has no name, so the claim is what marks it as Alchemy's
+ * for `alchemy nuke`. Destroy releases the claim.
  *
  * ### Module-scope declarations
  * Resource-valued props accept the resource or an Effect producing it.
@@ -1170,7 +1176,7 @@ export const ExecHttp = Layer.effect(
 export const SandboxProvider = () =>
   Provider.succeed(Sandbox, {
     stables: ["sandboxId", "environmentId", "createdAt", "region"],
-    nuke: { dependsOn: ["Railway.Project"] },
+    nuke: { dependsOn: ["Railway.Project", "Railway.Environment"] },
 
     diff: Effect.fn(function* ({ news, olds, output }) {
       if (news === undefined || output === undefined) return undefined;
@@ -1241,22 +1247,25 @@ export const SandboxProvider = () =>
     list: () =>
       listInOwnedProjects(
         "sandbox",
-        ({ project, environmentIds }) =>
-          !matchesAlchemyPhysicalName(project.name)
-            ? Effect.succeed([] as Sandbox["Attributes"][])
-            : Effect.forEach(environmentIds, (environmentId) =>
-                environmentSandboxes(environmentId).pipe(
-                  Effect.map((sandboxes) =>
-                    sandboxes
-                      .filter((sandbox) => !isGone(sandbox) && sandbox.status !== "DESTROYING")
-                      .map((sandbox) => toAttrs(sandbox, { projectId: project.projectId })),
-                  ),
-                ),
-              ).pipe(Effect.map((nested) => nested.flat())),
+        ({ project, environmentIds, owns }) =>
+          Effect.forEach(environmentIds, (environmentId) =>
+            environmentSandboxes(environmentId).pipe(
+              Effect.map((sandboxes) =>
+                sandboxes
+                  .filter(
+                    (sandbox) =>
+                      !isGone(sandbox) &&
+                      sandbox.status !== "DESTROYING" &&
+                      owns("sandbox", { id: sandbox.id, name: "" }, environmentId),
+                  )
+                  .map((sandbox) => toAttrs(sandbox, { projectId: project.projectId })),
+              ),
+            ),
+          ).pipe(Effect.map((nested) => nested.flat())),
         (row) => row.sandboxId,
       ),
 
-    reconcile: Effect.fn(function* ({ news, output }) {
+    reconcile: Effect.fn(function* ({ fqn, news, olds, output }) {
       const props = news;
       const environmentId = environmentIdOf(props.environment) ?? output?.environmentId;
       if (environmentId === undefined) {
@@ -1266,6 +1275,8 @@ export const SandboxProvider = () =>
         });
       }
       const projectId = projectIdOf(props.environment) ?? output?.projectId;
+      const owned = { kind: "sandbox", environmentId, name: "", creator: { fqn } } as const;
+      const reconcile = { output, olds };
 
       let current: CloudSandbox | undefined =
         output?.sandboxId !== undefined && output.sandboxId.length > 0
@@ -1300,49 +1311,59 @@ export const SandboxProvider = () =>
             ? { variables: Redacted.make(unwrapVariables(props.variables)) }
             : {}),
         });
-        // Nothing records the new id yet, so destroy a sandbox that is never ready.
-        current = isGone(created)
-          ? undefined
-          : yield* (
-              created.status === "RUNNING"
-                ? Effect.succeed(created)
-                : waitUntilRunning(environmentId, created.id)
-            ).pipe(
-              Effect.onExit((exit) =>
-                Exit.isSuccess(exit)
-                  ? Effect.void
-                  : Effect.uninterruptible(
-                      sandboxDestroy(environmentId, created.id).pipe(
-                        Effect.catchCause((cause) =>
-                          Effect.logWarning(
-                            `Failed to roll back orphan Railway sandbox ${created.id}`,
-                            cause,
-                          ),
-                        ),
+        if (isGone(created)) {
+          return yield* new SandboxNotCreated({ environmentId });
+        }
+        const made = { ...owned, id: created.id };
+        // Nothing records the new id yet, so destroy a sandbox that is never claimed or ready,
+        // and release `sandbox.<id>` only after destroy succeeds or confirms it is gone.
+        current = yield* Effect.gen(function* () {
+          yield* ownership.beforeCreate(made, reconcile);
+          return created.status === "RUNNING"
+            ? created
+            : yield* waitUntilRunning(environmentId, created.id);
+        }).pipe(
+          Effect.onExit((exit) =>
+            Exit.isSuccess(exit)
+              ? Effect.void
+              : Effect.uninterruptible(
+                  sandboxDestroy(environmentId, created.id).pipe(
+                    Effect.andThen(ownership.afterDelete(made)),
+                    Effect.catchCause((cause) =>
+                      Effect.logWarning(
+                        `Failed to roll back orphan Railway sandbox ${created.id}`,
+                        cause,
                       ),
                     ),
-              ),
-            );
-      } else if (current.status !== "RUNNING" && current.status !== "FAILED") {
-        current = yield* waitUntilRunning(environmentId, current.id);
-      }
-
-      if (current === undefined || isGone(current)) {
-        return yield* new SandboxNotCreated({ environmentId });
-      }
-      if (current.status === "FAILED") {
-        return yield* new SandboxFailed({ sandboxId: current.id, status: current.status });
+                  ),
+                ),
+          ),
+        );
+        if (output?.sandboxId && output.sandboxId !== current.id) {
+          yield* ownership.afterDelete({ ...owned, id: output.sandboxId });
+        }
+      } else {
+        yield* ownership.beforeCreate({ ...owned, id: current.id }, reconcile);
+        if (current.status !== "RUNNING" && current.status !== "FAILED") {
+          current = yield* waitUntilRunning(environmentId, current.id);
+        }
+        if (current.status === "FAILED") {
+          return yield* new SandboxFailed({ sandboxId: current.id, status: current.status });
+        }
       }
 
       return toAttrs(current, { projectId });
     }),
 
-    delete: Effect.fn(function* ({ output }) {
+    delete: Effect.fn(function* ({ output, force }) {
       const sandboxId = output.sandboxId;
       const environmentId = output.environmentId;
       if (sandboxId.length === 0 || environmentId.length === 0) return;
+      const owned = { kind: "sandbox", environmentId, name: "", id: sandboxId } as const;
+      yield* ownership.beforeDelete(owned, { force });
       // A missing sandbox is answered with `null`, not an error.
       yield* sandboxDestroy(environmentId, sandboxId);
       yield* waitUntilGone(environmentId, sandboxId);
+      yield* ownership.afterDelete(owned, { force });
     }),
   });

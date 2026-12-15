@@ -217,7 +217,8 @@ export interface RailwayPartitionOptions {
  * case keeps its own Partition, through `suitePartition` and `test.provider`,
  * when it changes state the whole environment shares: it forks, renames
  * or deletes an environment, writes the environment's config or
- * shared variables, or counts what the environment holds.
+ * shared variables, claims addresses in its IaC partials, or counts what the
+ * environment holds.
  *
  * `name` names the file's partition stack, unique among the files of the
  * suite, such as `Service` for `Service.test.ts`.

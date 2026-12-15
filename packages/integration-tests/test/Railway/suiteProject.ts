@@ -8,7 +8,8 @@ import { Environment } from "@alchemy.run/railway/ProjectEnvironment";
  * tests pass it as `project:` so `stack.destroy()` cannot delete it.
  *
  * Its name is not one Alchemy generates, so `pnpm nuke` never deletes the
- * project.
+ * project. Child `list()`s still walk it while a test stage claims something
+ * in it, so nuke deletes the claimed resources a failed run leaves here.
  */
 import { Query } from "@distilled.cloud/core/query";
 import { GraphQLLive, Railway } from "@distilled.cloud/railway";

@@ -8,6 +8,7 @@ import { deleteServiceInEnvironment, projectGroups, waitForPatches } from "../Gr
 import { createRailwayName } from "../Metadata.ts";
 import { withEnvironmentConfigLock } from "../transient.ts";
 import {
+  clusterMemberTargets,
   deleteDatabaseGroups,
   discardStagedDatabaseChanges,
   hasStagedPatchContent,
@@ -34,6 +35,7 @@ import {
   type TemplateServiceConfig,
 } from "./databaseService.ts";
 import { deleteVolumeInEnvironment } from "./environmentVolume.ts";
+import * as ownership from "./ownershipClaims.ts";
 import { type CloudService, getById, listLiveProjectServices } from "./serviceQueries.ts";
 
 const PRE_CLUSTER_BACKUP_NAME = "alchemy-before-ha";
@@ -144,7 +146,10 @@ const withStagedEnvironmentRollback = <A, E, R, RollbackA, RollbackE, R2>(option
   readonly environmentId: string;
   readonly resource: string;
   readonly rollback: Effect.Effect<RollbackA, RollbackE, R2>;
-  readonly effect: (markStaged: Effect.Effect<void>) => Effect.Effect<A, E, R>;
+  readonly effect: (
+    markStaged: Effect.Effect<void>,
+    disarmRollback: Effect.Effect<void>,
+  ) => Effect.Effect<A, E, R>;
 }): Effect.Effect<A, E, R | R2> =>
   withEnvironmentStagingLock(
     options.environmentId,
@@ -153,7 +158,10 @@ const withStagedEnvironmentRollback = <A, E, R, RollbackA, RollbackE, R2>(option
       const markStaged = Effect.sync(() => {
         staged = true;
       });
-      return yield* options.effect(markStaged).pipe(
+      const disarmRollback = Effect.sync(() => {
+        staged = false;
+      });
+      return yield* options.effect(markStaged, disarmRollback).pipe(
         Effect.onExit((exit) =>
           !Exit.isSuccess(exit) && staged
             ? Effect.uninterruptible(
@@ -1047,9 +1055,10 @@ export const splitResumedHighAvailabilityChanges = (
  * Unified HA conversion shared by Postgres, MySQL, Redis, and Mongo:
  * resumes an interrupted staged conversion or validates eligibility, backs up
  * the root volume, clears custom start commands, stages the HA template, names
- * its newly created group(s), commits, waits for the commit workflow OUTSIDE
- * the rollback scope, polls for the live cluster, and waits for every member
- * to finish deploying.
+ * its newly created group(s), commits, disarms rollback while waiting for the
+ * commit workflow under the environment config lock, polls for the live
+ * cluster, claims its groups and members, and waits for every member to finish
+ * deploying.
  */
 export const enableHighAvailability = <
   Cluster,
@@ -1075,6 +1084,7 @@ export const enableHighAvailability = <
   UnreadyR = never,
 >(input: {
   readonly engine: "Postgres" | "MySQL" | "Redis" | "Mongo";
+  readonly fqn: string;
   readonly projectId: string;
   readonly environmentId: string;
   readonly serviceId: string;
@@ -1180,7 +1190,7 @@ export const enableHighAvailability = <
       return { projectGroupIds, configGroupIds, committedConfig };
     });
 
-    const committed = yield* withStagedEnvironmentRollback({
+    const { groupIds: committedGroupIds } = yield* withStagedEnvironmentRollback({
       environmentId,
       resource,
       rollback: Effect.suspend(() =>
@@ -1217,7 +1227,7 @@ export const enableHighAvailability = <
           });
         }),
       ),
-      effect: (markStaged) =>
+      effect: (markStaged, disarmRollback) =>
         Effect.gen(function* () {
           const commitMatchedStaged = (
             patch: EnvironmentConfig | null | undefined,
@@ -1237,7 +1247,14 @@ export const enableHighAvailability = <
                   ),
                 });
               }
-              return yield* commitStagedChanges(environmentId, input.commitMessage);
+              const workflowId = yield* commitStagedChanges(environmentId, input.commitMessage);
+              yield* disarmRollback;
+              // Hold the environment config lock across the commit workflow so
+              // concurrent environmentApplyChangeSet writes do not hit stale ETags.
+              yield* input.awaitWorkflow(workflowId, input.commitStep ?? input.commitMessage);
+              return {
+                groupIds: groupIds.filter((groupId) => !existingGroupIds!.has(groupId)),
+              };
             });
 
           let initialStaged =
@@ -1299,13 +1316,11 @@ export const enableHighAvailability = <
                     committedConfig?.volumes?.[id] == null,
                 );
                 yield* markStaged;
-                return {
-                  workflowId: yield* commitMatchedStaged(patch, parts.groupIds),
-                };
+                return yield* commitMatchedStaged(patch, parts.groupIds);
               }),
             );
             if (resumedCommit !== undefined) {
-              return resumedCommit.workflowId;
+              return resumedCommit;
             }
           }
 
@@ -1446,10 +1461,6 @@ export const enableHighAvailability = <
         }),
     });
 
-    // Post-commit wait runs outside withStagedEnvironmentRollback so a timeout
-    // or interrupt never deletes live committed cluster members.
-    yield* input.awaitWorkflow(committed, input.commitStep ?? input.commitMessage);
-
     const cluster = yield* input.readCluster.pipe(
       Effect.repeat({
         until: (found) => found !== undefined,
@@ -1458,11 +1469,21 @@ export const enableHighAvailability = <
       }),
       Effect.filterOrFail((found): found is Cluster => found !== undefined, input.onClusterTimeout),
     );
+    const memberIds = input.memberIdsOf(cluster);
+    if (memberIds.length > 0 || committedGroupIds.length > 0) {
+      yield* ownership.claimCluster(
+        { environmentId, fqn: input.fqn },
+        {
+          members: clusterMemberTargets(environmentId, projectId, memberIds),
+          groupIds: committedGroupIds,
+        },
+      );
+    }
     const unready = yield* waitForCluster({
       environmentId,
       rootId: serviceId,
       rootDeploymentBefore,
-      memberIds: input.memberIdsOf(cluster),
+      memberIds,
     });
     if (unready.length > 0) {
       return yield* input.onUnready(unready);
@@ -1518,6 +1539,7 @@ const cleanupDetachedClusterMembers = <
   GroupIdsR = never,
 >(input: {
   readonly resourceType: "Postgres" | "MySQL" | "Redis" | "Mongo";
+  readonly fqn: string;
   readonly projectId: string;
   readonly environmentId: string;
   readonly memberIds: ReadonlyArray<string>;
@@ -1534,6 +1556,10 @@ const cleanupDetachedClusterMembers = <
     readonly members: ReadonlyArray<CloudService | undefined>;
     readonly memberVolumes: ReadonlyArray<CloudInstance>;
     readonly volumeIds: ReadonlyArray<string>;
+  };
+  readonly preChecked?: {
+    readonly memberTargets: ReadonlyArray<ownership.OwnedTarget>;
+    readonly groupIds: ReadonlyArray<string>;
   };
 }) =>
   Effect.gen(function* () {
@@ -1557,6 +1583,32 @@ const cleanupDetachedClusterMembers = <
     const resolvedGroupIds: ReadonlyArray<string> = Effect.isEffect(input.groupIds)
       ? yield* input.groupIds
       : input.groupIds;
+    const memberTargets =
+      input.preChecked !== undefined
+        ? input.preChecked.memberTargets
+        : yield* clusterMemberTargets(environmentId, projectId, memberIds, clusterVolumeIds, {
+            members,
+            volumes: memberVolumes,
+          });
+    if (input.preChecked === undefined) {
+      if (memberTargets.length > 0 || resolvedGroupIds.length > 0) {
+        yield* ownership.beforeDeleteCluster(
+          { environmentId, fqn: input.fqn },
+          { members: memberTargets, groupIds: resolvedGroupIds },
+          { force: undefined },
+        );
+      }
+    } else {
+      const preCheckedGroupIds = input.preChecked.groupIds;
+      const newGroupIds = resolvedGroupIds.filter((id) => !preCheckedGroupIds.includes(id));
+      if (newGroupIds.length > 0) {
+        yield* ownership.beforeDeleteCluster(
+          { environmentId, fqn: input.fqn },
+          { members: [], groupIds: newGroupIds },
+          { force: undefined },
+        );
+      }
+    }
     yield* Effect.forEach(
       members,
       (member) =>
@@ -1593,6 +1645,10 @@ const cleanupDetachedClusterMembers = <
         awaitWorkflow: input.awaitGroupWorkflow,
       });
     }
+    yield* ownership.releaseCluster(
+      { environmentId, fqn: input.fqn },
+      { members: memberTargets, groupIds: resolvedGroupIds },
+    );
   });
 
 /**
@@ -1602,6 +1658,7 @@ const cleanupDetachedClusterMembers = <
  */
 export const cleanupRecordedHighAvailability = <AwaitE = never, AwaitR = never>(input: {
   readonly resourceType: "Postgres" | "MySQL" | "Redis" | "Mongo";
+  readonly fqn: string;
   readonly projectId: string;
   readonly environmentId: string;
   readonly recorded: {
@@ -1629,6 +1686,7 @@ export const cleanupRecordedHighAvailability = <AwaitE = never, AwaitR = never>(
   ].filter((groupId) => groupId !== input.excludeGroupId);
   return cleanupDetachedClusterMembers({
     resourceType: input.resourceType,
+    fqn: input.fqn,
     projectId: input.projectId,
     environmentId: input.environmentId,
     memberIds: [
@@ -1660,6 +1718,7 @@ export const disableHighAvailability = <
   GroupIdsR = never,
 >(input: {
   readonly resourceType: "Postgres" | "MySQL" | "Redis" | "Mongo";
+  readonly fqn: string;
   readonly projectId: string;
   readonly environmentId: string;
   readonly serviceId: string;
@@ -1690,13 +1749,6 @@ export const disableHighAvailability = <
 }) =>
   Effect.gen(function* () {
     const { projectId, environmentId, serviceId, memberIds, clusterVolumeIds } = input;
-    const preRevertGroupIds: ReadonlyArray<string> =
-      input.initialGroupIds ??
-      (Effect.isEffect(input.groupIds)
-        ? input.groupId !== undefined
-          ? [input.groupId]
-          : []
-        : input.groupIds);
     const members = yield* Effect.forEach(memberIds, getById, { concurrency: 4 });
     const allVolumes = yield* listVolumeInstances(environmentId, projectId);
     const memberVolumes = allVolumes.filter(
@@ -1707,6 +1759,25 @@ export const disableHighAvailability = <
     const volumeIds = [
       ...new Set([...memberVolumes.map((row) => row.volumeId), ...clusterVolumeIds]),
     ];
+    const memberTargets = yield* clusterMemberTargets(
+      environmentId,
+      projectId,
+      memberIds,
+      input.clusterVolumeIds,
+      { members, volumes: memberVolumes },
+    );
+    const preRevertGroupIds: ReadonlyArray<string> =
+      input.initialGroupIds ??
+      (Effect.isEffect(input.groupIds)
+        ? input.groupId !== undefined
+          ? [input.groupId]
+          : []
+        : input.groupIds);
+    yield* ownership.beforeDeleteCluster(
+      { environmentId, fqn: input.fqn },
+      { members: memberTargets, groupIds: preRevertGroupIds },
+      { force: undefined },
+    );
     const done = yield* stageAndCommitDatabaseChange({
       environmentId,
       serviceId,
@@ -1755,6 +1826,7 @@ export const disableHighAvailability = <
     }
     yield* cleanupDetachedClusterMembers({
       resourceType: input.resourceType,
+      fqn: input.fqn,
       projectId,
       environmentId,
       memberIds,
@@ -1763,6 +1835,7 @@ export const disableHighAvailability = <
       groupIds: input.groupIds,
       awaitGroupWorkflow: input.awaitGroupWorkflow,
       snapshot: { members, memberVolumes, volumeIds },
+      preChecked: { memberTargets, groupIds: preRevertGroupIds },
     });
   });
 

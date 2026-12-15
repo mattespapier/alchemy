@@ -6,7 +6,7 @@ import {
 } from "@distilled.cloud/railway";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
-import { projectServices } from "../GraphQL.ts";
+import { projectServices, serviceInstanceDeletedAt } from "../GraphQL.ts";
 import { RailwayClientState } from "./clientState.ts";
 
 export const serviceFields = <E>(service: Query<RailwayService, E>) => ({
@@ -52,3 +52,14 @@ export const serviceUpdate = Query.fn((id: string, name: string) =>
 export const serviceInstanceDeploy = Query.fn((environmentId: string, serviceId: string) =>
   Railway.serviceInstanceDeployV2({ environmentId, serviceId }),
 );
+
+export const serviceInstanceGone = (environmentId: string, serviceId: string) =>
+  environmentId.length === 0
+    ? readService(serviceId).pipe(
+        Effect.map(isGoneService),
+        Effect.catchTag("RailwayNotFound", () => Effect.succeed(true)),
+      )
+    : serviceInstanceDeletedAt(environmentId, serviceId).pipe(
+        Effect.map((instance) => instance.deletedAt != null),
+        Effect.catchTag("RailwayNotFound", () => Effect.succeed(true)),
+      );

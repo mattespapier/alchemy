@@ -17,6 +17,7 @@ import * as Redacted from "effect/Redacted";
 import * as Ref from "effect/Ref";
 import {
   collect,
+  serviceInstancesIn,
   waitUntilDeleted,
   idPending,
   placementChanged,
@@ -25,7 +26,8 @@ import {
   projectIdOf,
 } from "./GraphQL.ts";
 import { RailwayClientState } from "./internal/clientState.ts";
-import { refuseRacedCreate, resolveAdopt } from "./internal/racedCreate.ts";
+import * as ownership from "./internal/ownershipClaims.ts";
+import { refuseRacedCreate } from "./internal/racedCreate.ts";
 import { createRailwayName, matchesAlchemyPhysicalName } from "./Metadata.ts";
 import { listInOwnedProjects, type Project, type ProjectRef } from "./Project.ts";
 import type { Providers } from "./Providers.ts";
@@ -280,6 +282,18 @@ const VariableResource = Resource<Variable>("Railway.Variable");
  * `value` leaves it alone, and a changed `value` is written over it. It stays
  * sealed.
  *
+ * ### Railway Infrastructure as Code ownership <!-- api-prose -->
+ * Alchemy claims a shared variable at `sharedVariable.<name>` under this
+ * stage's named partial, `alchemy-<stack>-<stage>-<hash>`. An address another
+ * partial claims fails with `Railway.OwnershipConflict` on tracked or
+ * unobserved writes; an existing shared variable with no state under a foreign
+ * partial fails with `OwnedBySomeoneElse` unless taken over with `--adopt`
+ * (or `adopt(true)`), which moves the claim to this stage. Destroy releases
+ * the claim. A service-scoped variable writes to a service covered by its own
+ * `service.<name>` claim, so targeting a foreign-owned service fails with
+ * `OwnedBySomeoneElse` unless you pass `--adopt` or wrap the Variable in
+ * `adopt(true)`.
+ *
  * ### Module-scope declarations
  * Declare the Project once. Pass it into every child. Resource-valued
  * props accept the resource or an Effect producing it.
@@ -518,6 +532,25 @@ const getValue = (projectId: string, environmentId: string, name: string, servic
 
 const SEALED_DIGEST = "sealed";
 
+/**
+ * The ownership target for a shared variable. A service-scoped variable
+ * returns `undefined` because ownership is checked against its target service.
+ */
+const sharedTarget = (
+  environmentId: string,
+  serviceId: string | undefined,
+  name: string,
+  fqn?: string,
+) =>
+  serviceId === undefined
+    ? ({
+        kind: "sharedVariable",
+        environmentId,
+        name,
+        ...(fqn !== undefined ? { creator: { fqn } } : {}),
+      } as const)
+    : undefined;
+
 const upsertVariable = (input: {
   projectId: string;
   environmentId: string;
@@ -537,7 +570,19 @@ const upsertVariable = (input: {
 export const VariableProvider = () =>
   Provider.succeed(Variable, {
     stables: ["projectId", "environmentId", "serviceId", "name"],
-    nuke: { dependsOn: ["Railway.Project"] },
+    nuke: {
+      dependsOn: [
+        "Railway.Service",
+        "Railway.Function",
+        "Railway.Postgres",
+        "Railway.MySQL",
+        "Railway.Redis",
+        "Railway.Mongo",
+        "Railway.Template",
+        "Railway.Environment",
+        "Railway.Project",
+      ],
+    },
 
     diff: Effect.fn(function* ({ id, news, olds, output }) {
       if (news === undefined || output === undefined) return undefined;
@@ -581,6 +626,11 @@ export const VariableProvider = () =>
       const digest = value === null ? (output?.digest ?? SEALED_DIGEST) : yield* digestOf(value);
       const attrs = toAttrs({ projectId, environmentId, serviceId, name, digest });
       if (output !== undefined) return attrs;
+      const shared = sharedTarget(environmentId, serviceId, name);
+      if (shared !== undefined) {
+        const judged = yield* ownership.judgeFound(shared, attrs);
+        if (judged !== undefined) return judged;
+      }
       const isPrevious =
         previous?.projectId === projectId &&
         previous.environmentId === environmentId &&
@@ -594,19 +644,38 @@ export const VariableProvider = () =>
     list: () =>
       listInOwnedProjects("sharedVariable", ({ project, environmentIds, owns }) =>
         Effect.gen(function* () {
-          const nested = yield* Effect.forEach(environmentIds, (environmentId) =>
+          const instancesByEnvironment = yield* serviceInstancesIn(
+            project.projectId,
+            environmentIds,
+            (instance) => ({
+              serviceId: instance.serviceId,
+              serviceName: instance.serviceName,
+            }),
+          );
+          const nested = yield* Effect.forEach(environmentIds, (environmentId, index) =>
             Effect.gen(function* () {
+              const instances = instancesByEnvironment[index] ?? [];
+              const ownedServiceIds = new Set(
+                instances
+                  .filter((instance) =>
+                    owns(
+                      "service",
+                      { id: instance.serviceId, name: instance.serviceName },
+                      environmentId,
+                    ),
+                  )
+                  .map((instance) => instance.serviceId),
+              );
               const rows = yield* readEnvironmentVariables(project.projectId, environmentId);
-              // Values are read only in a scope that holds an Alchemy-named key.
+              // Values are read only in a scope that holds a claimed shared key or an Alchemy-named service key.
               const namesByScope = new Map<string | undefined, string[]>();
               for (const row of rows) {
-                if (
-                  !matchesAlchemyPhysicalName(row.name) ||
-                  (row.serviceId == null && !owns("sharedVariable", row, environmentId))
-                ) {
-                  continue;
-                }
                 const serviceId = row.serviceId ?? undefined;
+                const owned =
+                  serviceId !== undefined
+                    ? ownedServiceIds.has(serviceId) && matchesAlchemyPhysicalName(row.name)
+                    : owns("sharedVariable", row, environmentId);
+                if (!owned) continue;
                 const names = namesByScope.get(serviceId);
                 if (names === undefined) {
                   namesByScope.set(serviceId, [row.name]);
@@ -827,56 +896,50 @@ export const VariableProvider = () =>
         }
       }
       return yield* Effect.gen(function* () {
-        let current =
-          output !== undefined
-            ? yield* getValue(output.projectId, output.environmentId, output.name, output.serviceId)
-            : undefined;
-        if (
-          current === undefined &&
-          (output === undefined ||
-            output.projectId !== projectId ||
-            output.environmentId !== environmentId ||
-            output.name !== name ||
-            output.serviceId !== serviceId)
-        ) {
-          current = yield* getValue(projectId, environmentId, name, serviceId);
-        }
-        if (
-          output === undefined &&
-          current !== undefined &&
-          (props.name !== undefined || !matchesAlchemyPhysicalName(name)) &&
-          !(yield* resolveAdopt(fqn))
-        ) {
-          return yield* refuseRacedCreate(
-            { id: `${environmentId}/${serviceId ?? "shared"}/${name}` },
-            {
-              name,
-              resourceType: "Railway.Variable",
-              logicalId: id,
-            },
-          );
-        }
+        const adoptTarget = yield* ownership.resolveAdopt(fqn);
+        yield* ownership.beforeWriteToService(
+          { environmentId, serviceId, resourceType: "Railway.Variable" },
+          { adopt: adoptTarget },
+        );
+        const shared = sharedTarget(environmentId, serviceId, name, fqn);
+        const resolveOrCreate = Effect.gen(function* () {
+          let found =
+            output !== undefined
+              ? yield* getValue(
+                  output.projectId,
+                  output.environmentId,
+                  output.name,
+                  output.serviceId,
+                )
+              : undefined;
+          if (
+            found === undefined &&
+            (output === undefined ||
+              output.projectId !== projectId ||
+              output.environmentId !== environmentId ||
+              output.name !== name ||
+              output.serviceId !== serviceId)
+          ) {
+            found = yield* getValue(projectId, environmentId, name, serviceId);
+          }
+          if (
+            output === undefined &&
+            found !== undefined &&
+            (props.name !== undefined || !matchesAlchemyPhysicalName(name)) &&
+            !adoptTarget
+          ) {
+            return yield* refuseRacedCreate(
+              { id: `${environmentId}/${serviceId ?? "shared"}/${name}` },
+              {
+                name,
+                resourceType: "Railway.Variable",
+                logicalId: id,
+              },
+            );
+          }
 
-        let createdThisRun = false;
-        if (current === undefined) {
-          yield* upsertVariable({
-            projectId,
-            environmentId,
-            name,
-            value: props.value,
-            serviceId,
-          });
-          current = yield* getValue(projectId, environmentId, name, serviceId);
-          createdThisRun = true;
-        }
-
-        if (current === undefined) {
-          return yield* new VariableNotCreated({ projectId, environmentId, variableName: name });
-        }
-
-        const desiredDigest = yield* digestOf(desiredPlain);
-        if (current === null) {
-          if (!createdThisRun && output?.digest !== desiredDigest) {
+          let createdThisRun = false;
+          if (found === undefined) {
             yield* upsertVariable({
               projectId,
               environmentId,
@@ -884,17 +947,45 @@ export const VariableProvider = () =>
               value: props.value,
               serviceId,
             });
+            found = yield* getValue(projectId, environmentId, name, serviceId);
+            createdThisRun = true;
           }
-          return toAttrs({ projectId, environmentId, serviceId, name, digest: desiredDigest });
-        }
+          if (found === undefined) {
+            return yield* new VariableNotCreated({ projectId, environmentId, variableName: name });
+          }
 
-        if (!createdThisRun && current !== desiredPlain) {
-          yield* upsertVariable({ projectId, environmentId, name, value: props.value, serviceId });
-          current = (yield* getValue(projectId, environmentId, name, serviceId)) ?? desiredPlain;
-        }
+          let current = found;
+          const desiredDigest = yield* digestOf(desiredPlain);
+          if (current === null) {
+            if (!createdThisRun && output?.digest !== desiredDigest) {
+              yield* upsertVariable({
+                projectId,
+                environmentId,
+                name,
+                value: props.value,
+                serviceId,
+              });
+            }
+            return toAttrs({ projectId, environmentId, serviceId, name, digest: desiredDigest });
+          }
 
-        const digest = current === desiredPlain ? desiredDigest : yield* digestOf(current);
-        return toAttrs({ projectId, environmentId, serviceId, name, digest });
+          if (!createdThisRun && current !== desiredPlain) {
+            yield* upsertVariable({
+              projectId,
+              environmentId,
+              name,
+              value: props.value,
+              serviceId,
+            });
+            current = (yield* getValue(projectId, environmentId, name, serviceId)) ?? desiredPlain;
+          }
+
+          const digest = current === desiredPlain ? desiredDigest : yield* digestOf(current);
+          return toAttrs({ projectId, environmentId, serviceId, name, digest });
+        });
+        return yield* shared === undefined
+          ? resolveOrCreate
+          : ownership.withCreateClaim(shared, { output, olds })(resolveOrCreate);
       }).pipe(
         Effect.onExit((exit) =>
           Exit.isSuccess(exit) || !addedClaim
@@ -904,7 +995,7 @@ export const VariableProvider = () =>
       );
     }),
 
-    delete: Effect.fn(function* ({ fqn, instanceId, output }) {
+    delete: Effect.fn(function* ({ fqn, instanceId, output, force }) {
       const stackOpt = yield* Effect.serviceOption(Stack);
       const stack = Option.getOrUndefined(stackOpt);
       const key = variableClaimKey(
@@ -923,6 +1014,16 @@ export const VariableProvider = () =>
         yield* releaseVariableClaim(key, (token) => token === ownerToken);
         return;
       }
+      yield* ownership.beforeWriteToService(
+        {
+          environmentId: output.environmentId,
+          serviceId: output.serviceId,
+          resourceType: "Railway.Variable",
+        },
+        { adopt: true, force },
+      );
+      const shared = sharedTarget(output.environmentId, output.serviceId, output.name);
+      if (shared !== undefined) yield* ownership.beforeDelete(shared, { force });
       yield* variableDelete({
         projectId: output.projectId,
         environmentId: output.environmentId,
@@ -937,5 +1038,6 @@ export const VariableProvider = () =>
         ),
       );
       yield* releaseVariableClaim(key, (token) => token === ownerToken);
+      if (shared !== undefined) yield* ownership.afterDelete(shared, { force });
     }),
   });

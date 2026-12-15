@@ -7,6 +7,8 @@ import * as Stream from "effect/Stream";
 export interface PartitionContents {
   /** The environment's `config`: its service instances, volumes, buckets, groups, and shared variables. */
   readonly config: unknown;
+  /** IaC partial claims (`address -> partialName`) still recorded on the environment. */
+  readonly iacPartials?: Readonly<Record<string, string>> | null;
   readonly sandboxes: ReadonlyArray<{ readonly id: string; readonly status: string }>;
   /**
    * Non-deleted service IDs in the project. When present, `config.services[id]`
@@ -56,20 +58,29 @@ export const partitionLeftovers = (
   for (const sandbox of contents.sandboxes) {
     if (sandbox.status !== "DESTROYED") left.push(`sandbox ${sandbox.id} (${sandbox.status})`);
   }
+  for (const [address, partial] of entries(contents.iacPartials)) {
+    if (typeof partial === "string" && partial.length > 0) {
+      left.push(`iac partial ${address} (${partial})`);
+    }
+  }
   return left;
 };
 
 const PARTITION_PAGE = 50;
 
-const readPage = Query.fn((environmentId: string, projectId: string) => ({
-  config: RailwayApi.environment({ id: environmentId, projectId }).config,
-  services: RailwayApi.project({ id: projectId })
-    .services({ first: PARTITION_PAGE })
-    .pipe(Query.map((service) => ({ id: service.id, deletedAt: service.deletedAt }))),
-  sandboxes: RailwayApi.sandboxes({ environmentId, first: PARTITION_PAGE }).pipe(
-    Query.map((sandbox) => ({ id: sandbox.id, status: sandbox.status })),
-  ),
-}));
+const readPage = Query.fn((environmentId: string, projectId: string) => {
+  const environment = RailwayApi.environment({ id: environmentId, projectId });
+  return {
+    config: environment.config,
+    iacPartials: environment.iacPartials,
+    services: RailwayApi.project({ id: projectId })
+      .services({ first: PARTITION_PAGE })
+      .pipe(Query.map((service) => ({ id: service.id, deletedAt: service.deletedAt }))),
+    sandboxes: RailwayApi.sandboxes({ environmentId, first: PARTITION_PAGE }).pipe(
+      Query.map((sandbox) => ({ id: sandbox.id, status: sandbox.status })),
+    ),
+  };
+});
 
 const readAllServices = (projectId: string) =>
   Stream.runCollect(
@@ -117,6 +128,7 @@ export const readPartitionContents = (environmentId: string, projectId: string) 
       }).pipe(
         Effect.map(({ services, sandboxes }) => ({
           config: read.config,
+          iacPartials: read.iacPartials,
           sandboxes,
           liveServiceIds: toLiveServiceIds(services),
         })),
