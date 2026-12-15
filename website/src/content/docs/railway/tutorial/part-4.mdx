@@ -73,10 +73,10 @@ the plaintext:
 
 ```typescript
 if (url.pathname === "/health") {
-  return HttpServerResponse.json({ ok: true });
+  return yield* HttpServerResponse.json({ ok: true });
 }
 if (url.pathname === "/secret") {
-  return HttpServerResponse.json({
+  return yield* HttpServerResponse.json({
     name: tokenName,
     set: token.length > 0,
   });
