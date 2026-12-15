@@ -304,12 +304,28 @@ const api = yield* Railway.Service("Api", {
 });
 ```
 
+## Static websites
+
+`website` turns on Railway Website hosting (`kind: "WEBSITE"`). Point `context` (or `repo`) at a Railpack project that writes static output into `website.static`, and Railway uploads a static release straight to its edge with zero running containers (image-backed services cannot enable `website` and fail upfront with `ServiceWebsiteInvalid`). Pass `fallback: "index.html"` for SPA routing, or `fallback: null` to return 404 on misses. Omit `website` to leave existing configuration alone; pass `website: null` to clear `services[id].website` (upgrading a service to `WEBSITE` is one-way on Railway).
+
+```typescript
+const docs = yield* Railway.Service("Docs", {
+  project: site,
+  context: "./site",
+  website: {
+    static: "dist",
+    fallback: "index.html",
+  },
+});
+```
+
 ## Outbound IPv6 and edge rules
 
 `ipv6Egress` enables or disables outbound IPv6 connections from the
 service. `edgeRules` evaluates priority-ordered rules (`block`, `allow`,
 `challenge`, `redirect`, `cache_override`) across every public domain on
-the service; omit either prop to leave the current setting alone, pass
+the service (and is also forwarded by `Railway.Website.StaticSite` and every
+framework site composite); omit either prop to leave the current setting alone, pass
 `edgeRules: []` or `null` to clear edge rules, and an invalid ruleset
 fails with `ServiceEdgeRulesInvalid` before writing any edge rules.
 

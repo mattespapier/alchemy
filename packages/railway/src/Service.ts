@@ -13,6 +13,7 @@ import {
 } from "./hosted.ts";
 import type { EdgeRule } from "./internal/serviceEdge.ts";
 import type { RegistryCredentials } from "./internal/serviceRegistryCredentials.ts";
+import type { ObservedServiceWebsite, ServiceWebsiteConfig } from "./internal/serviceWebsite.ts";
 import type { ServiceBinding } from "./MountVolume.ts";
 import type { Project, ProjectRef } from "./Project.ts";
 import type { Providers } from "./Providers.ts";
@@ -41,6 +42,7 @@ export type {
   ImageUpdateWindow,
   ObservedImageUpdates,
 } from "./ServiceImageUpdates.ts";
+export type { ObservedServiceWebsite, ServiceWebsiteConfig } from "./internal/serviceWebsite.ts";
 
 /**
  * Whether `Railway.Service` creates and manages a generated `*.up.railway.app`
@@ -99,9 +101,11 @@ export interface ServiceProps extends PlatformProps {
    */
   main?: string;
   /**
-   * Local Docker context uploaded with Railway `up`. Paths are relative to the
+   * Local build context uploaded with Railway `up`. Paths are relative to the
    * initial working directory. Limited to a 32 MiB archive, 10,000 entries,
-   * ASCII paths, and no symlinks; Docker ignore files apply.
+   * ASCII paths, and no symlinks; Docker ignore files apply. Requires a
+   * Dockerfile unless {@link website} is set (Railpack builds a website
+   * context without a Dockerfile).
    *
    * Railway accepts a BuildKit cache mount only when its id starts with
    * `s/<service id>-`, so Alchemy prefixes each `--mount=type=cache` id in the
@@ -430,6 +434,23 @@ export interface ServiceProps extends PlatformProps {
    * @see https://docs.railway.com/networking/edge-rules
    */
   edgeRules?: EdgeRule[] | null;
+  /**
+   * Railway Website configuration (`services[id].website` in environment
+   * config). Setting an object enables Railway Website hosting
+   * (`kind: "WEBSITE"`, one-way upgrade for existing services) so Railpack
+   * builds can publish a static release from `website.static` directly to
+   * Railway's edge with zero running containers, or set `static: false` to run
+   * a server. Invalid `static` or `fallback` paths, or setting `website` on an
+   * image-backed service (`image` without `main`, `context`, or `repo`), fail
+   * with `Railway.ServiceWebsiteInvalid` before any cloud write.
+   *
+   * Omit to leave the current Railway website configuration alone; pass `null`
+   * to clear `services[id].website` (the service's `WEBSITE` kind stays intact
+   * because Railway rejects downgrading a Website back to an ordinary service).
+   *
+   * @default unset (keeps existing Railway website configuration)
+   */
+  website?: ServiceWebsiteConfig | null;
 }
 
 export type {
@@ -494,6 +515,12 @@ export type Service = Resource<
      * not be read.
      */
     waitForChecks: boolean | undefined;
+    /**
+     * Observed Railway Website configuration (`services[id].website`).
+     * `undefined` when Railway has none or when the environment config could
+     * not be read.
+     */
+    website: ObservedServiceWebsite | undefined;
     /** Salted SHA-256 fingerprint of the last `registryCredentials` written. */
     registryCredentialsDigest: Redacted.Redacted<string> | undefined;
     /** Port published on the generated service domain. */
@@ -848,6 +875,26 @@ const createServiceRuntimeContext = (id: string): ServiceRuntimeContext => {
  *   project: site,
  *   image: "hashicorp/http-echo",
  *   preDeploy: { command: "bun --cwd apps/api migrate", timeoutSeconds: 300 },
+ * });
+ * ```
+ *
+ * ### Static website
+ * `website` enables Railway Website hosting (`kind: "WEBSITE"`). Point
+ * `context` (or `repo`) at a Railpack project that writes static files into
+ * `website.static`, and Railway serves the release directly from its edge with
+ * zero running containers. Pass `fallback: "index.html"` for SPA routing, or
+ * `fallback: null` to return 404 on misses. Omit `website` to leave existing
+ * configuration alone; pass `website: null` to clear `services[id].website`.
+ *
+ * **Example:** Static website from a local build context
+ * ```typescript
+ * const site = yield* Railway.Service("Docs", {
+ *   project: siteProject,
+ *   context: "./site",
+ *   website: {
+ *     static: "dist",
+ *     fallback: "index.html",
+ *   },
  * });
  * ```
  *

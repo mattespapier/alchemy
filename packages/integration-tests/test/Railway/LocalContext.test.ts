@@ -90,4 +90,54 @@ layer(BunServices.layer)("Railway local context", (test) => {
       }).pipe(Effect.scoped),
     { tags: ["unit", "provider:railway", "local"] },
   );
+
+  test.effect(
+    "hashes and packs a Dockerfile-less Railpack context when allowNoDockerfile is true",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "alchemy-railway-website-ctx-" });
+        yield* fs.makeDirectory(path.join(root, "dist"), { recursive: true });
+        yield* fs.writeFileString(
+          path.join(root, "railpack.json"),
+          JSON.stringify({
+            steps: { build: { commands: ["echo ready"] } },
+            deploy: { inputs: [{ local: true, include: ["dist"] }] },
+          }),
+        );
+        yield* fs.writeFileString(path.join(root, "dist", "index.html"), "<h1>v1</h1>");
+
+        const rejected = yield* Effect.result(hashRailwayLocalContext({ context: root }));
+        expect(Result.isFailure(rejected) && rejected.failure._tag).toBe(
+          "Railway.ServiceContextPathInvalid",
+        );
+
+        const hash1 = yield* hashRailwayLocalContext({
+          context: root,
+          allowNoDockerfile: true,
+        });
+        expect(hash1).toMatch(/^[0-9a-f]{16}$/);
+
+        const prepared = yield* prepareRailwayLocalContext({
+          context: root,
+          allowNoDockerfile: true,
+        });
+        expect(prepared.codeHash).toBe(hash1);
+        expect(prepared.dockerfilePath).toBeUndefined();
+
+        const tarball = yield* prepared.pack("test-service");
+        const tar = yield* Effect.sync(() => gunzipSync(tarball).toString("latin1"));
+        expect(tar).toContain("railpack.json\0");
+        expect(tar).toContain("dist/index.html\0");
+
+        yield* fs.writeFileString(path.join(root, "dist", "index.html"), "<h1>v2</h1>");
+        const hash2 = yield* hashRailwayLocalContext({
+          context: root,
+          allowNoDockerfile: true,
+        });
+        expect(hash2).not.toBe(hash1);
+      }).pipe(Effect.scoped),
+    { tags: ["unit", "provider:railway", "local"] },
+  );
 });

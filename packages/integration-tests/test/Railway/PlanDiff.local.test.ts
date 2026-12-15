@@ -2038,6 +2038,162 @@ describe(
     );
 
     test(
+      "plans Service website updates, clears on null, leaves omitted alone, and rejects invalid paths or image sources",
+      Effect.gen(function* () {
+        const ref = { projectId: "proj-1", environmentId: "env-1", workspaceId: "ws-1" };
+        const baseAttr = {
+          serviceId: "svc-1",
+          name: "site",
+          projectId: "proj-1",
+          environmentId: "env-1",
+          image: undefined,
+          repo: "acme/docs",
+          healthcheckPath: undefined,
+          healthcheckTimeout: undefined,
+          replicas: 1,
+          buildCommand: undefined,
+          startCommand: undefined,
+          cronSchedule: undefined,
+          rootDirectory: undefined,
+          region: "us-west2",
+          limits: undefined,
+          registryCredentialsDigest: undefined,
+          ipv6Egress: undefined,
+          imageUpdates: undefined,
+          waitForChecks: undefined,
+          website: { static: "dist", fallback: "index.html" },
+          port: 5678,
+          url: undefined,
+          domain: undefined,
+          dnsName: "site.railway.internal",
+          rpcToken: Redacted.make("tok-1"),
+          domainId: undefined,
+          deploymentId: "dep-1",
+          code: { hash: "hash-1" },
+        };
+        yield* seedStack(TEST_STACK, {
+          Project: projectSeed("initial"),
+          Site: createdRow(
+            "Site",
+            "Railway.Service",
+            {
+              project: ref,
+              environment: undefined,
+              repo: "acme/docs",
+              port: 5678,
+              isExternal: true,
+              website: { static: "dist", fallback: "index.html" },
+            },
+            baseAttr,
+          ),
+        });
+
+        const unchanged = yield* runPlan(
+          TEST_STACK,
+          Railway.Service("Site", {
+            project: ref,
+            repo: "acme/docs",
+            port: 5678,
+            website: { static: "dist", fallback: "index.html" },
+          }),
+        );
+        expect(unchanged.resources.Site?.action).toBe("noop");
+
+        const clearFallback = yield* runPlan(
+          TEST_STACK,
+          Railway.Service("Site", {
+            project: ref,
+            repo: "acme/docs",
+            port: 5678,
+            website: { static: "dist", fallback: null },
+          }),
+        );
+        expect(clearFallback.resources.Site?.action).toBe("update");
+
+        const clearAll = yield* runPlan(
+          TEST_STACK,
+          Railway.Service("Site", {
+            project: ref,
+            repo: "acme/docs",
+            port: 5678,
+            website: null,
+          }),
+        );
+        expect(clearAll.resources.Site?.action).toBe("update");
+
+        const invalid = yield* Effect.flip(
+          runPlan(
+            TEST_STACK,
+            Railway.Service("Site", {
+              project: ref,
+              repo: "acme/docs",
+              port: 5678,
+              website: { static: "." },
+            }),
+          ),
+        );
+        expect(invalid).toBeInstanceOf(Railway.ServiceWebsiteInvalid);
+
+        const imageWithWebsite = yield* Effect.flip(
+          runPlan(
+            TEST_STACK,
+            Railway.Service("Site", {
+              project: ref,
+              image: "hashicorp/http-echo",
+              port: 5678,
+              website: { static: false },
+            }),
+          ),
+        );
+        expect(imageWithWebsite).toBeInstanceOf(Railway.ServiceWebsiteInvalid);
+
+        const imageWithUnresolvedSibling = yield* Effect.flip(
+          runPlan(
+            TEST_STACK,
+            Effect.gen(function* () {
+              const project = yield* Railway.Project("Project", {
+                description: "initial",
+                workspaceId: "ws-2",
+              });
+              yield* Railway.Service("Site", {
+                project: ref,
+                image: "hashicorp/http-echo",
+                port: 5678,
+                env: { PEER: Output.map(project.url, (url) => url ?? "") },
+                website: { static: "dist" },
+              });
+            }),
+          ),
+        );
+        expect(imageWithUnresolvedSibling).toBeInstanceOf(Railway.ServiceWebsiteInvalid);
+
+        yield* seedStack(OTHER_STACK, {
+          Site: createdRow(
+            "Site",
+            "Railway.Service",
+            {
+              project: ref,
+              environment: undefined,
+              image: "hashicorp/http-echo",
+              port: 5678,
+              isExternal: true,
+            },
+            { ...baseAttr, image: "hashicorp/http-echo", repo: undefined, website: undefined },
+          ),
+        });
+        const omittedNoop = yield* runPlan(
+          OTHER_STACK,
+          Railway.Service("Site", {
+            project: ref,
+            image: "hashicorp/http-echo",
+            port: 5678,
+          }),
+        );
+        expect(omittedNoop.resources.Site?.action).toBe("noop");
+      }),
+    );
+
+    test(
       "keeps Postgres, MySQL, Mongo, and Redis at noop on in-place Project update and updates on passwordRotation",
       Effect.gen(function* () {
         const ref = { projectId: "proj-1", environmentId: "env-1", workspaceId: "ws-1" };

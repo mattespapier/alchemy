@@ -29,7 +29,10 @@ import {
 export interface StaticSiteProps
   extends
     Omit<Command.BuildProps, "env">,
-    Pick<FrameworkSiteProps, "project" | "environment" | "name" | "domain" | "tags" | "env"> {
+    Pick<
+      FrameworkSiteProps,
+      "project" | "environment" | "name" | "domain" | "edgeRules" | "tags" | "env"
+    > {
   /**
    * Local dev configuration. When `alchemy dev` runs with `dev.command`,
    * the build is skipped and `command` is spawned as a long-lived child
@@ -244,6 +247,7 @@ export const StaticSite = (id: string, props: StaticSiteProps) =>
           dest: path.basename(clientAbs),
         },
       ],
+      ...(props.edgeRules !== undefined ? { edgeRules: props.edgeRules } : {}),
     });
     yield* Cdn("Cdn", {
       service,

@@ -84,6 +84,15 @@ import {
   validateRegistryCredentials,
 } from "./internal/serviceRegistryCredentials.ts";
 import {
+  ensureServiceKindWebsite,
+  isStaticWebsiteMeta,
+  serviceWebsite,
+  syncServiceWebsite,
+  validateServiceWebsite,
+  websitePatch,
+  type ObservedServiceWebsite,
+} from "./internal/serviceWebsite.ts";
+import {
   hashRailwayLocalContext,
   prepareRailwayLocalContext,
   resolveRailwayServiceSource,
@@ -153,6 +162,7 @@ export {
   ServiceReplicasNotApplied,
 } from "./ServiceRegion.ts";
 export { ServiceEdgeDomainPending, ServiceEdgeRulesInvalid } from "./internal/serviceEdge.ts";
+export { ServiceWebsiteInvalid, ServiceWebsiteNotApplied } from "./internal/serviceWebsite.ts";
 
 // Under restart `NEVER` Railway keeps a crashed deployment `SUCCESS`; only its
 // instance reads `CRASHED`.
@@ -950,7 +960,8 @@ const failIfInstanceCrashed = (input: {
     if (
       deploymentId === undefined ||
       policy !== "NEVER" ||
-      (input.instance?.cronSchedule ?? undefined) !== undefined
+      (input.instance?.cronSchedule ?? undefined) !== undefined ||
+      isStaticWebsiteMeta(input.instance?.latestDeployment?.meta)
     ) {
       return;
     }
@@ -1046,6 +1057,7 @@ const decodeServiceConfigAttrs = Effect.fn(function* (input: {
         ipv6Egress: undefined,
         imageUpdates: undefined,
         waitForChecks: undefined,
+        website: undefined,
       },
     };
   }
@@ -1069,9 +1081,12 @@ const decodeServiceConfigAttrs = Effect.fn(function* (input: {
         Effect.catchTag("SchemaError", () => Effect.succeed(undefined)),
       )
     : undefined;
+  const website = yield* serviceWebsite(input.config, input.serviceId).pipe(
+    Effect.catchTag("SchemaError", () => Effect.succeed(undefined)),
+  );
   return {
     hasRegistryCredentials,
-    attrs: { limits, ipv6Egress, imageUpdates, waitForChecks },
+    attrs: { limits, ipv6Egress, imageUpdates, waitForChecks, website },
   };
 });
 
@@ -1092,6 +1107,7 @@ const toAttrs = (input: {
   ipv6Egress: boolean | undefined;
   imageUpdates?: ObservedImageUpdates | undefined;
   waitForChecks?: boolean | undefined;
+  website?: ObservedServiceWebsite | undefined;
   boundEnvKeys?: string[];
   privateHost?: string;
 }): Service["Attributes"] => ({
@@ -1114,6 +1130,7 @@ const toAttrs = (input: {
   ipv6Egress: input.ipv6Egress,
   imageUpdates: input.imageUpdates,
   waitForChecks: input.waitForChecks,
+  website: input.website,
   port: input.port,
   url: input.domain?.url,
   domain: input.domain?.domain,
@@ -1325,6 +1342,20 @@ export const ServiceProvider = () =>
           if (limits !== undefined && !Effect.isEffect(limits) && isResolved(limits)) {
             yield* validateServiceLimits(limits);
           }
+          const website = "website" in news ? news.website : undefined;
+          if (website !== undefined && !Effect.isEffect(website) && isResolved(website)) {
+            const rawImage = "image" in news ? news.image : undefined;
+            const rawMain = "main" in news ? news.main : undefined;
+            const rawContext = "context" in news ? news.context : undefined;
+            const rawRepo = "repo" in news ? news.repo : undefined;
+            const imageSource =
+              typeof rawImage === "string" &&
+              rawImage.length > 0 &&
+              (rawMain === undefined || rawMain === "") &&
+              (rawContext === undefined || rawContext === "") &&
+              (rawRepo === undefined || rawRepo === "");
+            yield* validateServiceWebsite(website, { imageSource });
+          }
           if (output.rpcToken !== undefined && !Redacted.isRedacted(output.rpcToken)) {
             return { action: "update" as const };
           }
@@ -1352,6 +1383,11 @@ export const ServiceProvider = () =>
           }
           if (news.limits !== undefined) {
             if (limitsPatch(news.limits, output.limits) !== undefined) {
+              return { action: "update" as const };
+            }
+          }
+          if (news.website !== undefined) {
+            if (websitePatch(news.website, output.website) !== undefined) {
               return { action: "update" as const };
             }
           }
@@ -1567,6 +1603,7 @@ export const ServiceProvider = () =>
             ipv6Egress: undefined,
             imageUpdates: undefined,
             waitForChecks: undefined,
+            website: undefined,
             port,
             url: undefined,
             domain: undefined,
@@ -1611,6 +1648,9 @@ export const ServiceProvider = () =>
           yield* validateServiceLimits(props.limits);
           yield* validateRegistryCredentials(props.registryCredentials);
           const source = yield* resolveRailwayServiceSource(props);
+          yield* validateServiceWebsite(props.website, {
+            imageSource: source.mode === "image",
+          });
           if (props.registryCredentials != null && source.mode !== "image") {
             return yield* new ServiceSourceInvalid({
               message:
@@ -1737,86 +1777,97 @@ export const ServiceProvider = () =>
               reconcile,
             });
           });
-          const { current, existed, previousName } = yield* ownership.withCreateClaim(
-            { ...owned, id: output?.serviceId },
-            reconcile,
-            findByName(projectId, name).pipe(Effect.map((found) => found !== undefined)),
-          )(
-            Effect.gen(function* () {
-              let found: CloudService | undefined =
-                output?.serviceId !== undefined && output.serviceId.length > 0
-                  ? yield* getById(output.serviceId)
-                  : undefined;
-              if (found === undefined) {
-                if (!output?.serviceId) {
-                  const byName = yield* findByName(projectId, name);
-                  if (byName !== undefined) {
-                    found = yield* resolveExisting(byName);
+          const { current, existed, previousName, createdAsWebsite } =
+            yield* ownership.withCreateClaim(
+              { ...owned, id: output?.serviceId },
+              reconcile,
+              findByName(projectId, name).pipe(Effect.map((found) => found !== undefined)),
+            )(
+              Effect.gen(function* () {
+                let found: CloudService | undefined =
+                  output?.serviceId !== undefined && output.serviceId.length > 0
+                    ? yield* getById(output.serviceId)
+                    : undefined;
+                if (found === undefined) {
+                  if (!output?.serviceId) {
+                    const byName = yield* findByName(projectId, name);
+                    if (byName !== undefined) {
+                      found = yield* resolveExisting(byName);
+                    }
                   }
                 }
-              }
 
-              const alreadyExisted = found !== undefined;
-              if (found === undefined) {
-                const attemptCreate = serviceCreate({
-                  projectId,
-                  environmentId,
-                  name,
-                  ...(initialSource !== undefined ? { source: initialSource } : {}),
-                }).pipe(
-                  // A create racing another of the same name fails with RailwayNameTaken, and the
-                  // other service may be listed only later.
-                  Effect.catchTag("RailwayNameTaken", (error) =>
-                    findByName(projectId, name).pipe(
-                      Effect.repeat({
-                        schedule: Schedule.spaced("2 seconds"),
-                        until: (existing) => existing !== undefined,
-                        times: 5,
+                const alreadyExisted = found !== undefined;
+                let createdAsWebsite = false;
+                if (found === undefined) {
+                  const createWebsiteKind = props.website != null;
+                  const attemptCreate = serviceCreate({
+                    projectId,
+                    environmentId,
+                    name,
+                    ...(initialSource !== undefined ? { source: initialSource } : {}),
+                    ...(createWebsiteKind ? { kind: "WEBSITE" as const } : {}),
+                  }).pipe(
+                    Effect.tap(() =>
+                      Effect.sync(() => {
+                        if (createWebsiteKind) createdAsWebsite = true;
                       }),
-                      Effect.flatMap(
-                        Effect.fnUntraced(function* (existing) {
-                          if (existing === undefined) return yield* error;
-                          return yield* resolveExisting(existing);
+                    ),
+                    // A create racing another of the same name fails with RailwayNameTaken, and the
+                    // other service may be listed only later.
+                    Effect.catchTag("RailwayNameTaken", (error) =>
+                      findByName(projectId, name).pipe(
+                        Effect.repeat({
+                          schedule: Schedule.spaced("2 seconds"),
+                          until: (existing) => existing !== undefined,
+                          times: 5,
                         }),
+                        Effect.flatMap(
+                          Effect.fnUntraced(function* (existing) {
+                            if (existing === undefined) return yield* error;
+                            return yield* resolveExisting(existing);
+                          }),
+                        ),
                       ),
                     ),
-                  ),
-                );
-                found = yield* attemptCreate.pipe(
-                  // Concurrent same-name creates can fail with RailwayRequestProcessingError, and a
-                  // dropped connection raises RailwayNoResponse (or a statusless
-                  // GraphQLTransportError); read back before retrying once.
-                  Effect.catchIf(
-                    (error) =>
-                      error._tag === "RailwayRequestProcessingError" || isNoResponse(error),
-                    Effect.fnUntraced(function* () {
-                      const existing = yield* findByName(projectId, name).pipe(
-                        Effect.repeat({
-                          schedule: Schedule.spaced("1 second"),
-                          until: (row) => row !== undefined,
-                          times: 3,
-                        }),
-                      );
-                      if (existing === undefined) return yield* attemptCreate;
-                      return yield* resolveExisting(existing);
-                    }),
-                  ),
-                );
-              }
-              if (found === undefined || isGoneService(found)) {
-                return yield* new ServiceNotCreated({ resourceName: name, projectId });
-              }
-              const previousName = found.name;
-              if (found.name !== name) {
-                yield* ownership.beforeRename(
-                  { ...owned, name: found.name, id: found.id },
-                  reconcile,
-                );
-                found = yield* serviceUpdate(found.id, name);
-              }
-              return { current: found, existed: alreadyExisted, previousName };
-            }),
-          );
+                  );
+                  found = yield* attemptCreate.pipe(
+                    // Concurrent same-name creates can fail with RailwayRequestProcessingError, and a
+                    // dropped connection raises RailwayNoResponse (or a statusless
+                    // GraphQLTransportError); read back before retrying once.
+                    Effect.catchIf(
+                      (error) =>
+                        error._tag === "RailwayRequestProcessingError" || isNoResponse(error),
+                      Effect.fnUntraced(function* () {
+                        const existing = yield* findByName(projectId, name).pipe(
+                          Effect.repeat({
+                            schedule: Schedule.spaced("1 second"),
+                            until: (row) => row !== undefined,
+                            times: 3,
+                          }),
+                        );
+                        if (existing === undefined) return yield* attemptCreate;
+                        const resolved = yield* resolveExisting(existing);
+                        if (createWebsiteKind) createdAsWebsite = true;
+                        return resolved;
+                      }),
+                    ),
+                  );
+                }
+                if (found === undefined || isGoneService(found)) {
+                  return yield* new ServiceNotCreated({ resourceName: name, projectId });
+                }
+                const previousName = found.name;
+                if (found.name !== name) {
+                  yield* ownership.beforeRename(
+                    { ...owned, name: found.name, id: found.id },
+                    reconcile,
+                  );
+                  found = yield* serviceUpdate(found.id, name);
+                }
+                return { current: found, existed: alreadyExisted, previousName, createdAsWebsite };
+              }),
+            );
 
           yield* ownership.afterCreate({ ...owned, id: output?.serviceId }, current.id, reconcile);
 
@@ -1852,6 +1903,18 @@ export const ServiceProvider = () =>
           const clearingEdgeRules =
             desiredEdgeRules === null ||
             (Array.isArray(desiredEdgeRules) && desiredEdgeRules.length === 0);
+          // Railway auto-provisions a ServiceDomain on `serviceCreate({ kind: "WEBSITE" })`.
+          // Reuse it when `publicDomain` is enabled (avoiding a duplicate domain), or delete
+          // it when this new service declares `publicDomain: false`.
+          const autoWebsiteDomain = createdAsWebsite
+            ? (yield* listServiceDomains(projectId, environmentId, current.id).pipe(
+                Effect.repeat({
+                  schedule: Schedule.spaced("1 second"),
+                  until: (rows) => rows.length > 0,
+                  times: 3,
+                }),
+              ))[0]
+            : undefined;
           let domain: ServiceDomainRecord | undefined;
           if (publicDomain) {
             // Railway's generated-domain API refuses a service that already
@@ -1864,7 +1927,9 @@ export const ServiceProvider = () =>
               projectId,
               environmentId,
               serviceId: current.id,
-              domainId: output?.domainId ?? null,
+              domainId:
+                output?.domainId ??
+                (adoptDomain === undefined ? (autoWebsiteDomain?.id ?? null) : null),
               adoptDomain,
               previousAdoptDomain,
               subdomain: props.subdomain,
@@ -1892,6 +1957,15 @@ export const ServiceProvider = () =>
                 environmentId,
                 serviceId: current.id,
                 edgeRules: desiredEdgeRules,
+              });
+            }
+            if (autoWebsiteDomain !== undefined && autoWebsiteDomain.id !== output?.domainId) {
+              yield* deleteOwnedServiceDomain({
+                projectId,
+                environmentId,
+                serviceId: current.id,
+                domainId: autoWebsiteDomain.id,
+                domain: autoWebsiteDomain.domain,
               });
             }
             // Only the recorded generated domain belongs to this resource.
@@ -1943,8 +2017,13 @@ export const ServiceProvider = () =>
           const uploadSource = hostedMain !== undefined || localContext !== undefined;
           let localSourceChanged =
             uploadSource && (instance?.source?.repo != null || instance?.source?.image != null);
+          const disconnectImageForWebsite =
+            !uploadSource &&
+            props.website != null &&
+            sourceRepo !== undefined &&
+            instance?.source?.image != null;
 
-          if (localSourceChanged) {
+          if (localSourceChanged || disconnectImageForWebsite) {
             yield* serviceDisconnect(current.id);
             needsDeploy = true;
             instance = (yield* getInstance(environmentId, current.id)) ?? instance;
@@ -1957,8 +2036,15 @@ export const ServiceProvider = () =>
             leavingContext &&
             (source.mode === "image" ||
               (source.mode === "repo" && props.dockerfilePath === undefined));
+          const clearingContextDockerfile =
+            localPrepared !== undefined &&
+            localPrepared.dockerfilePath === undefined &&
+            props.dockerfilePath === undefined &&
+            instance?.dockerfilePath != null &&
+            instance.dockerfilePath.length > 0;
           const dockerfilePath =
-            localPrepared?.dockerfilePath ?? (clearsDockerfilePath ? null : props.dockerfilePath);
+            localPrepared?.dockerfilePath ??
+            (clearsDockerfilePath || clearingContextDockerfile ? null : props.dockerfilePath);
           // Railway's switch before this reconcile changes it: an omitted `tracing` keeps it,
           // and exporter settings written while it was on are ours to remove.
           const observedTracing = instance?.tracingEnabled ?? undefined;
@@ -2105,6 +2191,30 @@ export const ServiceProvider = () =>
             knownConfig = preIpv6.knownConfig;
             if (preIpv6.changed) needsDeploy = true;
           }
+
+          let websiteChanged = false;
+          if (!createdAsWebsite && props.website != null) {
+            const upgraded = yield* ensureServiceKindWebsite({
+              environmentId,
+              serviceId,
+            });
+            if (upgraded) {
+              websiteChanged = true;
+              knownConfig = undefined;
+            }
+          }
+          if (props.website !== undefined) {
+            const websiteSync = yield* syncServiceWebsite({
+              environmentId,
+              projectId,
+              serviceId,
+              website: props.website,
+              knownConfig,
+            });
+            knownConfig = websiteSync.knownConfig;
+            if (websiteSync.changed) websiteChanged = true;
+          }
+          if (websiteChanged) needsDeploy = true;
 
           if (clearRegistryCredentials) {
             const cleared = yield* clearServiceRegistryCredentials({
@@ -2280,7 +2390,8 @@ export const ServiceProvider = () =>
           const latestOk = deployReady(latest?.status);
           const message = uploadMessage(id, codeHash);
           const needsUpload =
-            uploadSource && (codeHash !== output?.code.hash || !latestOk || localSourceChanged);
+            uploadSource &&
+            (codeHash !== output?.code.hash || !latestOk || localSourceChanged || websiteChanged);
           const queuedUpload =
             needsUpload && !localSourceChanged && !needsDeploy
               ? queuedUploadOf(latest, message)

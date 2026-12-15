@@ -24,7 +24,7 @@ import { buildEnvRecord } from "../internal/websiteEnv.ts";
 import { Project, type Project as ProjectResource } from "../Project.ts";
 import type { Environment as EnvironmentResource } from "../ProjectEnvironment.ts";
 import type { Providers } from "../Providers.ts";
-import { Service, type Service as ServiceResource } from "../Service.ts";
+import { Service, type Service as ServiceResource, type ServiceProps } from "../Service.ts";
 import { Cdn } from "./Cdn.ts";
 
 /** Port the generated Node serve entry and Railway Service listen on. */
@@ -149,6 +149,15 @@ export interface FrameworkSiteProps {
    * [DNS Adapters](/infrastructure-as-code/dns-adapters).
    */
   domain?: WebsiteDomain;
+  /**
+   * Priority-ordered edge rules forwarded to the site's `Railway.Service`
+   * (`block`, `allow`, `challenge`, `redirect`, or `cache_override`). Omit to
+   * leave existing rules alone; pass `[]` or `null` to clear them on Railway.
+   *
+   * @default unset (keeps existing Railway rules)
+   * @see https://docs.railway.com/networking/edge-rules
+   */
+  edgeRules?: ServiceProps["edgeRules"];
   /**
    * User-defined tags. Railway Services do not persist tags; accepted
    * for API parity with AWS/Cloudflare Website composites.
@@ -356,6 +365,7 @@ const runFrameworkSite = Effect.fn("Railway.Website.FrameworkSite")(function* (
     env: props.env,
     extraFiles: extraFiles as unknown as ExtraFile[] | undefined,
     build: config.install !== undefined ? { install: config.install } : undefined,
+    ...(props.edgeRules !== undefined ? { edgeRules: props.edgeRules } : {}),
   });
   yield* Cdn("Cdn", {
     service,

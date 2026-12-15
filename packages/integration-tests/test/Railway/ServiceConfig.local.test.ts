@@ -7,6 +7,13 @@ import {
   validateRegistryCredentials,
 } from "@alchemy.run/railway/internal/serviceRegistryCredentials";
 import {
+  ServiceWebsiteInvalid,
+  isStaticWebsiteMeta,
+  serviceWebsite,
+  validateServiceWebsite,
+  websitePatch,
+} from "@alchemy.run/railway/internal/serviceWebsite";
+import {
   ServiceLimitsInvalid,
   limitsPatch,
   serviceLimits,
@@ -290,5 +297,147 @@ describe("Railway service OpenTelemetry tracing env", { tags }, () => {
       desired: {},
       previous: { OTEL_METRICS_EXPORTER: "none", OTEL_LOGS_EXPORTER: "none" },
     });
+  });
+});
+
+describe("Railway service website configuration", { tags }, () => {
+  it.effect("reads services[id].website and ignores malformed sibling services", () =>
+    Effect.gen(function* () {
+      const config = {
+        services: {
+          spa: { website: { static: "dist", fallback: "index.html" } },
+          rel: { website: { static: "./dist" } },
+          server: { website: { static: false } },
+          other: { website: { static: true } },
+        },
+      };
+      expect(yield* serviceWebsite(config, "spa")).toEqual({
+        static: "dist",
+        fallback: "index.html",
+      });
+      expect(yield* serviceWebsite(config, "rel")).toEqual({ static: "./dist" });
+      expect(yield* serviceWebsite(config, "server")).toEqual({ static: false });
+      expect(yield* serviceWebsite(config, "missing")).toBeUndefined();
+    }),
+  );
+
+  it.effect("reports undefined when website is absent or cleared", () =>
+    Effect.gen(function* () {
+      for (const config of [
+        null,
+        undefined,
+        {},
+        { services: null },
+        { services: { site: null } },
+        { services: { site: {} } },
+        { services: { site: { website: null } } },
+        { services: { site: { website: {} } } },
+        { services: { site: { website: { static: null, fallback: null } } } },
+      ]) {
+        expect(yield* serviceWebsite(config, "site")).toBeUndefined();
+      }
+    }),
+  );
+
+  it.effect("fails with SchemaError on an unexpected website shape", () =>
+    Effect.gen(function* () {
+      for (const config of [
+        { services: { site: { website: { static: true } } } },
+        { services: { site: { website: { static: 42 } } } },
+        { services: { site: { website: { fallback: 42 } } } },
+      ]) {
+        const error = yield* serviceWebsite(config, "site").pipe(Effect.flip);
+        expect(error._tag).toEqual("SchemaError");
+      }
+    }),
+  );
+
+  it("patches changed fields, leaves omitted fields alone, and clears on null", () => {
+    expect(websitePatch({ static: "dist", fallback: "index.html" }, undefined)).toEqual({
+      website: { static: "dist", fallback: "index.html" },
+    });
+    expect(
+      websitePatch(
+        { static: "dist", fallback: "index.html" },
+        { static: "dist", fallback: "index.html" },
+      ),
+    ).toBeUndefined();
+    expect(
+      websitePatch({ static: "dist", fallback: null }, { static: "dist", fallback: "index.html" }),
+    ).toEqual({
+      website: { fallback: null },
+    });
+    expect(
+      websitePatch({ static: "dist" }, { static: "dist", fallback: "index.html" }),
+    ).toBeUndefined();
+    expect(websitePatch({ fallback: null }, { static: "dist" })).toBeUndefined();
+    expect(websitePatch({ static: false }, { static: "dist" })).toEqual({
+      website: { static: false },
+    });
+    expect(websitePatch({ static: false }, { static: false })).toBeUndefined();
+    expect(websitePatch({ static: null }, { static: false })).toEqual({
+      website: { static: null },
+    });
+    expect(websitePatch({}, { static: "dist" })).toBeUndefined();
+    expect(websitePatch({}, undefined)).toBeUndefined();
+    expect(websitePatch(null, { static: "dist" })).toEqual({ website: null });
+    expect(websitePatch(null, undefined)).toBeUndefined();
+  });
+
+  it.effect("accepts valid website paths and rejects invalid static or fallback paths", () =>
+    Effect.gen(function* () {
+      const validConfigs: ReadonlyArray<Parameters<typeof validateServiceWebsite>[0]> = [
+        undefined,
+        null,
+        {},
+        { static: "dist", fallback: "index.html" },
+        { static: "./dist" },
+        { static: "build/client", fallback: "app/index.html" },
+        { static: false },
+        { static: null, fallback: null },
+      ];
+      for (const valid of validConfigs) {
+        expect(yield* validateServiceWebsite(valid)).toEqual(valid);
+      }
+      for (const invalid of [
+        { static: "" },
+        { static: "   " },
+        { static: "." },
+        { static: "./" },
+        { static: "./." },
+        { static: "dist/.." },
+        { static: "/dist" },
+        { static: "\\dist" },
+        { static: ".." },
+        { static: "../dist" },
+        { static: "dist", fallback: "" },
+        { static: "dist", fallback: "   " },
+        { static: "dist", fallback: "/index.html" },
+        { static: "dist", fallback: "." },
+        { static: "dist", fallback: "../index.html" },
+      ]) {
+        const error = yield* validateServiceWebsite(invalid).pipe(Effect.flip);
+        expect(error).toBeInstanceOf(ServiceWebsiteInvalid);
+      }
+      expect(yield* validateServiceWebsite(undefined, { imageSource: true })).toBeUndefined();
+      expect(yield* validateServiceWebsite(null, { imageSource: true })).toBeNull();
+      for (const withImage of [{}, { static: "dist" }, { static: false }] as ReadonlyArray<
+        Parameters<typeof validateServiceWebsite>[0]
+      >) {
+        const error = yield* validateServiceWebsite(withImage, { imageSource: true }).pipe(
+          Effect.flip,
+        );
+        expect(error).toBeInstanceOf(ServiceWebsiteInvalid);
+      }
+    }),
+  );
+
+  it("identifies static website deployment metadata", () => {
+    expect(isStaticWebsiteMeta({ website: { runtime: "static", releaseId: "abc" } })).toBe(true);
+    expect(isStaticWebsiteMeta({ website: { runtime: "server" } })).toBe(false);
+    expect(isStaticWebsiteMeta({ website: null })).toBe(false);
+    expect(isStaticWebsiteMeta({})).toBe(false);
+    expect(isStaticWebsiteMeta(null)).toBe(false);
+    expect(isStaticWebsiteMeta(undefined)).toBe(false);
   });
 });

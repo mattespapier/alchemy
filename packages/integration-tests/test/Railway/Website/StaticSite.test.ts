@@ -59,6 +59,14 @@ inPartition.skipIf(!!process.env.FAST)(
           shell: true,
           outdir: "dist",
           errorPage: "not-found.html",
+          edgeRules: [
+            {
+              description: "Block /blocked",
+              priority: 10,
+              if: { attr: "http.path", op: "matches", value: "/blocked*" },
+              then: { action: "block", params: { status: 403, body: "site-edge-blocked" } },
+            },
+          ],
         });
         return { site };
       });
@@ -75,6 +83,17 @@ inPartition.skipIf(!!process.env.FAST)(
         label: "staticsite index",
       });
       expect(yield* expectHealthy(url!)).toContain("ok");
+
+      yield* expectResponse(
+        `${url!}/blocked`,
+        ({ status, body }) =>
+          status !== 403
+            ? `status ${status}`
+            : body.includes("site-edge-blocked")
+              ? undefined
+              : "missing edge rule body",
+        { timeout: "60 seconds", label: "staticsite forwarded edgeRules" },
+      );
 
       yield* expectResponse(
         `${url!}/no-such-page`,

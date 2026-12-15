@@ -4,14 +4,19 @@ import * as Test from "@alchemy.run/test/Alchemy";
 import * as Alchemy from "alchemy";
 import * as Command from "alchemy/Command";
 import * as Output from "alchemy/Output";
+import * as Plan from "alchemy/Plan";
 import * as Stack from "alchemy/Stack";
 import { Stage } from "alchemy/Stage";
-import { inMemoryState } from "alchemy/State";
+import { inMemoryState, State, type ResourceState } from "alchemy/State";
+import { ServerProvider as WebsiteServerProvider } from "alchemy/Website/Server";
 import * as Cause from "effect/Cause";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as Redacted from "effect/Redacted";
+import { cloneFixture } from "../../Cloudflare/Utils/Fixture.ts";
 
 const { test } = Test.make({
   providers: Railway.providers(),
@@ -37,12 +42,20 @@ describe(
           assets: { notFoundHandling: "404-page" },
           dev: {},
           domain: "app.example.com",
+          edgeRules: [
+            {
+              priority: 10,
+              if: { attr: "http.path", op: "matches", value: "/admin*" },
+              then: { action: "block", params: { status: 403 } },
+            },
+          ],
         }),
       () =>
         Railway.Website.Vite("V", {
           name: "web",
           assets: { notFoundHandling: "single-page-application" },
           vite: { outDir: "build" },
+          edgeRules: [],
         }),
       () =>
         Railway.Website.Vite("V", {
@@ -85,6 +98,13 @@ describe(
             return yield* Railway.Website.StaticSite("Docs", {
               command: "echo ok",
               outdir: "dist",
+              edgeRules: [
+                {
+                  priority: 10,
+                  if: { attr: "http.path", op: "eq", value: "/blocked" },
+                  then: { action: "block", params: { status: 403 } },
+                },
+              ],
             });
           }),
         ),
@@ -202,6 +222,151 @@ describe(
           expect(
             (opts?.targetConfig as Record<string, unknown> | undefined)?.notFoundHandling,
           ).toBe(expected);
+        }
+      }),
+    );
+
+    test(
+      "forwards edgeRules onto Railway.Service for StaticSite and framework sites",
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const staticCwd = yield* cloneFixture(
+          path.join(import.meta.dirname, "fixtures", "staticsite"),
+          {
+            prefix: "alchemy-staticsite-edgerules-",
+            tempRoot: path.join(import.meta.dirname, "..", "..", "..", ".tmp"),
+            entries: ["src", "build.sh"],
+          },
+        );
+        const viteRoot = yield* cloneFixture(
+          path.resolve(import.meta.dirname, "../../Cloudflare/Website/vite-spa-fixture"),
+          {
+            prefix: "alchemy-vite-edgerules-railway-",
+            tempRoot: path.join(import.meta.dirname, "..", "..", "..", ".tmp"),
+            entries: ["index.html", "package.json", "src"],
+          },
+        );
+        const rules: Railway.EdgeRule[] = [
+          {
+            description: "Block /blocked",
+            priority: 10,
+            if: { attr: "http.path", op: "matches", value: "/blocked*" },
+            then: { action: "block", params: { status: 403, body: "site-edge-blocked" } },
+          },
+        ];
+        const tokenConfigLayer = ConfigProvider.layer(
+          ConfigProvider.fromUnknown({
+            RAILWAY_TOKEN: "offline-placeholder",
+            RAILWAY_API_URL: "http://127.0.0.1:1",
+          }),
+        );
+        const projectSeed: ResourceState = {
+          instanceId: "852f6ec2e19b66589825efe14dca2971",
+          providerVersion: 0,
+          logicalId: "Project",
+          fqn: "Project",
+          namespace: undefined,
+          resourceType: "Railway.Project",
+          status: "created",
+          props: { description: "initial" },
+          attr: {
+            projectId: "proj-1",
+            name: "project",
+            description: "initial",
+            workspaceId: "ws-1",
+            environmentId: "env-1",
+            environmentName: "production",
+          },
+          bindings: [],
+          downstream: [],
+        };
+        const sitePlanProviders = () =>
+          Layer.mergeAll(Railway.providers(), WebsiteServerProvider(), Command.providers());
+        type SitePlanProviders = Layer.Success<ReturnType<typeof sitePlanProviders>>;
+        const planSite = <
+          A,
+          E = never,
+          Req extends SitePlanProviders | Stack.StackServices = never,
+        >(
+          name: string,
+          effect: Effect.Effect<A, E, Req>,
+        ) =>
+          Effect.gen(function* () {
+            const stateService = yield* State;
+            const state = yield* stateService;
+            yield* state.set({ stack: name, stage: "unit", fqn: "Project", value: projectSeed });
+            const providers = sitePlanProviders();
+            const stackSpec = yield* effect.pipe(
+              Stack.make({
+                name,
+                providers,
+                state: Layer.succeed(State, stateService),
+              }),
+              Effect.provideService(Stage, "unit"),
+            );
+            return yield* Plan.make(stackSpec).pipe(
+              Effect.provide(providers),
+              Effect.provide(tokenConfigLayer),
+              Effect.provideService(Stack.Stack, stackSpec),
+              Effect.provideService(Stage, "unit"),
+            );
+          });
+
+        const staticPlan = yield* planSite(
+          "static-edgerules",
+          Effect.gen(function* () {
+            const project = yield* Railway.Project("Project", { description: "initial" });
+            return yield* Railway.Website.StaticSite("Blog", {
+              project,
+              cwd: staticCwd,
+              command: "bash build.sh",
+              shell: true,
+              outdir: "dist",
+              edgeRules: rules,
+            });
+          }),
+        );
+        const staticService = staticPlan.resources.Blog;
+        expect(staticService?.action).toBe("create");
+        if (staticService?.action === "create") {
+          expect(staticService.props.edgeRules).toEqual(rules);
+        }
+
+        const vitePlan = yield* planSite(
+          "vite-edgerules",
+          Effect.gen(function* () {
+            const project = yield* Railway.Project("Project", { description: "initial" });
+            return yield* Railway.Website.Vite("Web", {
+              project,
+              rootDir: viteRoot,
+              edgeRules: rules,
+            });
+          }),
+        );
+        const viteService = Object.values(vitePlan.resources).find(
+          (node) => node?.resource.LogicalId === "Service",
+        );
+        expect(viteService?.action).toBe("create");
+        if (viteService?.action === "create") {
+          expect(viteService.props.edgeRules).toEqual(rules);
+        }
+
+        const omittedPlan = yield* planSite(
+          "vite-edgerules-omitted",
+          Effect.gen(function* () {
+            const project = yield* Railway.Project("Project", { description: "initial" });
+            return yield* Railway.Website.Vite("Plain", {
+              project,
+              rootDir: viteRoot,
+            });
+          }),
+        );
+        const omittedService = Object.values(omittedPlan.resources).find(
+          (node) => node?.resource.LogicalId === "Service",
+        );
+        expect(omittedService?.action).toBe("create");
+        if (omittedService?.action === "create") {
+          expect("edgeRules" in omittedService.props).toBe(false);
         }
       }),
     );
