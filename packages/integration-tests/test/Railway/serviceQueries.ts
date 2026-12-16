@@ -49,6 +49,24 @@ export const waitUntilGone = (serviceId: string) =>
     }),
   );
 
+export const deleteServiceAndWait = (id: string, environmentId: string) =>
+  waitForPatches(environmentId).pipe(
+    Effect.andThen(deleteService(id)),
+    Effect.andThen(waitUntilGone(id)),
+    Effect.flatMap((status) =>
+      status === "gone"
+        ? Effect.void
+        : deleteService(id).pipe(
+            Effect.andThen(waitUntilGone(id)),
+            Effect.flatMap((retryStatus) =>
+              retryStatus === "gone"
+                ? Effect.void
+                : Effect.die(`service ${id} is still listed after delete`),
+            ),
+          ),
+    ),
+  );
+
 const asVariableMap = (variables: unknown): Record<string, string> => {
   const value = reveal(variables);
   if (value === null || typeof value !== "object" || Array.isArray(value)) {

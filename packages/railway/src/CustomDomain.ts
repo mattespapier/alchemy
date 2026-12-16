@@ -1,16 +1,30 @@
 import { Query, type UnwrapPlan } from "@distilled.cloud/core/query";
 import { Railway, type CustomDomain as RailwayCustomDomain } from "@distilled.cloud/railway";
+import { unownedUnlessPrevious } from "alchemy/AdoptPolicy";
 import { isResolved } from "alchemy/Diff";
 import * as Provider from "alchemy/Provider";
 import { Resource } from "alchemy/Resource";
+import { yieldDeclared } from "alchemy/Util/effect";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Ref from "effect/Ref";
 import * as Schedule from "effect/Schedule";
-import { waitUntilDeleted, projectServices as fetchProjectServices } from "./GraphQL.ts";
-import { matchesAlchemyPhysicalName } from "./Metadata.ts";
-import { ownedProjects, projectEnvironmentIds } from "./Project.ts";
+import {
+  deleteResendingOnGatewayError,
+  waitUntilDeleted,
+  idPending,
+  placementPending,
+  environmentIdOf,
+  idOf,
+  projectIdOf,
+} from "./GraphQL.ts";
+import { deleteDomainRetrying } from "./internal/domainDelete.ts";
+import { refuseRacedCreate, resolveAdopt } from "./internal/racedCreate.ts";
+import { listLiveProjectServices } from "./internal/serviceQueries.ts";
+import { listInOwnedProjects } from "./Project.ts";
 import type { Providers } from "./Providers.ts";
-import { withEnvironmentConfigLock } from "./transient.ts";
+import { retryDeleteOnShortRateLimit, withEnvironmentConfigLock } from "./transient.ts";
 
 const domainFields = <E>(domain: Query<RailwayCustomDomain, E>) => ({
   id: domain.id,
@@ -49,6 +63,11 @@ const readCustomDomains = Query.fn((projectId: string, environmentId: string, se
   ),
 );
 
+const customDomainAvailable = Query.fn((domain: string) => {
+  const result = Railway.customDomainAvailable({ domain });
+  return { available: result.available, message: result.message };
+});
+
 const customDomainCreate = Query.fn(
   (input: {
     domain: string;
@@ -60,11 +79,13 @@ const customDomainCreate = Query.fn(
 );
 
 const customDomainUpdate = Query.fn(
-  (input: { environmentId: string; id: string; targetPort: number }) =>
+  (input: { environmentId: string; id: string; targetPort: number | null }) =>
     Railway.customDomainUpdate(input),
 );
 
-const customDomainDelete = Query.fn((id: string) => Railway.customDomainDelete({ id }));
+const customDomainDelete = retryDeleteOnShortRateLimit(
+  Query.fn((id: string) => Railway.customDomainDelete({ id })),
+);
 
 /**
  * A DNS record Railway requires for a custom domain.
@@ -122,7 +143,7 @@ export interface CustomDomainProps {
   /**
    * Service port Railway's edge should target. Updates in place via
    * `customDomainUpdate`. Omit to let Railway pick the service's public
-   * port.
+   * port; removing it clears a port set before.
    */
   targetPort?: number;
 }
@@ -160,7 +181,7 @@ export type CustomDomain = Resource<
      * (see [DNS Adapters](/infrastructure-as-code/dns-adapters)).
      */
     dnsRecords: CustomDomainDnsRecord[];
-    /** Observed sync status (`ACTIVE`, `CREATING`, …). */
+    /** Observed sync status; settled (not `CREATING` or `UPDATING`) once a deploy returns. */
     syncStatus: string | undefined;
     /** `https://{domain}`. */
     url: string;
@@ -168,6 +189,19 @@ export type CustomDomain = Resource<
   never,
   Providers
 >;
+
+const resolveCustomDomainProps = (
+  props: CustomDomainProps | Effect.Effect<CustomDomainProps, never, Providers>,
+): Effect.Effect<CustomDomainProps, never, Providers> =>
+  Effect.gen(function* () {
+    const resolved = Effect.isEffect(props) ? yield* props : props;
+    if (globalThis.__ALCHEMY_RUNTIME__) return resolved;
+    const service = yield* yieldDeclared(resolved.service);
+    const environment = yield* yieldDeclared(resolved.environment);
+    return { ...resolved, service, environment };
+  });
+
+const CustomDomainResource = Resource<CustomDomain>("Railway.CustomDomain");
 
 /**
  * A Railway.CustomDomain is a user hostname on a {@link CustomDomainService}.
@@ -195,8 +229,15 @@ export type CustomDomain = Resource<
  * });
  * ```
  *
+ * A hostname already on the service but not in this stage's state is taken
+ * over only with `--adopt` (or `adopt(true)`), because destroy would delete it.
+ * A hostname another service holds in any project, or a Railway-reserved
+ * domain, fails immediately with `Railway.CustomDomainUnavailable`.
+ *
  * :::caution[Changing `domain`, `service`, or `environment` replaces the CustomDomain]
- * The old hostname is deleted. The new hostname is created.
+ * A new `domain` is created before the old one is deleted. A new `service` or
+ * `environment` deletes the old attachment first, so the hostname is down
+ * until Railway attaches it again and issues its certificate.
  * :::
  *
  * ### Target port
@@ -205,6 +246,11 @@ export type CustomDomain = Resource<
  *
  * **Example:** Explicit target port
  * ```typescript
+ * const site = yield* Railway.Project("Site");
+ * const api = yield* Railway.Service("Api", {
+ *   project: site,
+ *   image: "hashicorp/http-echo",
+ * });
  * const www = yield* Railway.CustomDomain("Www", {
  *   service: api,
  *   environment: site,
@@ -234,46 +280,72 @@ export type CustomDomain = Resource<
  * @resource
  * @product Networking
  */
-export const CustomDomain = Resource<CustomDomain>("Railway.CustomDomain");
+export const CustomDomain: typeof CustomDomainResource = Object.assign(
+  (id: string, props: CustomDomainProps | Effect.Effect<CustomDomainProps, never, Providers>) =>
+    CustomDomainResource(id, resolveCustomDomainProps(props)),
+  CustomDomainResource,
+);
 
 export class CustomDomainNotCreated extends Data.TaggedError("Railway.CustomDomainNotCreated")<{
   domain: string;
   serviceId: string;
-}> {}
+}> {
+  override get message(): string {
+    return `Railway custom domain "${this.domain}" for service ${this.serviceId} was not created: Railway did not return it after creating it.`;
+  }
+}
+
+/** `domain` or the environment id is empty. Nothing was written. */
+export class CustomDomainInputMissing extends Data.TaggedError("Railway.CustomDomainInputMissing")<{
+  domain: string;
+  serviceId: string;
+  /** The missing input. */
+  missing: "domain" | "environment";
+}> {
+  override get message(): string {
+    return this.missing === "domain"
+      ? `Railway custom domain for service ${this.serviceId} needs a non-empty domain.`
+      : `Railway custom domain "${this.domain}" for service ${this.serviceId} needs an environment.`;
+  }
+}
 
 export class CustomDomainServiceMissing extends Data.TaggedError(
   "Railway.CustomDomainServiceMissing",
-)<{ domain: string }> {}
-
-const serviceIdOf = (value: unknown): string | undefined => {
-  if (value === null || typeof value !== "object") return undefined;
-  const rec = value as { serviceId?: unknown };
-  if (typeof rec.serviceId === "string" && rec.serviceId.length > 0) {
-    return rec.serviceId;
+)<{ domain: string }> {
+  override get message(): string {
+    return `Railway custom domain "${this.domain}" needs a service with a project, and none was given.`;
   }
-  return undefined;
-};
+}
 
-const projectIdOf = (value: unknown): string | undefined => {
-  if (value === null || typeof value !== "object") return undefined;
-  const rec = value as { projectId?: unknown };
-  if (typeof rec.projectId === "string" && rec.projectId.length > 0) {
-    return rec.projectId;
+/** A custom domain Railway still reported `CREATING` or `UPDATING` after the wait (about 65 s). */
+export class CustomDomainNotSettled extends Data.TaggedError("Railway.CustomDomainNotSettled")<{
+  domain: string;
+  syncStatus: string | undefined;
+}> {
+  override get message(): string {
+    return `Railway custom domain "${this.domain}" has not settled yet (sync status ${this.syncStatus ?? "unknown"}).`;
   }
-  return undefined;
-};
+}
 
-const environmentIdOf = (value: unknown): string | undefined => {
-  if (value === null || typeof value !== "object") return undefined;
-  const rec = value as { environmentId?: unknown };
-  if (typeof rec.environmentId === "string" && rec.environmentId.length > 0) {
-    return rec.environmentId;
+/**
+ * `customDomainAvailable` reported the hostname unavailable before creation
+ * (for example, held by another Railway service or reserved by Railway).
+ */
+export class CustomDomainUnavailable extends Data.TaggedError("Railway.CustomDomainUnavailable")<{
+  domain: string;
+  serviceId: string;
+  reason: string;
+}> {
+  override get message(): string {
+    return `Railway custom domain "${this.domain}" cannot be attached to service ${this.serviceId}: ${this.reason}`;
   }
-  return undefined;
-};
+}
+
+const isDeleted = (domain: CloudDomain | undefined) =>
+  domain === undefined || domain.deletedAt != null || domain.syncStatus === "DELETED";
 
 const isGone = (domain: CloudDomain | undefined) =>
-  domain === undefined || domain.deletedAt != null || domain.syncStatus === "DELETED";
+  isDeleted(domain) || domain?.syncStatus === "DELETING";
 
 const RECORD_TYPES = {
   DNS_RECORD_TYPE_A: "A",
@@ -358,10 +430,14 @@ const toAttrs = (
   };
 };
 
-const getById = (customDomainId: string, projectId: string) =>
+const getRawById = (customDomainId: string, projectId: string) =>
   readCustomDomain(customDomainId, projectId).pipe(
-    Effect.map((domain) => (isGone(domain) ? undefined : domain)),
     Effect.catchTag("RailwayNotFound", () => Effect.undefined),
+  );
+
+const getById = (customDomainId: string, projectId: string) =>
+  getRawById(customDomainId, projectId).pipe(
+    Effect.map((domain) => (isGone(domain) ? undefined : domain)),
   );
 
 const listServiceDomains = (projectId: string, environmentId: string, serviceId: string) =>
@@ -394,8 +470,7 @@ const observe = Effect.fn(function* (input: {
     input.customDomainId.length > 0 &&
     input.projectId.length > 0
   ) {
-    const byId = yield* getById(input.customDomainId, input.projectId);
-    if (byId !== undefined) return byId;
+    return yield* getById(input.customDomainId, input.projectId);
   }
   const listed = yield* findByDomain(
     input.projectId,
@@ -411,65 +486,106 @@ const observe = Effect.fn(function* (input: {
   return listed;
 });
 
+const isSettled = (domain: CloudDomain | undefined): boolean =>
+  domain !== undefined &&
+  !isGone(domain) &&
+  domain.syncStatus !== "CREATING" &&
+  domain.syncStatus !== "UPDATING";
+
+const domainSettleSchedule = Schedule.min([
+  Schedule.exponential("2 seconds", 1.5),
+  Schedule.spaced("5 seconds"),
+]);
+
+const waitUntilSettled = (domain: CloudDomain, projectId: string) =>
+  isSettled(domain)
+    ? Effect.succeed(domain)
+    : getById(domain.id, projectId).pipe(
+        Effect.repeat({ schedule: domainSettleSchedule, until: isSettled, times: 14 }),
+        Effect.flatMap((found) =>
+          found !== undefined && isSettled(found)
+            ? Effect.succeed(found)
+            : Effect.fail(
+                new CustomDomainNotSettled({
+                  domain: domain.domain,
+                  syncStatus: found?.syncStatus ?? domain.syncStatus,
+                }),
+              ),
+        ),
+      );
+
+const domainGone = (customDomainId: string, projectId: string) =>
+  getRawById(customDomainId, projectId).pipe(Effect.map(isDeleted));
+
+const domainDeletingOrGone = (customDomainId: string, projectId: string) =>
+  getRawById(customDomainId, projectId).pipe(Effect.map(isGone));
+
+const deleteCustomDomainChecked = (input: { customDomainId: string; projectId: string }) =>
+  deleteDomainRetrying({
+    send: customDomainDelete(input.customDomainId).pipe(
+      Effect.catchTag("RailwayNotFound", () => Effect.void),
+      Effect.asVoid,
+    ),
+    isAbsent: domainDeletingOrGone(input.customDomainId, input.projectId),
+    // A domain still verifying or issuing its certificate refuses deletion
+    // with "an operation is already in progress".
+    inProgressRetries: { times: 20, delay: "3 seconds" },
+  });
+
 const waitUntilGone = (customDomainId: string, projectId: string) =>
-  waitUntilDeleted(
-    "CustomDomain",
-    customDomainId,
-    getById(customDomainId, projectId).pipe(Effect.map((domain) => domain === undefined)),
-  );
+  waitUntilDeleted("CustomDomain", customDomainId, domainGone(customDomainId, projectId), 10);
 
 export const CustomDomainProvider = () =>
   Provider.succeed(CustomDomain, {
     stables: ["customDomainId", "serviceId", "projectId", "environmentId", "domain"],
     nuke: { dependsOn: ["Railway.Project"] },
 
-    list: Effect.fn(function* () {
-      const projects = yield* ownedProjects();
-      const rows = yield* Effect.forEach(projects, (project) =>
+    list: () =>
+      listInOwnedProjects("service", ({ project, environmentIds, owns }) =>
         Effect.gen(function* () {
-          const live = yield* fetchProjectServices(project.projectId, (service) => ({
-            id: service.id,
-            name: service.name,
-            deletedAt: service.deletedAt,
-          })).pipe(Effect.catchTag("RailwayNotFound", () => Effect.undefined));
-          const services = (live ?? []).filter(
-            (service) => service.deletedAt == null && matchesAlchemyPhysicalName(service.name),
-          );
-          const envIds = yield* projectEnvironmentIds(project);
+          const live = yield* listLiveProjectServices(project.projectId);
+          const services = live.filter((service) => owns("service", service));
           const nested = yield* Effect.forEach(services, (service) =>
-            Effect.forEach(envIds, (environmentId) =>
-              listServiceDomains(project.projectId, environmentId, service.id).pipe(
-                Effect.map((domains) =>
-                  domains.map((domain) =>
-                    toAttrs(domain, { projectId: project.projectId, environmentId }),
+            Effect.forEach(
+              environmentIds.filter((environmentId) => owns("service", service, environmentId)),
+              (environmentId) =>
+                listServiceDomains(project.projectId, environmentId, service.id).pipe(
+                  Effect.map((domains) =>
+                    domains.map((domain) =>
+                      toAttrs(domain, { projectId: project.projectId, environmentId }),
+                    ),
                   ),
                 ),
-              ),
             ).pipe(Effect.map((rows) => rows.flat())),
           );
           return nested.flat();
         }),
-      );
-      return rows.flat();
-    }),
+      ),
 
     diff: Effect.fn(function* ({ news, output }) {
-      if (news === undefined || !isResolved(news)) return undefined;
-      if (output === undefined) return undefined;
-      const serviceId = serviceIdOf(news.service);
+      if (news === undefined || output === undefined) return undefined;
+      const service = "service" in news ? news.service : undefined;
+      const environment = "environment" in news ? news.environment : undefined;
+      if (idPending(service, "serviceId") || placementPending(news)) {
+        return { action: "replace" as const, deleteFirst: true };
+      }
+      const serviceId = idOf(service, "serviceId");
       const serviceChanged = serviceId !== undefined && serviceId !== output.serviceId;
-      const environmentId = environmentIdOf(news.environment);
+      const environmentId = environmentIdOf(environment);
       const environmentChanged =
         environmentId !== undefined && environmentId !== output.environmentId;
-      const domainChanged = news.domain.toLowerCase() !== output.domain.toLowerCase();
-      if (serviceChanged || environmentChanged || domainChanged) {
-        return { action: "replace" as const, deleteFirst: !domainChanged };
+      const domain = "domain" in news ? news.domain : undefined;
+      const domainUnknown = domain === undefined || Effect.isEffect(domain) || !isResolved(domain);
+      const domainKnownDifferent =
+        !domainUnknown && domain.toLowerCase() !== output.domain.toLowerCase();
+      if (serviceChanged || environmentChanged || domainUnknown || domainKnownDifferent) {
+        return { action: "replace" as const, deleteFirst: !domainKnownDifferent };
       }
       return undefined;
     }),
 
-    read: Effect.fn(function* ({ olds, output }) {
-      const serviceId = output?.serviceId ?? serviceIdOf(olds?.service) ?? "";
+    read: Effect.fn(function* ({ olds, output, previous }) {
+      const serviceId = output?.serviceId ?? idOf(olds?.service, "serviceId") ?? "";
       const projectId =
         output?.projectId ?? projectIdOf(olds?.service) ?? projectIdOf(olds?.environment) ?? "";
       const environmentId = output?.environmentId ?? environmentIdOf(olds?.environment) ?? "";
@@ -491,105 +607,178 @@ export const CustomDomainProvider = () =>
         domain,
       });
       if (found === undefined) return undefined;
-      return toAttrs(found, { projectId, environmentId });
+      const attrs = toAttrs(found, { projectId, environmentId });
+      // Railway has no ownership marker on a custom domain, so an unrecorded one is
+      // taken over only with `--adopt`.
+      return output?.customDomainId === found.id
+        ? attrs
+        : unownedUnlessPrevious(attrs, previous, "customDomainId");
     }),
 
-    reconcile: Effect.fn(function* ({ news, output }) {
-      const props = news ?? ({} as CustomDomainProps);
-      const serviceId = serviceIdOf(props.service) ?? output?.serviceId ?? "";
+    reconcile: Effect.fn(function* ({ id, fqn, news, output }) {
+      const props = news;
+      const serviceId = idOf(props.service, "serviceId") ?? output?.serviceId ?? "";
       const projectId =
         projectIdOf(props.service) ?? projectIdOf(props.environment) ?? output?.projectId ?? "";
       const environmentId = environmentIdOf(props.environment) ?? output?.environmentId ?? "";
-      const domain = props.domain ?? output?.domain ?? "";
+      const domain = props.domain;
       if (serviceId.length === 0 || projectId.length === 0) {
         return yield* new CustomDomainServiceMissing({ domain });
       }
       if (domain.length === 0 || environmentId.length === 0) {
-        return yield* new CustomDomainNotCreated({ domain, serviceId });
+        return yield* new CustomDomainInputMissing({
+          domain,
+          serviceId,
+          missing: domain.length === 0 ? "domain" : "environment",
+        });
       }
+      const adopt = yield* resolveAdopt(fqn);
 
       let current = yield* observe({
         customDomainId: output?.customDomainId,
         projectId,
         environmentId,
         serviceId,
-        domain: output?.domain ?? domain,
+        domain,
       });
       if (
-        current === undefined &&
-        (output?.domain !== domain ||
-          output?.serviceId !== serviceId ||
-          output?.environmentId !== environmentId)
+        current !== undefined &&
+        (output?.customDomainId === undefined || output.customDomainId.length === 0) &&
+        !adopt
       ) {
-        current = yield* observe({ projectId, environmentId, serviceId, domain });
+        return yield* refuseRacedCreate(current, {
+          name: domain,
+          resourceType: "Railway.CustomDomain",
+          logicalId: id,
+        });
       }
 
-      if (current === undefined) {
-        const ensureDomain = Effect.gen(function* () {
-          // A previous attempt may have created the hostname before its response failed.
-          const observed = yield* observe({ projectId, environmentId, serviceId, domain });
-          if (observed !== undefined) return observed;
-          return yield* customDomainCreate({
-            domain,
-            environmentId,
-            projectId,
-            serviceId,
-            ...(props.targetPort !== undefined ? { targetPort: props.targetPort } : {}),
-          }).pipe(
-            Effect.catchTag(
-              ["RailwayCustomDomainCreateFailed", "RailwayValidationError"],
-              (failure) =>
-                observe({ projectId, environmentId, serviceId, domain }).pipe(
-                  Effect.flatMap((found) =>
-                    found !== undefined ? Effect.succeed(found) : Effect.fail(failure),
+      let createdId: string | undefined;
+      return yield* Effect.gen(function* () {
+        if (current === undefined) {
+          const attempts = yield* Ref.make(0);
+          const ensureDomain = Effect.gen(function* () {
+            // A previous attempt may have created the hostname before its response failed.
+            const attempt = yield* Ref.getAndUpdate(attempts, (count) => count + 1);
+            const observed =
+              attempt > 0
+                ? yield* observe({ projectId, environmentId, serviceId, domain })
+                : undefined;
+            if (observed !== undefined) {
+              createdId = observed.id;
+              return observed;
+            }
+            const availability = yield* customDomainAvailable(domain);
+            if (!availability.available) {
+              return yield* new CustomDomainUnavailable({
+                domain,
+                serviceId,
+                reason: availability.message,
+              });
+            }
+            return yield* customDomainCreate({
+              domain,
+              environmentId,
+              projectId,
+              serviceId,
+              ...(props.targetPort !== undefined ? { targetPort: props.targetPort } : {}),
+            }).pipe(
+              Effect.tap((created) =>
+                Effect.sync(() => {
+                  createdId = created.id;
+                }),
+              ),
+              Effect.catchTags({
+                RailwayCustomDomainCreateFailed: (failure) =>
+                  observe({ projectId, environmentId, serviceId, domain }).pipe(
+                    Effect.flatMap(
+                      Effect.fnUntraced(function* (found) {
+                        if (found === undefined) return yield* failure;
+                        createdId = found.id;
+                        return found;
+                      }),
+                    ),
+                  ),
+                RailwayValidationError: (failure) =>
+                  observe({ projectId, environmentId, serviceId, domain }).pipe(
+                    Effect.flatMap(
+                      Effect.fnUntraced(function* (found) {
+                        if (found === undefined) return yield* failure;
+                        if (adopt) return found;
+                        return yield* refuseRacedCreate(found, {
+                          name: domain,
+                          resourceType: "Railway.CustomDomain",
+                          logicalId: id,
+                        });
+                      }),
+                    ),
+                  ),
+              }),
+            );
+          });
+          current = yield* withEnvironmentConfigLock(environmentId, ensureDomain).pipe(
+            Effect.retry({
+              while: (error) => error._tag === "RailwayCustomDomainCreateFailed",
+              times: 2,
+              schedule: Schedule.spaced("2 seconds"),
+            }),
+          );
+        }
+
+        if (current === undefined || isGone(current)) {
+          return yield* new CustomDomainNotCreated({ domain, serviceId });
+        }
+
+        const observedPort = current.targetPort ?? null;
+        const desiredPort = props.targetPort ?? null;
+        if (desiredPort !== observedPort) {
+          yield* customDomainUpdate({
+            environmentId: current.environmentId,
+            id: current.id,
+            targetPort: desiredPort,
+          });
+          current = (yield* getById(current.id, current.projectId ?? projectId)) ?? current;
+        }
+
+        current = yield* waitUntilSettled(current, current.projectId ?? projectId);
+
+        return toAttrs(current, { projectId, environmentId });
+      }).pipe(
+        Effect.onExit((exit) => {
+          const orphanId = createdId;
+          return Exit.isSuccess(exit) || orphanId === undefined
+            ? Effect.void
+            : Effect.uninterruptible(
+                deleteCustomDomainChecked({
+                  customDomainId: orphanId,
+                  projectId,
+                }).pipe(
+                  Effect.andThen(waitUntilGone(orphanId, projectId)),
+                  Effect.catchCause((cause) =>
+                    Effect.logWarning(
+                      `Failed to roll back orphan Railway custom domain ${orphanId}`,
+                      cause,
+                    ),
                   ),
                 ),
-            ),
-          );
-        });
-        current = yield* withEnvironmentConfigLock(environmentId, ensureDomain).pipe(
-          Effect.retry({
-            while: (error) => error._tag === "RailwayCustomDomainCreateFailed",
-            times: 8,
-            schedule: Schedule.spaced("2 seconds"),
-          }),
-        );
-      }
-
-      if (current === undefined || isGone(current)) {
-        return yield* new CustomDomainNotCreated({ domain, serviceId });
-      }
-
-      const observedPort = current.targetPort ?? undefined;
-      const desiredPort = props.targetPort;
-      if (desiredPort !== undefined && desiredPort !== observedPort) {
-        yield* customDomainUpdate({
-          environmentId: current.environmentId,
-          id: current.id,
-          targetPort: desiredPort,
-        });
-        current = (yield* getById(current.id, current.projectId ?? projectId)) ?? current;
-      }
-
-      return toAttrs(current, { projectId, environmentId });
+              );
+        }),
+      );
     }),
 
     delete: Effect.fn(function* ({ output }) {
       const customDomainId = output.customDomainId;
       const projectId = output.projectId;
       if (customDomainId.length === 0) return;
-      yield* customDomainDelete(customDomainId).pipe(
-        // A domain still verifying or issuing its certificate refuses deletion
-        // with "an operation is already in progress".
-        Effect.retry({
-          while: (e) => e._tag === "RailwayOperationInProgress",
-          schedule: Schedule.spaced("3 seconds"),
-          times: 10,
-        }),
-        Effect.catchTag("RailwayNotFound", () => Effect.void),
-      );
-      if (projectId.length > 0) {
-        yield* waitUntilGone(customDomainId, projectId);
+      const observed = yield* getRawById(customDomainId, projectId);
+      if (isDeleted(observed)) return;
+      if (!isGone(observed)) {
+        const send = deleteCustomDomainChecked({
+          customDomainId,
+          projectId,
+        });
+        yield* deleteResendingOnGatewayError(send, domainDeletingOrGone(customDomainId, projectId));
       }
+      yield* waitUntilGone(customDomainId, projectId);
     }),
   });

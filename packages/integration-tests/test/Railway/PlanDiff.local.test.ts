@@ -653,5 +653,137 @@ describe(
         expect(regionError).toBeInstanceOf(Railway.BucketRegionImmutable);
       }),
     );
+
+    test(
+      "CustomDomain.diff replaces on unresolved domain and ServiceDomain.diff plans delete-first replace when moving services or replacing the parent Service",
+      Effect.gen(function* () {
+        const ref = { projectId: "proj-1", environmentId: "env-1", workspaceId: "ws-1" };
+        const svcA = { serviceId: "svc-a", projectId: "proj-1", environmentId: "env-1" };
+        const svcB = { serviceId: "svc-b", projectId: "proj-1", environmentId: "env-1" };
+        yield* seedStack(TEST_STACK, {
+          Domain: createdRow(
+            "Domain",
+            "Railway.CustomDomain",
+            { environment: ref, service: svcA, domain: "old.example.com" },
+            {
+              customDomainId: "cd-1",
+              projectId: "proj-1",
+              environmentId: "env-1",
+              serviceId: "svc-a",
+              domain: "old.example.com",
+              targetPort: 3000,
+              dnsRecords: [],
+            },
+          ),
+          Api: createdRow(
+            "Api",
+            "Railway.Service",
+            {
+              project: ref,
+              name: "api-v1",
+              image: "hashicorp/http-echo",
+              port: 5678,
+            },
+            {
+              serviceId: "svc-a",
+              name: "api-v1",
+              projectId: "proj-1",
+              environmentId: "env-1",
+              image: "hashicorp/http-echo",
+              repo: undefined,
+              healthcheckPath: undefined,
+              healthcheckTimeout: undefined,
+              replicas: 1,
+              buildCommand: undefined,
+              startCommand: undefined,
+              cronSchedule: undefined,
+              rootDirectory: undefined,
+              region: "us-west2",
+              limits: undefined,
+              port: 5678,
+              url: undefined,
+              domain: undefined,
+              dnsName: "api-v1.railway.internal",
+              rpcToken: Redacted.make("tok-1"),
+              domainId: undefined,
+              deploymentId: "dep-1",
+              code: { hash: "hash-1" },
+            },
+          ),
+          Extra: createdRow(
+            "Extra",
+            "Railway.ServiceDomain",
+            {
+              service: svcA,
+              targetPort: 5678,
+              subdomain: "shared-label",
+            },
+            {
+              domainId: "dom-1",
+              domain: "shared-label.up.railway.app",
+              url: "https://shared-label.up.railway.app",
+              targetPort: 5678,
+              serviceId: "svc-a",
+              projectId: "proj-1",
+              environmentId: "env-1",
+            },
+          ),
+        });
+
+        const unresolvedCustomDomainPlan = yield* runPlan(
+          TEST_STACK,
+          Effect.gen(function* () {
+            const fresh = yield* Railway.Service("FreshSvc", {
+              project: ref,
+              image: "hashicorp/http-echo",
+              port: 5678,
+            });
+            const unresolvedText = Output.map(fresh.url, (url) => url ?? "new.example.com");
+            yield* Railway.CustomDomain("Domain", {
+              environment: ref,
+              service: svcA,
+              domain: unresolvedText,
+            });
+          }),
+        );
+        expect(unresolvedCustomDomainPlan.resources.Domain?.action).toBe("replace");
+
+        const movePlan = yield* runPlan(
+          TEST_STACK,
+          Railway.ServiceDomain("Extra", {
+            service: svcB,
+            targetPort: 5678,
+            subdomain: "shared-label",
+          }),
+        );
+        expect(movePlan.resources.Extra?.action).toBe("replace");
+        if (movePlan.resources.Extra?.action === "replace") {
+          expect(movePlan.resources.Extra.deleteFirst).toBe(true);
+        }
+
+        const parentReplacePlan = yield* runPlan(
+          TEST_STACK,
+          Effect.gen(function* () {
+            const api = Railway.Service("Api", {
+              project: ref,
+              environment: { environmentId: "env-2" },
+              name: "api-v1",
+              image: "hashicorp/http-echo",
+              port: 5678,
+            });
+            return yield* Railway.ServiceDomain("Extra", {
+              service: api,
+              targetPort: 5678,
+              subdomain: "shared-label",
+            });
+          }),
+        );
+        expect(parentReplacePlan.resources.Api?.action).toBe("replace");
+        expect(parentReplacePlan.resources.Extra?.action).toBe("replace");
+        if (parentReplacePlan.resources.Extra?.action === "replace") {
+          expect(parentReplacePlan.resources.Extra.deleteFirst).toBe(true);
+        }
+      }),
+    );
   },
 );

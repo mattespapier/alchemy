@@ -1,16 +1,28 @@
 import { Query, type UnwrapPlan } from "@distilled.cloud/core/query";
 import { Railway, type ServiceDomain as RailwayServiceDomain } from "@distilled.cloud/railway";
+import { unownedUnlessPrevious } from "alchemy/AdoptPolicy";
 import { isResolved } from "alchemy/Diff";
+import * as Output from "alchemy/Output";
 import * as Provider from "alchemy/Provider";
 import { Resource } from "alchemy/Resource";
-import * as SecureRandom from "effect/crypto/SecureRandom";
+import { yieldDeclared } from "alchemy/Util/effect";
 import * as Data from "effect/Data";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Result from "effect/Result";
 import * as Schedule from "effect/Schedule";
-import { environmentPatchCommit, waitUntilDeleted } from "./GraphQL.ts";
+import {
+  deleteResendingOnGatewayError,
+  idOf,
+  idPending,
+  ResourceDeletionPending,
+} from "./GraphQL.ts";
+import { deleteDomainRetrying } from "./internal/domainDelete.ts";
+import { refuseRacedCreate, resolveAdopt } from "./internal/racedCreate.ts";
 import { sanitizeRailwayName } from "./Metadata.ts";
 import type { Providers } from "./Providers.ts";
-import { withEnvironmentConfigLock } from "./transient.ts";
+import { retryDeleteOnShortRateLimit, withEnvironmentConfigLock } from "./transient.ts";
 
 const domainFields = <E>(domain: Query<RailwayServiceDomain, E>) => ({
   id: domain.id,
@@ -45,7 +57,9 @@ const serviceDomainUpdate = Query.fn(
   }) => Railway.serviceDomainUpdate({ input }),
 );
 
-const serviceDomainDelete = Query.fn((id: string) => Railway.serviceDomainDelete({ id }));
+const serviceDomainDelete = retryDeleteOnShortRateLimit(
+  Query.fn((id: string) => Railway.serviceDomainDelete({ id })),
+);
 
 /**
  * A Railway-generated `*.up.railway.app` hostname on a Service. Created
@@ -77,7 +91,11 @@ export class ServiceDomainNotClaimed extends Data.TaggedError("Railway.ServiceDo
 export class ServiceDomainNotCreated extends Data.TaggedError("Railway.ServiceDomainNotCreated")<{
   serviceId: string;
   environmentId: string;
-}> {}
+}> {
+  override get message(): string {
+    return `Railway did not return a service domain for service ${this.serviceId} in environment ${this.environmentId} after creating it.`;
+  }
+}
 
 type CloudDomain = DomainsResponseServiceDomainsItem;
 
@@ -129,20 +147,18 @@ export const findServiceDomainById = Effect.fn(function* (input: {
   return domain === undefined || isGone(domain) ? undefined : toRecord(domain);
 });
 
-export const deleteServiceDomainById = Effect.fn(function* (input: {
-  projectId: string;
-  environmentId: string;
-  serviceId: string;
-  domainId: string;
-}) {
-  yield* deleteOwnedServiceDomain(input);
-});
+// Railway's async DELETING sweeper occasionally takes several minutes to clear a service domain.
+const serviceDomainDeletePollSchedule = Schedule.min([
+  Schedule.exponential("1 second", 1.5),
+  Schedule.spaced("10 seconds"),
+]);
 
 /**
- * Remove the owned generated domain. Environment config is the source of
- * truth (`serviceDomains[id]: null`); GraphQL delete is the fallback.
- * Matches the recorded id and, if that id is missing from the live list,
- * the recorded hostname — never every generated domain.
+ * Remove the owned generated domain directly via `serviceDomainDelete` (which
+ * also clears `environment.config` synchronously and avoids racing an async
+ * `environmentPatchCommit`). Matches the recorded id, falling back to the
+ * recorded hostname only for legacy state without a `domainId`, never every
+ * generated domain.
  */
 export const deleteOwnedServiceDomain = Effect.fn(function* (input: {
   projectId: string;
@@ -151,194 +167,131 @@ export const deleteOwnedServiceDomain = Effect.fn(function* (input: {
   domainId?: string;
   domain?: string;
 }) {
-  if (input.domainId === undefined && input.domain === undefined) return;
+  const hasDomainId = input.domainId !== undefined && input.domainId.length > 0;
+  const matchByDomain = !hasDomainId && input.domain !== undefined && input.domain.length > 0;
+  if (!hasDomainId && !matchByDomain) return;
 
-  const live = yield* listServiceDomains(input.projectId, input.environmentId, input.serviceId);
-  const owned = live.filter(
-    (row) =>
-      (input.domainId !== undefined && row.id === input.domainId) ||
-      (input.domain !== undefined && row.domain === input.domain),
-  );
-  const keys = new Set<string>([
-    ...(input.domainId !== undefined ? [input.domainId] : []),
-    ...owned.map((row) => row.id),
-  ]);
-  if (keys.size === 0) return;
-
-  yield* withEnvironmentConfigLock(
+  const rows = yield* readServiceDomains(
+    input.projectId,
     input.environmentId,
-    environmentPatchCommit({
-      environmentId: input.environmentId,
-      commitMessage: "Remove Railway service domain",
-      patch: {
-        services: {
-          [input.serviceId]: {
-            networking: { serviceDomains: Object.fromEntries([...keys].map((id) => [id, null])) },
-          },
-        },
-      },
-    }),
-  ).pipe(Effect.catchTag("RailwayNotFound", () => Effect.void));
+    input.serviceId,
+  ).pipe(
+    Effect.catchTag("RailwayNotFound", () =>
+      Effect.succeed([] as DomainsResponseServiceDomainsItem[]),
+    ),
+  );
+  const matching = hasDomainId
+    ? rows.filter((row) => row.id === input.domainId)
+    : rows.filter((row) => row.domain === input.domain);
+  if (matching.every((row) => row.deletedAt != null || row.syncStatus === "DELETED")) return;
+
+  const owned = matching.filter((row) => !isGone(row));
+  const keys = new Set<string>([
+    ...(hasDomainId ? [input.domainId!] : []),
+    ...matching.map((row) => row.id),
+  ]);
+  const domainNames = new Set<string>(
+    matchByDomain
+      ? [input.domain!, ...matching.map((row) => row.domain)]
+      : matching.map((row) => row.domain),
+  );
 
   for (const row of owned) {
-    if (row.syncStatus === "DELETING") continue;
-    yield* withEnvironmentConfigLock(input.environmentId, serviceDomainDelete(row.id)).pipe(
-      Effect.catchTag("RailwayNotFound", () => Effect.void),
-      Effect.asVoid,
+    const isAbsent = listServiceDomains(input.projectId, input.environmentId, input.serviceId).pipe(
+      Effect.map((live) => !live.some((candidate) => candidate.id === row.id)),
+    );
+    yield* deleteResendingOnGatewayError(
+      deleteDomainRetrying({
+        send: withEnvironmentConfigLock(input.environmentId, serviceDomainDelete(row.id)).pipe(
+          Effect.catchTag("RailwayNotFound", () => Effect.void),
+          Effect.asVoid,
+        ),
+        isAbsent,
+      }),
+      isAbsent,
     );
   }
 
-  yield* waitUntilDeleted(
-    "ServiceDomain",
-    [...keys].join(","),
-    listServiceDomains(input.projectId, input.environmentId, input.serviceId).pipe(
-      Effect.map(
-        (rows) =>
-          !rows.some(
-            (row) =>
-              keys.has(row.id) || (input.domain !== undefined && row.domain === input.domain),
-          ),
+  const gone = yield* readServiceDomains(
+    input.projectId,
+    input.environmentId,
+    input.serviceId,
+  ).pipe(
+    Effect.catchTag("RailwayNotFound", () =>
+      Effect.succeed([] as DomainsResponseServiceDomainsItem[]),
+    ),
+    Effect.map((live) =>
+      live.every(
+        (row) =>
+          !(keys.has(row.id) || (matchByDomain && row.domain === input.domain)) ||
+          row.deletedAt != null ||
+          row.syncStatus === "DELETED",
       ),
     ),
-    10,
+    Effect.repeat({
+      schedule: serviceDomainDeletePollSchedule,
+      until: (absent) => absent,
+      times: 40,
+    }),
   );
+  if (!gone) {
+    return yield* new ResourceDeletionPending({
+      resourceType: "ServiceDomain",
+      resourceId: [...keys, ...domainNames].join(","),
+    });
+  }
 });
 
-const listedOrUndefined = (input: {
+const pickListed = (rows: ReadonlyArray<CloudDomain>, domainId: string | null | undefined) =>
+  domainId === undefined
+    ? (rows[0] as CloudDomain | undefined)
+    : domainId === null
+      ? undefined
+      : rows.find((domain) => domain.id === domainId);
+
+const createServiceDomain = (input: {
   projectId: string;
   environmentId: string;
   serviceId: string;
-  domainId?: string | null;
+  onCreated?: (domain: CloudDomain) => void;
 }) =>
-  listServiceDomains(input.projectId, input.environmentId, input.serviceId).pipe(
-    Effect.map((rows) =>
-      input.domainId === undefined
-        ? (rows[0] as CloudDomain | undefined)
-        : input.domainId === null
-          ? undefined
-          : rows.find((domain) => domain.id === input.domainId),
-    ),
-  );
-
-/**
- * Railway's own IaC compiler writes generated domains through
- * `environmentPatchCommit` as `services[id].networking.serviceDomains[uuid]`.
- * The GraphQL `serviceDomainCreate` mutation is a convenience wrapper the
- * CLI also uses; the patch is what `.railway/railway.ts` apply goes through
- * (and what the environment schema documents as "make publicly accessible
- * over HTTP").
- *
- * @see https://backboard.railway.com/schema/environment.schema.json
- */
-const createViaEnvironmentPatch = (input: { environmentId: string; serviceId: string }) =>
-  Effect.gen(function* () {
-    const random = yield* SecureRandom.SecureRandom;
-    const domainKey = yield* random.uuidV4();
-    yield* withEnvironmentConfigLock(
-      input.environmentId,
-      environmentPatchCommit({
+  withEnvironmentConfigLock(
+    input.environmentId,
+    Effect.gen(function* () {
+      const preexisting = yield* listServiceDomains(
+        input.projectId,
+        input.environmentId,
+        input.serviceId,
+      );
+      const preexistingIds = new Set(preexisting.map((domain) => domain.id));
+      const findNewOrFail = <E>(error: E) =>
+        listServiceDomains(input.projectId, input.environmentId, input.serviceId).pipe(
+          Effect.flatMap((rows) => {
+            const created = rows.find((domain) => !preexistingIds.has(domain.id));
+            return created !== undefined ? Effect.succeed(created) : Effect.fail(error);
+          }),
+        );
+      return yield* serviceDomainCreate({
         environmentId: input.environmentId,
-        commitMessage: "Generate Railway service domain",
-        patch: {
-          services: { [input.serviceId]: { networking: { serviceDomains: { [domainKey]: {} } } } },
-        },
-      }),
-    );
-    return domainKey;
-  });
-
-/**
- * Official CLI / public-API mutation. Same input as
- * `railway domain` (`environmentId` + `serviceId`; optional `targetPort`
- * is omitted on create — pinning a port while PORT is set makes Railway
- * reject the mutation).
- *
- * @see https://docs.railway.com/integrations/api/manage-domains
- */
-const waitForServiceDomainById = (input: {
-  projectId: string;
-  environmentId: string;
-  serviceId: string;
-  domainId: string;
-}) =>
-  findCloudDomainById(input).pipe(
-    Effect.repeat({
-      schedule: Schedule.spaced("1 second"),
-      until: (domain) => domain !== undefined && !isGone(domain),
-      times: 8,
+        serviceId: input.serviceId,
+      }).pipe(
+        Effect.catchTag("RailwayServiceDomainCreateFailed", findNewOrFail),
+        Effect.tap((created) =>
+          Effect.sync(() => {
+            input.onCreated?.(created);
+          }),
+        ),
+      );
     }),
-    Effect.map((domain) => (domain !== undefined && !isGone(domain) ? domain : undefined)),
-  );
-
-/**
- * The environment-config map key is supposed to be the GraphQL domain id,
- * but the live `domains` list can lag or mint a different id. Prefer the
- * patch key; otherwise take a domain that was not in the pre-patch set so
- * we do not claim a foreign generated domain and do not `serviceDomainCreate`
- * a second hostname.
- */
-const waitForNewServiceDomain = (input: {
-  projectId: string;
-  environmentId: string;
-  serviceId: string;
-  preferId: string;
-  preexistingIds: ReadonlySet<string>;
-}) =>
-  listServiceDomains(input.projectId, input.environmentId, input.serviceId).pipe(
-    Effect.repeat({
-      schedule: Schedule.spaced("1 second"),
-      until: (rows) =>
-        rows.some((domain) => domain.id === input.preferId || !input.preexistingIds.has(domain.id)),
-      times: 10,
-    }),
-    Effect.map(
-      (rows) =>
-        rows.find((domain) => domain.id === input.preferId) ??
-        rows.find((domain) => !input.preexistingIds.has(domain.id)),
-    ),
-  );
-
-const createViaMutation = (input: {
-  projectId: string;
-  environmentId: string;
-  serviceId: string;
-  domainId?: string;
-}) => {
-  const listed =
-    input.domainId === undefined
-      ? listedOrUndefined(input)
-      : waitForServiceDomainById({ ...input, domainId: input.domainId });
-  const missing = () =>
-    new ServiceDomainNotCreated({ serviceId: input.serviceId, environmentId: input.environmentId });
-  const listedOrFail = <E>(error: E) =>
-    listed.pipe(
-      Effect.flatMap((row) => (row !== undefined ? Effect.succeed(row) : Effect.fail(error))),
-    );
-  const create = serviceDomainCreate({
-    environmentId: input.environmentId,
-    serviceId: input.serviceId,
-  }).pipe(
-    Effect.flatMap((created) =>
-      input.domainId === undefined ? listedOrFail(missing()) : Effect.succeed(created),
-    ),
-    Effect.catchTags({
-      RailwayServiceDomainCreateFailed: (error) => listedOrFail(error),
-      RailwayServiceInstanceNotFound: (error) =>
-        input.domainId !== undefined ? listedOrFail(error) : Effect.fail(error),
-    }),
-    Effect.catchTag("RailwayValidationError", (error) => listedOrFail(error)),
-  );
-
-  return withEnvironmentConfigLock(input.environmentId, create).pipe(
+  ).pipe(
     Effect.retry({
       while: (error) =>
-        (input.domainId === undefined && error._tag === "RailwayServiceDomainCreateFailed") ||
+        error._tag === "RailwayServiceDomainCreateFailed" ||
         error._tag === "RailwayServiceInstanceNotFound",
-      times: 10,
-      schedule: Schedule.spaced("5 seconds"),
+      times: 5,
+      schedule: Schedule.spaced("3 seconds"),
     }),
   );
-};
 
 /**
  * Terraform `railway_service_domain` requires `subdomain` and, after
@@ -368,7 +321,76 @@ const suffixOf = (domain: CloudDomain) =>
     ? domain.suffix
     : domain.domain.split(".").slice(1).join(".");
 
+const SERVICE_DOMAIN_UPDATE_RESENDS = 5;
+
+/**
+ * Send `serviceDomainUpdate`, retrying `RailwayRequestProcessingError`
+ * (intermittent right after a create or sibling update in the same environment)
+ * and `RailwayOperationInProgress` (returned while an earlier domain update is
+ * still settling) with 2, 4, 8, 8 and 8 second waits. Re-reads
+ * `findCloudDomainById` after each wait so an update Railway already applied
+ * asynchronously is not resent.
+ */
+const updateServiceDomainRetrying = Effect.fn(function* (input: {
+  projectId: string | null | undefined;
+  environmentId: string;
+  serviceDomainId: string;
+  serviceId: string;
+  domain: string;
+  targetPort?: number;
+}) {
+  for (let resends = 0; ; resends++) {
+    const sent = yield* Effect.result(
+      withEnvironmentConfigLock(
+        input.environmentId,
+        serviceDomainUpdate({
+          domain: input.domain,
+          environmentId: input.environmentId,
+          serviceDomainId: input.serviceDomainId,
+          serviceId: input.serviceId,
+          ...(input.targetPort !== undefined ? { targetPort: input.targetPort } : {}),
+        }),
+      ),
+    );
+    if (Result.isSuccess(sent)) return;
+    if (
+      sent.failure._tag !== "RailwayRequestProcessingError" &&
+      sent.failure._tag !== "RailwayOperationInProgress"
+    ) {
+      return yield* sent.failure;
+    }
+    if (resends < SERVICE_DOMAIN_UPDATE_RESENDS) {
+      yield* Effect.sleep(Duration.seconds(Math.min(8, 2 * 2 ** resends)));
+    }
+    if (input.projectId != null && input.projectId.length > 0) {
+      const observed = yield* Effect.result(
+        findCloudDomainById({
+          projectId: input.projectId,
+          environmentId: input.environmentId,
+          serviceId: input.serviceId,
+          domainId: input.serviceDomainId,
+        }),
+      );
+      if (Result.isFailure(observed)) return yield* sent.failure;
+      const row = observed.success;
+      if (row === undefined || isGone(row)) {
+        return yield* sent.failure;
+      }
+      if (
+        row.domain === input.domain &&
+        (input.targetPort === undefined || row.targetPort === input.targetPort)
+      ) {
+        return;
+      }
+    }
+    if (resends >= SERVICE_DOMAIN_UPDATE_RESENDS) {
+      return yield* sent.failure;
+    }
+  }
+});
+
 const syncDomain = (input: {
+  projectId: string;
   current: CloudDomain;
   subdomain: string | undefined;
   targetPort: number | undefined;
@@ -380,31 +402,136 @@ const syncDomain = (input: {
   const observedPort = input.current.targetPort ?? undefined;
   const rename = domainName !== undefined && domainName !== input.current.domain;
   const retarget = input.targetPort !== undefined && input.targetPort !== observedPort;
-  if (!rename && !retarget) return Effect.undefined;
-  return withEnvironmentConfigLock(
-    input.current.environmentId,
-    serviceDomainUpdate({
-      domain: domainName ?? input.current.domain,
-      environmentId: input.current.environmentId,
-      serviceDomainId: input.current.id,
-      serviceId: input.current.serviceId,
-      ...(retarget ? { targetPort: input.targetPort } : {}),
+  if (!rename && !retarget) return Effect.succeed(false);
+  return updateServiceDomainRetrying({
+    projectId: input.projectId,
+    environmentId: input.current.environmentId,
+    serviceDomainId: input.current.id,
+    serviceId: input.current.serviceId,
+    domain: domainName ?? input.current.domain,
+    ...(retarget ? { targetPort: input.targetPort } : {}),
+  }).pipe(Effect.as(true));
+};
+
+const ensureServiceDomainWithList = Effect.fn(function* (
+  input: {
+    projectId: string;
+    environmentId: string;
+    serviceId: string;
+    domainId?: string | null;
+    subdomain?: string;
+    targetPort?: number;
+  },
+  prelisted?: ReadonlyArray<CloudDomain>,
+) {
+  const listed =
+    prelisted ??
+    (input.domainId === null
+      ? []
+      : yield* listServiceDomains(input.projectId, input.environmentId, input.serviceId));
+  let current: CloudDomain | undefined = pickListed(listed, input.domainId);
+
+  let createdDomain: CloudDomain | undefined = undefined;
+  return yield* Effect.gen(function* () {
+    if (current === undefined) {
+      current = yield* createServiceDomain({
+        projectId: input.projectId,
+        environmentId: input.environmentId,
+        serviceId: input.serviceId,
+        onCreated: (created) => {
+          createdDomain = created;
+        },
+      });
+    }
+
+    let resolved = current;
+    if (resolved === undefined || isGone(resolved)) {
+      return yield* new ServiceDomainNotCreated({
+        serviceId: input.serviceId,
+        environmentId: input.environmentId,
+      });
+    }
+
+    const updated = yield* syncDomain({
+      projectId: input.projectId,
+      current: resolved,
+      subdomain: input.subdomain,
+      targetPort: input.targetPort,
+    });
+
+    const requested = desiredDomainName({ subdomain: input.subdomain, suffix: suffixOf(resolved) });
+    if (updated) {
+      const domainId = resolved.id;
+      const refreshed = yield* listServiceDomains(
+        input.projectId,
+        input.environmentId,
+        input.serviceId,
+      ).pipe(
+        Effect.map((rows) => pickListed(rows, domainId)),
+        // The domains list shows a rename or targetPort update a moment after it lands.
+        Effect.repeat({
+          schedule: Schedule.spaced("1 second"),
+          until: (row) =>
+            (requested === undefined || row?.domain === requested) &&
+            (input.targetPort === undefined || row?.targetPort === input.targetPort),
+          times: 10,
+        }),
+      );
+      if (refreshed === undefined) {
+        return yield* new ServiceDomainNotCreated({
+          serviceId: input.serviceId,
+          environmentId: input.environmentId,
+        });
+      }
+      resolved = refreshed;
+    }
+
+    if (requested !== undefined && requested !== resolved.domain) {
+      return yield* new ServiceDomainNotClaimed({
+        serviceId: input.serviceId,
+        requested,
+        observed: resolved.domain,
+      });
+    }
+
+    return toRecord(resolved);
+  }).pipe(
+    Effect.onExit((exit) => {
+      const orphan = createdDomain;
+      return Exit.isSuccess(exit) || orphan === undefined
+        ? Effect.void
+        : Effect.uninterruptible(
+            deleteOwnedServiceDomain({
+              projectId: input.projectId,
+              environmentId: input.environmentId,
+              serviceId: input.serviceId,
+              domainId: orphan.id,
+              domain: orphan.domain,
+            }).pipe(
+              Effect.catchCause((cause) =>
+                Effect.logWarning(
+                  `Failed to roll back orphan Railway service domain ${orphan.id}`,
+                  cause,
+                ),
+              ),
+            ),
+          );
     }),
   );
-};
+});
 
 /**
  * Observe-ensure-sync a generated `*.up.railway.app` domain. Creates one
- * when missing (environment-config patch, then the public mutation),
- * claims a stable `{subdomain}.{suffix}` like Terraform, updates
- * `targetPort` in place, and returns the live record.
+ * when missing via `serviceDomainCreate`, claims a stable
+ * `{subdomain}.{suffix}` like Terraform, updates `targetPort` in place,
+ * and returns the live record.
  *
  * Create itself cannot take a subdomain — Railway assigns
  * `{serviceName}-{environmentName}.up.railway.app`. That first DNS label
  * must be ≤ 63 characters or the API returns "please try again". Extra
  * environments are capped at 24 chars so a 32-char service still fits.
  */
-export const ensureServiceDomain = Effect.fn(function* (input: {
+export const ensureServiceDomain = (input: {
   projectId: string;
   environmentId: string;
   serviceId: string;
@@ -412,86 +539,7 @@ export const ensureServiceDomain = Effect.fn(function* (input: {
   /** DNS label claimed via `serviceDomainUpdate`, Terraform-style. */
   subdomain?: string;
   targetPort?: number;
-}) {
-  let current: CloudDomain | undefined = yield* listedOrUndefined(input);
-
-  let createdDomainId: string | undefined;
-  if (current === undefined) {
-    const preexisting = yield* listServiceDomains(
-      input.projectId,
-      input.environmentId,
-      input.serviceId,
-    );
-    createdDomainId = yield* createViaEnvironmentPatch({
-      environmentId: input.environmentId,
-      serviceId: input.serviceId,
-    });
-    current = yield* waitForNewServiceDomain({
-      projectId: input.projectId,
-      environmentId: input.environmentId,
-      serviceId: input.serviceId,
-      preferId: createdDomainId,
-      preexistingIds: new Set(preexisting.map((domain) => domain.id)),
-    });
-  }
-
-  if (current === undefined) {
-    if (input.domainId === undefined) {
-      current = yield* createViaMutation({
-        projectId: input.projectId,
-        environmentId: input.environmentId,
-        serviceId: input.serviceId,
-      });
-    } else {
-      const domainId = createdDomainId;
-      if (domainId === undefined) {
-        return yield* new ServiceDomainNotCreated({
-          serviceId: input.serviceId,
-          environmentId: input.environmentId,
-        });
-      }
-      current = yield* createViaMutation({ ...input, domainId });
-    }
-  }
-
-  if (current === undefined || isGone(current)) {
-    return yield* new ServiceDomainNotCreated({
-      serviceId: input.serviceId,
-      environmentId: input.environmentId,
-    });
-  }
-
-  yield* syncDomain({ current, subdomain: input.subdomain, targetPort: input.targetPort });
-
-  const requested = desiredDomainName({ subdomain: input.subdomain, suffix: suffixOf(current) });
-  const domainId = current.id;
-  current =
-    (yield* listedOrUndefined({ ...input, domainId }).pipe(
-      // The domains list shows a rename a moment after it lands.
-      Effect.repeat({
-        schedule: Schedule.spaced("1 second"),
-        until: (row) => requested === undefined || row?.domain === requested,
-        times: 10,
-      }),
-    )) ?? current;
-
-  if (current === undefined || isGone(current)) {
-    return yield* new ServiceDomainNotCreated({
-      serviceId: input.serviceId,
-      environmentId: input.environmentId,
-    });
-  }
-
-  if (requested !== undefined && requested !== current.domain) {
-    return yield* new ServiceDomainNotClaimed({
-      serviceId: input.serviceId,
-      requested,
-      observed: current.domain,
-    });
-  }
-
-  return toRecord(current);
-});
+}) => ensureServiceDomainWithList(input);
 
 /** The Service a generated domain is on: a `Railway.Service`, or its ids. */
 export type ServiceDomainService = {
@@ -543,6 +591,18 @@ export type ServiceDomain = Resource<
   Providers
 >;
 
+const resolveServiceDomainProps = (
+  props: ServiceDomainProps | Effect.Effect<ServiceDomainProps, never, Providers>,
+): Effect.Effect<ServiceDomainProps, never, Providers> =>
+  Effect.gen(function* () {
+    const resolved = Effect.isEffect(props) ? yield* props : props;
+    if (globalThis.__ALCHEMY_RUNTIME__) return resolved;
+    const service = yield* yieldDeclared(resolved.service);
+    return { ...resolved, service };
+  });
+
+const ServiceDomainResource = Resource<ServiceDomain>("Railway.ServiceDomain");
+
 /**
  * A generated `*.up.railway.app` domain on a Service, beside the one the
  * Service manages itself. Each domain sends requests to one port, so a
@@ -584,14 +644,24 @@ export type ServiceDomain = Resource<
  * ```
  *
  * :::caution[Changing `service` replaces the domain]
- * A new domain is created on the new Service, and the old one is deleted.
- * `targetPort` and `subdomain` change in place.
+ * The old domain is deleted first so a claimed `subdomain` can move cleanly to
+ * the new Service. `targetPort` and `subdomain` change in place.
+ * :::
+ *
+ * :::caution[Existing service domains require `--adopt`]
+ * If a matching `subdomain` already exists on the Service outside Alchemy state,
+ * greenfield deploys fail with `OwnedBySomeoneElse` unless you pass `--adopt`
+ * or wrap the resource in `adopt(true)`.
  * :::
  *
  * @resource
  * @product Networking
  */
-export const ServiceDomain = Resource<ServiceDomain>("Railway.ServiceDomain");
+export const ServiceDomain: typeof ServiceDomainResource = Object.assign(
+  (id: string, props: ServiceDomainProps | Effect.Effect<ServiceDomainProps, never, Providers>) =>
+    ServiceDomainResource(id, resolveServiceDomainProps(props)),
+  ServiceDomainResource,
+);
 
 /** A `ServiceDomain` was given no Service to attach to. */
 export class ServiceDomainTargetMissing extends Data.TaggedError(
@@ -601,11 +671,10 @@ export class ServiceDomainTargetMissing extends Data.TaggedError(
 }> {}
 
 const serviceOf = (value: unknown): ServiceDomainService | undefined => {
-  if (value === null || typeof value !== "object") return undefined;
-  const { serviceId, projectId, environmentId } = value as Partial<ServiceDomainService>;
-  return typeof serviceId === "string" &&
-    typeof projectId === "string" &&
-    typeof environmentId === "string"
+  const serviceId = idOf(value, "serviceId");
+  const projectId = idOf(value, "projectId");
+  const environmentId = idOf(value, "environmentId");
+  return serviceId !== undefined && projectId !== undefined && environmentId !== undefined
     ? { serviceId, projectId, environmentId }
     : undefined;
 };
@@ -623,23 +692,28 @@ const toAttributes = (
   environmentId: service.environmentId,
 });
 
-/** The live domain this resource owns: the one it recorded, or the one holding its label. */
+/** The live domain this resource owns: the recorded id when stored, or a domain holding its label. */
 const observeOwned = Effect.fn(function* (input: {
   service: ServiceDomainService;
   domainId: string | undefined;
   subdomain: string | undefined;
 }) {
-  const rows = yield* listServiceDomains(
+  const listed = yield* listServiceDomains(
     input.service.projectId,
     input.service.environmentId,
     input.service.serviceId,
   );
+  if (input.domainId !== undefined) {
+    return { listed, owned: listed.find((row) => row.id === input.domainId) };
+  }
   const label =
-    input.subdomain === undefined ? undefined : `${sanitizeRailwayName(input.subdomain)}.`;
-  return (
-    rows.find((row) => row.id === input.domainId) ??
-    (label === undefined ? undefined : rows.find((row) => row.domain.startsWith(label)))
-  );
+    input.subdomain === undefined || input.subdomain.length === 0
+      ? undefined
+      : `${sanitizeRailwayName(input.subdomain)}.`;
+  return {
+    listed,
+    owned: label === undefined ? undefined : listed.find((row) => row.domain.startsWith(label)),
+  };
 });
 
 export const ServiceDomainProvider = () =>
@@ -647,47 +721,77 @@ export const ServiceDomainProvider = () =>
     stables: ["domainId", "serviceId", "projectId", "environmentId"],
 
     diff: Effect.fn(function* ({ news, output }) {
-      if (news === undefined || !isResolved(news) || output === undefined) return undefined;
-      const service = serviceOf(news.service);
-      if (service !== undefined && service.serviceId !== output.serviceId) {
-        return { action: "replace" as const };
+      if (news === undefined || output === undefined) return undefined;
+      if (Output.isExpr(news) || !("service" in news)) {
+        return { action: "replace" as const, deleteFirst: true };
+      }
+      const service = news.service;
+      if (
+        !isResolved(service) &&
+        (idPending(service, "serviceId") ||
+          idPending(service, "environmentId") ||
+          idPending(service, "projectId"))
+      ) {
+        return { action: "replace" as const, deleteFirst: true };
+      }
+      const serviceId = idOf(service, "serviceId");
+      const environmentId = idOf(service, "environmentId");
+      const projectId = idOf(service, "projectId");
+      if (
+        (serviceId !== undefined && serviceId !== output.serviceId) ||
+        (environmentId !== undefined && environmentId !== output.environmentId) ||
+        (projectId !== undefined && projectId !== output.projectId)
+      ) {
+        return { action: "replace" as const, deleteFirst: true };
       }
       return undefined;
     }),
 
-    read: Effect.fn(function* ({ olds, output }) {
+    read: Effect.fn(function* ({ olds, output, previous }) {
       const service = output ?? serviceOf(olds?.service);
       if (service === undefined) return undefined;
-      const found = yield* observeOwned({
+      const { owned: found } = yield* observeOwned({
         service,
         domainId: output?.domainId,
         subdomain: olds?.subdomain,
       });
-      return found === undefined ? undefined : toAttributes(toRecord(found), service);
+      if (found === undefined) return undefined;
+      const attrs = toAttributes(toRecord(found), service);
+      // Railway has no ownership marker on a service domain, so an unrecorded one requires `--adopt`.
+      return output !== undefined ? attrs : unownedUnlessPrevious(attrs, previous, "domainId");
     }),
 
-    reconcile: Effect.fn(function* ({ news, output }) {
+    reconcile: Effect.fn(function* ({ id, fqn, news, output }) {
       const service = serviceOf(news.service) ?? output;
       if (service === undefined) {
         return yield* new ServiceDomainTargetMissing({
           message: "ServiceDomain requires a service with its project and environment",
         });
       }
-      // Observe: the domain recorded, or one already holding the label
-      // (a create whose state was never saved).
-      const owned = yield* observeOwned({
+      const adopt = yield* resolveAdopt(fqn);
+      const { listed, owned } = yield* observeOwned({
         service,
         domainId: output?.domainId,
         subdomain: news.subdomain,
       });
+      if (owned !== undefined && output === undefined && !adopt) {
+        return yield* refuseRacedCreate(owned, {
+          name: owned.domain,
+          resourceType: "Railway.ServiceDomain",
+          logicalId: id,
+        });
+      }
       // Ensure and sync: `null` creates a domain rather than taking the
       // Service's own; the label and the port are then set in place.
-      const record = yield* ensureServiceDomain({
-        ...service,
-        domainId: owned?.id ?? null,
-        subdomain: news.subdomain,
-        targetPort: news.targetPort,
-      });
+      const record = yield* ensureServiceDomainWithList(
+        {
+          ...service,
+          domainId: owned?.id ?? null,
+          subdomain: news.subdomain,
+          targetPort: news.targetPort,
+        },
+        listed,
+      );
       return toAttributes(record, service);
     }),
 

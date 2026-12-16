@@ -106,7 +106,16 @@ export * from "./SandboxCheckpoint.ts";
 export * from "./Service.ts";
 export * as Website from "./Website/index.ts";
 export * from "./ServiceProvider.ts";
-export * from "./ServiceDomain.ts";
+export {
+  ServiceDomain,
+  ServiceDomainNotClaimed,
+  ServiceDomainNotCreated,
+  ServiceDomainProvider,
+  ServiceDomainTargetMissing,
+  type ServiceDomainProps,
+  type ServiceDomainRecord,
+  type ServiceDomainService,
+} from "./ServiceDomain.ts";
 export * from "./TcpProxy.ts";
 export * from "./Template.ts";
 export { DeployUploadFailed } from "./Up.ts";
