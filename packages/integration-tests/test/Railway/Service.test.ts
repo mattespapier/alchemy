@@ -80,8 +80,12 @@ const readServiceDomains = Query.fn(
 );
 
 const environmentPatchCommit = Query.fn(
-  (args: { environmentId: string; commitMessage: string; patch: unknown; skipDeploys?: boolean }) =>
-    RailwayApi.environmentPatchCommit(args),
+  (args: {
+    environmentId: string;
+    commitMessage: string;
+    patch: Parameters<typeof RailwayApi.environmentPatchCommit>[0]["patch"];
+    skipDeploys?: boolean;
+  }) => RailwayApi.environmentPatchCommit(args),
 );
 
 const readAutoDeploy = Query.fn(

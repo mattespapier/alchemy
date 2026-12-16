@@ -8,14 +8,21 @@ import type * as Effect from "effect/Effect";
  *
  * Analogous to `Cloudflare.InferEnv`, which maps env entries onto native
  * Worker bindings. Railway has only env vars, so the mapping is 1:1 to
- * `string`.
+ * `string`. `F` may be the Function or an Effect that yields it.
  *
- * @example
+ * ### Typing an async Function handler
+ *
+ * **Example:** Infer handler env
  * ```typescript
- * export const Ping = Railway.Function("Ping", {
- *   project: Site,
- *   main: "./src/ping.ts",
- *   env: { DATABASE_URL: db.connectionUri },
+ * const Site = Railway.Project("Site");
+ *
+ * export const Ping = Effect.gen(function* () {
+ *   const db = yield* Railway.Postgres("Db", { project: Site });
+ *   return yield* Railway.Function("Ping", {
+ *     project: Site,
+ *     main: "./src/ping.ts",
+ *     env: { DATABASE_URL: db.connectionUri },
+ *   });
  * });
  * export type PingEnv = Railway.InferEnv<typeof Ping>;
  * ```

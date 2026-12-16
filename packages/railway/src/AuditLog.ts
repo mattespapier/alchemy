@@ -169,6 +169,7 @@ const workspaceOf = (workspaceId: string | undefined) =>
  * ### Get by id
  * **Example:** One row
  * ```typescript
+ * const logs = yield* Railway.listAuditLogs();
  * const log = yield* Railway.getAuditLog({ id: logs[0].id });
  * ```
  *
@@ -178,7 +179,7 @@ const workspaceOf = (workspaceId: string | undefined) =>
  * const types = yield* Railway.listAuditLogEventTypes();
  * ```
  *
- * @resource
+ * @primitive
  * @product Workspace
  */
 export const AuditLog = Effect.fn(function* (options?: ListAuditLogsOptions) {
@@ -218,8 +219,9 @@ export const listAuditLogs = AuditLog;
  * Fetch one audit log by id. Workspace defaults to the current token
  * workspace.
  *
- * @example Get by id
+ * **Example:** Get by id
  * ```typescript
+ * const logs = yield* Railway.listAuditLogs();
  * const log = yield* Railway.getAuditLog({ id: logs[0].id });
  * ```
  */
@@ -232,7 +234,7 @@ export const getAuditLog = Effect.fn(function* (options: { id: string; workspace
 /**
  * Event types Railway can record, with descriptions.
  *
- * @example Event type catalog
+ * **Example:** Event type catalog
  * ```typescript
  * const types = yield* Railway.listAuditLogEventTypes();
  * ```

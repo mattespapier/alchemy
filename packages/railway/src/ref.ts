@@ -1,9 +1,6 @@
 /**
  * A Railway variable-reference template (`${{Service.KEY}}` or
  * `${{shared.NAME}}`). Pass as {@link Variable} `value` or `Service.env`.
- *
- * Distinct from the unexported resource-prop `Ref<T>`. Never export that
- * `Ref`.
  */
 export type VariableRef = string;
 
@@ -30,8 +27,7 @@ const namespaceOf = (resource: VariableRefSource): string => {
 
 /**
  * Emit a Railway variable-reference template (`${{Service.KEY}}` or
- * `${{shared.NAME}}`). Distinct from the unexported resource-prop
- * `Ref<T>` — never export that `Ref`.
+ * `${{shared.NAME}}`).
  *
  * `Railway.ref(Db, "DATABASE_URL")` returns `${{LogicalName.DATABASE_URL}}`
  * where `LogicalName` is `resource.LogicalId` (`Postgres("Db")` → `Db`).
@@ -46,16 +42,15 @@ const namespaceOf = (resource: VariableRefSource): string => {
  * Railway interpolates by service name. Set `name` on Postgres/Service to
  * the LogicalId if you need the template to resolve to that service.
  *
- * @see https://docs.railway.com/variables/reference#template-syntax
- * @see https://docs.railway.com/infrastructure-as-code/reference
- *
  * ### Reference a service variable
  * Pass a resource (or its LogicalId) and the variable key. The result is
  * a template string, not a URI.
  *
  * **Example:** Reference Postgres DATABASE_URL
  * ```typescript
- * const db = yield* Railway.Postgres("Db", { project: site });
+ * const site = yield* Railway.Project("Site", {});
+ * const db = yield* Railway.Postgres("Db", { project: site, name: "Db" });
+ * const api = yield* Railway.Service("Api", { project: site, image: "nginx:alpine" });
  * yield* Railway.Variable("DatabaseUrl", {
  *   project: site,
  *   service: api,
@@ -74,7 +69,10 @@ const namespaceOf = (resource: VariableRefSource): string => {
  * }
  * ```
  *
- * @resource
+ * @see https://docs.railway.com/variables/reference#template-syntax
+ * @see https://docs.railway.com/infrastructure-as-code/reference
+ *
+ * @primitive
  * @product Project
  */
 export const ref = (resource: VariableRefSource, key: string): VariableRef =>

@@ -19,7 +19,7 @@ import { ConnectPostgresHttp } from "./ConnectPostgresHttp.ts";
 import * as Credentials from "./Credentials.ts";
 import { CustomDomain, CustomDomainProvider } from "./CustomDomain.ts";
 import { DeleteObjectHttp } from "./DeleteObjectHttp.ts";
-import { fromCredentials } from "./Environment.ts";
+import { fromCredentials, workspaceCacheLayer } from "./Environment.ts";
 import { Function, FunctionProvider } from "./Function.ts";
 import { GetObjectHttp } from "./GetObjectHttp.ts";
 import { Group, GroupProvider } from "./Group.ts";
@@ -64,11 +64,9 @@ export type ProviderRequirements = Layer.Services<ReturnType<typeof providers>>;
  * `AuthProvider`, the resolved `Credentials`, and an `HttpClient`. Include
  * this from your stack alongside other cloud `providers()` layers.
  *
- * Resource providers are inserted into {@link Provider.collection} as they
- * land. The collection starts empty so Project / Service agents can make a
- * single minimal insertion.
+ * ### Registering providers
  *
- * @example
+ * **Example:** Stack setup
  * ```typescript
  * import * as Alchemy from "alchemy";
  * import * as Railway from "@alchemy.run/railway";
@@ -166,6 +164,7 @@ export const providers = () =>
       ),
     ),
     Layer.provideMerge(fromCredentials()),
+    Layer.provideMerge(workspaceCacheLayer()),
     Layer.provideMerge(GraphQLLive),
     Layer.provideMerge(Credentials.fromAuthProvider()),
     Layer.provideMerge(RailwayAuth),

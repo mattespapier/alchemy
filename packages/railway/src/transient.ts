@@ -1,4 +1,7 @@
+import type { Config as CredentialsConfig } from "@distilled.cloud/railway";
+import { sha256 } from "alchemy/Util/sha256";
 import * as Effect from "effect/Effect";
+import * as Redacted from "effect/Redacted";
 import * as Schedule from "effect/Schedule";
 import * as Semaphore from "effect/Semaphore";
 
@@ -62,3 +65,7 @@ export const withEnvironmentConfigLock = <A, E, R>(
   }
   return Semaphore.withPermits(gate, 1)(effect);
 };
+
+/** Compute a SHA-256 hex digest identifying resolved Railway credentials. */
+export const credentialDigestOf = (resolved: CredentialsConfig): Effect.Effect<string> =>
+  sha256(`${resolved.apiBaseUrl}\0${resolved.tokenKind}\0${Redacted.value(resolved.token)}`);
