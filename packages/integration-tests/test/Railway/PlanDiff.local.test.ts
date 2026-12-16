@@ -10,6 +10,7 @@ import * as Apply from "alchemy/Apply";
 import * as Output from "alchemy/Output";
 import * as Plan from "alchemy/Plan";
 import { ResourceContext } from "alchemy/ResourceContext";
+import { unwrapRedactedMarker } from "alchemy/RuntimeContext";
 import * as Stack from "alchemy/Stack";
 import { Stage } from "alchemy/Stage";
 import { InMemoryService, State, type ResourceState } from "alchemy/State";
@@ -1285,6 +1286,235 @@ describe(
         );
         expect(unresolvedPlan.resources.Box?.action).toBe("replace");
         expect(unresolvedPlan.resources.Ckpt?.action).toBe("update");
+      }),
+    );
+
+    test(
+      "plans Sandbox replace for image, registryCredentials password rotation, and idleTimeoutMinutes 0 transitions",
+      Effect.gen(function* () {
+        const ref = { projectId: "proj-1", environmentId: "env-1", workspaceId: "ws-1" };
+        const baseAttr = {
+          sandboxId: "sb-1",
+          environmentId: "env-1",
+          projectId: "proj-1",
+          region: "us-west2",
+          status: "RUNNING",
+          image: "alpine:3.21",
+          failureReason: undefined,
+          idleTimeoutMinutes: 0,
+          networkIsolation: "ISOLATED",
+          createdAt: "2026-01-01T00:00:00Z",
+          domains: [],
+        };
+        const baseProps = {
+          environment: ref,
+          image: "alpine:3.21",
+          registryCredentials: { username: "bot", password: Redacted.make("old-pass") },
+          idleTimeoutMinutes: 0,
+        };
+        yield* seedStack(TEST_STACK, {
+          Box: createdRow("Box", "Railway.Sandbox", baseProps, baseAttr),
+        });
+
+        const planBox = (props: Railway.SandboxProps) =>
+          runPlan(TEST_STACK, Railway.Sandbox("Box", props)).pipe(
+            Effect.map((p) => p.resources.Box?.action),
+          );
+
+        expect(yield* planBox(baseProps)).toBe("noop");
+        expect(yield* planBox({ ...baseProps, image: "node:22-slim" })).toBe("replace");
+        expect(yield* planBox({ ...baseProps, image: undefined })).toBe("replace");
+        expect(
+          yield* planBox({
+            ...baseProps,
+            registryCredentials: { username: "bot", password: Redacted.make("new-pass") },
+          }),
+        ).toBe("replace");
+        expect(yield* planBox({ ...baseProps, registryCredentials: undefined })).toBe("replace");
+        expect(yield* planBox({ ...baseProps, idleTimeoutMinutes: undefined })).toBe("replace");
+        expect(yield* planBox({ ...baseProps, idleTimeoutMinutes: 5 })).toBe("replace");
+
+        yield* seedStack(OTHER_STACK, {
+          Box: createdRow(
+            "Box",
+            "Railway.Sandbox",
+            { environment: ref },
+            { ...baseAttr, image: undefined, idleTimeoutMinutes: undefined },
+          ),
+        });
+        const zeroFromUnset = yield* runPlan(
+          OTHER_STACK,
+          Railway.Sandbox("Box", { environment: ref, idleTimeoutMinutes: 0 }),
+        );
+        expect(zeroFromUnset.resources.Box?.action).toBe("replace");
+      }),
+    );
+
+    test(
+      "isolates ConnectSandbox token on SandboxGateway even when SandboxGateway is provided after ConnectSandboxHttp",
+      Effect.gen(function* () {
+        const ref = { projectId: "proj-1", environmentId: "env-1", workspaceId: "ws-1" };
+        yield* seedStack(TEST_STACK, {
+          Project: projectSeed("initial"),
+          Box: createdRow(
+            "Box",
+            "Railway.Sandbox",
+            { environment: ref },
+            {
+              sandboxId: "sb-1",
+              environmentId: "env-1",
+              projectId: "proj-1",
+              region: "us-west2",
+              status: "RUNNING",
+              image: undefined,
+              failureReason: undefined,
+              idleTimeoutMinutes: undefined,
+              networkIsolation: "ISOLATED",
+              createdAt: "2026-01-01T00:00:00Z",
+              domains: [],
+            },
+          ),
+        });
+
+        const token = Redacted.make("secret-sandbox-token");
+        const plan = yield* runPlan(
+          TEST_STACK,
+          Effect.gen(function* () {
+            const box = yield* Railway.Sandbox("Box", { environment: ref });
+            return yield* Railway.Service(
+              "Caller",
+              { project: ref, main: import.meta.url },
+              Effect.gen(function* () {
+                yield* Railway.ConnectSandbox(box, { token });
+                return {};
+              }).pipe(
+                // Gateway provided AFTER ConnectSandboxHttp on purpose to verify Layer-order independence.
+                Effect.provide(
+                  Railway.SandboxGateway({ project: ref }).pipe(
+                    Layer.provideMerge(Railway.ConnectSandboxHttp),
+                  ),
+                ),
+              ),
+            );
+          }),
+        );
+
+        const callerNode = plan.resources.Caller;
+        const gatewayNode = Object.values(plan.resources).find(
+          (node) =>
+            node.resource.Type === "Railway.Service" && node.resource.LogicalId !== "Caller",
+        );
+        assert(callerNode !== undefined && callerNode.action === "create");
+        assert(gatewayNode !== undefined && gatewayNode.action === "create");
+
+        const callerEnv = (callerNode.props as { env?: Record<string, unknown> }).env ?? {};
+        const callerBound = collectBindingState(callerNode.bindings);
+        const gatewayBound = collectBindingState(gatewayNode.bindings);
+        const gatewayProps = gatewayNode.props as { healthcheckPath?: string };
+
+        expect(gatewayProps.healthcheckPath).toBe("/");
+        expect(callerEnv.RAILWAY_SANDBOX_BOX_TOKEN).toBe("");
+        expect(callerBound.env.RAILWAY_SANDBOX_BOX_TOKEN).toBeUndefined();
+        const gatewayToken = gatewayBound.env.RAILWAY_SANDBOX_BOX_TOKEN;
+        expect(Redacted.isRedacted(gatewayToken)).toBe(true);
+        expect(Redacted.isRedacted(gatewayToken) ? Redacted.value(gatewayToken) : "").toContain(
+          "secret-sandbox-token",
+        );
+      }),
+    );
+
+    test(
+      "binds distinct env keys for multiple dynamic unresolved CreateSandbox and ConnectSandbox stubs in one host",
+      Effect.gen(function* () {
+        const ref = { projectId: "proj-1", environmentId: "env-1", workspaceId: "ws-1" };
+        const plan = yield* runPlan(
+          TEST_STACK,
+          Effect.gen(function* () {
+            const envA = yield* Railway.Environment("EnvA", { project: ref, name: "env-a" });
+            const envB = yield* Railway.Environment("EnvB", { project: ref, name: "env-b" });
+            const boxA = yield* Railway.Sandbox("BoxA", { environment: envA });
+            const boxB = yield* Railway.Sandbox("BoxB", { environment: envB });
+            return yield* Railway.Service(
+              "MultiStubHost",
+              { project: ref, main: import.meta.url },
+              Effect.gen(function* () {
+                yield* Railway.CreateSandbox(
+                  { environmentId: envA.environmentId },
+                  { token: Redacted.make("tok-env-a") },
+                );
+                yield* Railway.CreateSandbox(
+                  { environmentId: envB.environmentId },
+                  { token: Redacted.make("tok-env-b") },
+                );
+                yield* Railway.CreateSandbox(
+                  { environmentId: Output.map(envA.environmentId, (id) => id) },
+                  { token: Redacted.make("tok-anon-env-1") },
+                );
+                yield* Railway.CreateSandbox(
+                  { environmentId: Output.map(envB.environmentId, (id) => id) },
+                  { token: Redacted.make("tok-anon-env-2") },
+                );
+                yield* Railway.ConnectSandbox(
+                  { sandboxId: boxA.sandboxId, environmentId: boxA.environmentId },
+                  { token: Redacted.make("tok-box-a") },
+                );
+                yield* Railway.ConnectSandbox(
+                  { sandboxId: boxB.sandboxId, environmentId: boxB.environmentId },
+                  { token: Redacted.make("tok-box-b") },
+                );
+                yield* Railway.ConnectSandbox(
+                  {
+                    sandboxId: Output.map(boxA.sandboxId, (id) => id),
+                    environmentId: boxA.environmentId,
+                  },
+                  { token: Redacted.make("tok-anon-box-1") },
+                );
+                yield* Railway.ConnectSandbox(
+                  {
+                    sandboxId: Output.map(boxB.sandboxId, (id) => id),
+                    environmentId: boxB.environmentId,
+                  },
+                  { token: Redacted.make("tok-anon-box-2") },
+                );
+                return {};
+              }).pipe(
+                Effect.provide(
+                  Layer.mergeAll(Railway.CreateSandboxHttp, Railway.ConnectSandboxHttp),
+                ),
+              ),
+            );
+          }),
+        );
+
+        const hostNode = plan.resources.MultiStubHost;
+        assert(hostNode !== undefined && hostNode.action === "create");
+        const hostEnv = (hostNode.props as { env?: Record<string, unknown> }).env ?? {};
+
+        const readSecret = (key: string) => {
+          const value = hostEnv[key];
+          if (Redacted.isRedacted(value)) return Redacted.value(value);
+          return typeof value === "string" ? unwrapRedactedMarker(value) : undefined;
+        };
+
+        expect(hostEnv.RAILWAY_SANDBOX_ENV_ENVA_ENVIRONMENTID_ID).toBeDefined();
+        expect(hostEnv.RAILWAY_SANDBOX_ENV_ENVB_ENVIRONMENTID_ID).toBeDefined();
+        expect(hostEnv.RAILWAY_SANDBOX_ENV_DEFAULT_ID).toBeDefined();
+        expect(hostEnv.RAILWAY_SANDBOX_ENV_DEFAULT_2_ID).toBeDefined();
+        expect(readSecret("RAILWAY_SANDBOX_ENV_ENVA_ENVIRONMENTID_TOKEN")).toBe("tok-env-a");
+        expect(readSecret("RAILWAY_SANDBOX_ENV_ENVB_ENVIRONMENTID_TOKEN")).toBe("tok-env-b");
+        expect(readSecret("RAILWAY_SANDBOX_ENV_DEFAULT_TOKEN")).toBe("tok-anon-env-1");
+        expect(readSecret("RAILWAY_SANDBOX_ENV_DEFAULT_2_TOKEN")).toBe("tok-anon-env-2");
+
+        expect(hostEnv.RAILWAY_SANDBOX_BOXA_SANDBOXID_ID).toBeDefined();
+        expect(hostEnv.RAILWAY_SANDBOX_BOXA_SANDBOXID_ENVIRONMENT_ID).toBeDefined();
+        expect(hostEnv.RAILWAY_SANDBOX_BOXB_SANDBOXID_ID).toBeDefined();
+        expect(hostEnv.RAILWAY_SANDBOX_BOXB_SANDBOXID_ENVIRONMENT_ID).toBeDefined();
+        expect(hostEnv.RAILWAY_SANDBOX_DEFAULT_ID).toBeDefined();
+        expect(hostEnv.RAILWAY_SANDBOX_DEFAULT_2_ID).toBeDefined();
+        expect(readSecret("RAILWAY_SANDBOX_BOXA_SANDBOXID_TOKEN")).toBe("tok-box-a");
+        expect(readSecret("RAILWAY_SANDBOX_BOXB_SANDBOXID_TOKEN")).toBe("tok-box-b");
+        expect(readSecret("RAILWAY_SANDBOX_DEFAULT_TOKEN")).toBe("tok-anon-box-1");
+        expect(readSecret("RAILWAY_SANDBOX_DEFAULT_2_TOKEN")).toBe("tok-anon-box-2");
       }),
     );
 

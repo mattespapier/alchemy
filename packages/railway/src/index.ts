@@ -18,7 +18,12 @@ export * from "./DeleteObject.ts";
 export * from "./DeleteObjectHttp.ts";
 export * from "./GetObject.ts";
 export * from "./GetObjectHttp.ts";
-export { CreateOutcomeUnknown, DeleteNeedsAdmin, ResourceDeletionPending } from "./GraphQL.ts";
+export {
+  CreateOutcomeUnknown,
+  DeleteNeedsAdmin,
+  ResourceDeletionPending,
+  type CloudCheckpoint,
+} from "./GraphQL.ts";
 export * from "./HeadObject.ts";
 export * from "./HeadObjectHttp.ts";
 export { ExtraFileMissing, FunctionBundleNotSingleFile, FunctionPinUnresolved } from "./hosted.ts";
@@ -133,8 +138,72 @@ export * from "./ReadRedisHttp.ts";
 export * from "./ReadWriteRedis.ts";
 export * from "./ReadWriteRedisHttp.ts";
 export * from "./Redis.ts";
-export * from "./Sandbox.ts";
+export * from "./ConnectSandbox.ts";
+export * from "./ConnectSandboxHttp.ts";
+export * from "./CreateSandbox.ts";
+export * from "./CreateSandboxHttp.ts";
+export {
+  createSandboxCheckpoint,
+  deleteSandboxCheckpoint,
+  Exec,
+  ExecHttp,
+  ExecSandboxNotBound,
+  execSandbox,
+  ExecTokenMissing,
+  heartbeatSandbox,
+  listSandboxCheckpoints,
+  renameSandboxCheckpoint,
+  Sandbox,
+  SandboxCheckpointNotFound,
+  SandboxEnvironmentRequired,
+  SandboxExecTimeoutInvalid,
+  SandboxFailed,
+  SandboxIdleTimeoutInvalid,
+  SandboxNotCreated,
+  SandboxProvider,
+  SandboxTemplateBuildFailed,
+  type ExecClient,
+  type ExecOptions,
+  type ExecRequest,
+  type ExecResult,
+  type SandboxDomain,
+  type SandboxEnvironment,
+  type SandboxIdentity,
+  type SandboxProps,
+  type SandboxResources,
+  type SandboxTemplate,
+} from "./Sandbox.ts";
 export * from "./SandboxCheckpoint.ts";
+export {
+  SandboxEnvironmentNotBound,
+  SandboxFileError,
+  SandboxHttpBadRequest,
+  SandboxHttpError,
+  SandboxHttpRateLimited,
+  SandboxHttpUnauthorized,
+  SandboxPortNotExposed,
+  SandboxSessionConflict,
+  SandboxSessionNotFound,
+  type ConnectedSandbox,
+  type CreateSandboxInput,
+  type ForkSandboxInput,
+  type RailwaySandbox,
+  type RailwaySandboxError,
+  type RailwaySandboxPort,
+  type SandboxBindingOptions,
+  type SandboxCommand,
+  type SandboxExecOptions,
+  type SandboxExecResult,
+  type SandboxFiles,
+  type SandboxHttpRequestError,
+  type SandboxInfo,
+  type SandboxKillSignal,
+  type SandboxLogFrame,
+  type SandboxOperations,
+  type SandboxProcess,
+  type SandboxStartOptions,
+} from "./SandboxClient.ts";
+export * from "./SandboxGateway.ts";
 export * from "./Service.ts";
 export * as Website from "./Website/index.ts";
 export * from "./ServiceProvider.ts";

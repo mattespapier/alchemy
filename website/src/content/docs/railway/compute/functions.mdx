@@ -180,13 +180,21 @@ const db = yield* Railway.Template("Postgres", {
 
 ## Sandboxes
 
-An ephemeral Linux VM. Create it, `execSandbox` commands, snapshot
-with checkpoints, destroy it when the task is done. Sandboxes are
-Priority Boarding.
+An ephemeral Linux VM. Create it from Railway's default image, a custom
+container image (`image` + optional `registryCredentials`), a template recipe,
+or a checkpoint; set `idleTimeoutMinutes: 0` to disable idle teardown; run
+commands with `execSandbox` or connect from any runtime host with
+[`CreateSandbox`](/providers/railway/reference/sandbox#createsandbox) and
+[`ConnectSandbox`](/providers/railway/reference/sandbox#connectsandbox) over Railway's HTTPS
+Sandbox Gateway (streaming logs, stdin, files, ports, fork, and checkpoints).
+Use [`SandboxGateway`](/providers/railway/reference/service#sandboxgateway) to run a sandbox's
+bindings on a Railway Service so credentials stay out of the sandbox. See
+[Sandboxes](/railway/compute/sandboxes) for the full guide.
 
 ```typescript
 const box = yield* Railway.Sandbox("Box", {
   environment: site,
+  image: "alpine:3.21",
   idleTimeoutMinutes: 5,
 });
 yield* Railway.execSandbox({

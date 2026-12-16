@@ -1,0 +1,189 @@
+---
+title: Sandboxes
+description: Ephemeral Linux VMs on Railway with HTTPS command execution, streaming logs, binary file operations, checkpoints, forks, and credential-isolated gateways.
+---
+
+import StateMachine from "../../../../components/diagrams/StateMachine.astro";
+
+A [`Railway.Sandbox`](/providers/railway/reference/sandbox#sandbox) is an ephemeral Linux VM in a
+Railway [Project](/railway/compute/projects) or
+[Environment](/railway/compute/environments). Declare long-lived sandboxes in
+your stack, or create and destroy ephemeral sandboxes at runtime with
+[`CreateSandbox`](/providers/railway/reference/sandbox#createsandbox) and
+[`ConnectSandbox`](/providers/railway/reference/sandbox#connectsandbox).
+
+Every command, streaming process, stdin write, signal, and file operation runs
+over Railway's HTTPS Sandbox Gateway (`POST /api/v1/shell-sessions` +
+`/http/exec`), so sandbox handles work from Node, Bun, and Cloudflare Workers
+without SSH or native bindings.
+
+## Sandbox lifecycle
+
+Railway sandboxes do not pause or update in place. A sandbox boots into
+`RUNNING` (or `FAILED` with a typed `failureReason` if the image cannot be
+pulled), and ends in `DESTROYED` when destroyed or after `idleTimeoutMinutes`
+without active exec sessions.
+
+<StateMachine
+  states={[
+    { id: "creating", label: "CREATING", col: 0, row: 0, start: true },
+    { id: "running", label: "RUNNING", type: "exec · files · ports", col: 1, row: 0, tone: "accent" },
+    { id: "destroyed", label: "DESTROYED", col: 2, row: 0, end: true },
+    { id: "failed", label: "FAILED", type: "failureReason", col: 0.5, row: 1, end: true, tone: "danger" },
+  ]}
+  transitions={[
+    { from: "creating", to: "running", label: "image ready" },
+    { from: "creating", to: "failed", label: "image or build error" },
+    { from: "running", to: "destroyed", label: "idle timeout · destroy()" },
+  ]}
+  caption="A sandbox starts in CREATING, becomes RUNNING once ready (or FAILED with failureReason), and ends in DESTROYED on destroy() or idle timeout (0 disables idle teardown). Use checkpoints or fork() to preserve disk state."
+/>
+
+## Declare a Sandbox
+
+Pass a Project (primary environment) or an Environment. Alchemy waits until the
+sandbox reaches `RUNNING` before returning.
+
+```typescript
+// src/box.ts
+import * as Railway from "@alchemy.run/railway";
+import { Site } from "./project.ts";
+
+export const Box = Railway.Sandbox("Box", {
+  environment: Site,
+  image: "alpine:3.21",
+  idleTimeoutMinutes: 5,
+});
+```
+
+Changing `environment`, `image`, `registryCredentials`, `region`,
+`idleTimeoutMinutes`, `networkIsolation`, `template`, `variables`,
+`publicDomains`, `resources`, or `sourceSandboxId` replaces the VM.
+
+Set `idleTimeoutMinutes: 0` to disable idle teardown on Hobby or Pro plans
+(the sandbox remains billable until explicitly destroyed). For private OCI
+registries, pass `registryCredentials: { username, password }` with a
+`Redacted` secret.
+
+## Run commands from a deploy or script
+
+Use `Railway.execSandbox` to run a shell command or argument vector inside a
+running sandbox. Non-zero exit codes are returned on `result.exitCode`, not
+failed.
+
+```typescript
+const result = yield* Railway.execSandbox({
+  sandboxId: box.sandboxId,
+  environmentId: box.environmentId,
+  command: ["sh", "-c", "pwd && echo $GREETING"],
+  cwd: "/tmp",
+  env: { GREETING: "hello" },
+  timeoutSec: 30,
+});
+```
+
+Short commands finish in a single `POST /http/exec` request. If sync output
+truncates without an explicit `maxOutputBytes`, Alchemy drains full output from
+`/logs`. Commands that pass `stdin`, set `background: true`, exceed 60 seconds,
+or request `timeoutSec > 55` use Railway's async `/http/exec` + `?wait=true` +
+`/logs` endpoints. Omit `timeoutSec` (or `timeout`) or pass `0` for no command
+timeout (max `604,800s`, 7 days).
+
+## Runtime handles with `CreateSandbox` and `ConnectSandbox`
+
+Bind `Railway.CreateSandbox(environment)` to spawn ephemeral sandboxes per
+request, or `Railway.ConnectSandbox(box)` to operate on a declared sandbox.
+Both return handles implementing `alchemy/Sandbox`: `exec`, streaming `start`
+and `attach`, binary-safe `files`, and `getTcpPort`, plus Railway's `describe`,
+`heartbeat`, `checkpoint`, `fork`, and `destroy`.
+
+```typescript
+// src/sandbox-api.ts
+import * as Railway from "@alchemy.run/railway";
+import * as Config from "effect/Config";
+import * as Effect from "effect/Effect";
+import * as HttpServerResponse from "effect/http/HttpServerResponse";
+import * as Stream from "effect/Stream";
+import { Site } from "./project.ts";
+
+export default class SandboxApi extends Railway.Service<SandboxApi>()(
+  "SandboxApi",
+  { project: Site, main: import.meta.url },
+  Effect.gen(function* () {
+    const sandboxes = yield* Railway.CreateSandbox(Site, {
+      token: Config.Redacted("RAILWAY_SANDBOX_TOKEN"),
+    });
+    return {
+      fetch: Effect.gen(function* () {
+        const box = yield* Effect.acquireRelease(
+          sandboxes.create({ image: "alpine:3.21", idleTimeoutMinutes: 5 }),
+          (s) => Effect.ignore(s.destroy()),
+        );
+        yield* box.files.write("/tmp/input.txt", "hello");
+        const proc = yield* box.start(["cat", "/tmp/input.txt"], { stdin: false });
+        const chunks = yield* proc.output.pipe(Stream.runCollect);
+        const { exitCode } = yield* proc.wait;
+        const text = chunks.map((c) => new TextDecoder().decode(c.data)).join("");
+        return yield* HttpServerResponse.json({ exitCode, text });
+      }).pipe(Effect.orDie),
+    };
+  }).pipe(Effect.provide(Railway.CreateSandboxHttp)),
+) {}
+```
+
+Alchemy never copies the deployer's `RAILWAY_API_TOKEN` into application
+containers. Each binding stores an explicit `{ token, tokenKind }` under its
+own secret key so multiple bindings in different environments never clobber
+each other, falling back to ambient `RAILWAY_TOKEN` when `{ token }` is omitted.
+
+## Checkpoints, forks, and public ports
+
+Capture a running sandbox's disk as a named checkpoint with
+`Railway.SandboxCheckpoint` or `box.checkpoint(name)`, boot new sandboxes from
+`template: { name }`, or copy a live disk with `box.fork()`.
+
+```typescript
+const checkpoint = yield* box.checkpoint("after-deps");
+const forked = yield* box.fork({ idleTimeoutMinutes: 5 });
+```
+
+To reach an HTTP server listening inside the sandbox, declare
+`networkIsolation: "PRIVATE"` with `publicDomains: [{ port: 8080 }]` and call
+`box.getTcpPort(8080)`.
+
+```typescript
+const port = yield* box.getTcpPort(8080);
+const response = yield* port.fetch(HttpClientRequest.get("/health"));
+```
+
+## Isolate credentials with `SandboxGateway`
+
+Provide [`Railway.SandboxGateway({ project: Site })`](/providers/railway/reference/service#sandboxgateway)
+under a sandbox's binding layers to run those bindings on a dedicated Railway
+Service. Credentials stay as variables on the gateway Service, and the caller
+receives only the gateway URL and a deploy-time gateway token scoped to that
+gateway.
+
+JSON and bytes calls (`Exec`, and `ConnectSandbox`'s `exec`, `files`,
+`describe`, `heartbeat`, `checkpoint`, and `destroy`) cross the gateway cleanly,
+whereas handle-returning methods (`CreateSandbox.create`, `CreateSandbox.get`,
+`ConnectSandbox.start`, `attach`, `getTcpPort`, and `fork`) return live closures
+that cannot cross the gateway RPC boundary and should run on a trusted host (or
+be excluded with `Gateway.only(...)`).
+
+```typescript
+// src/gateway-layer.ts
+import * as Railway from "@alchemy.run/railway";
+import * as Layer from "effect/Layer";
+import { Site } from "./project.ts";
+
+export const GatewayLayer = Railway.ConnectSandboxHttp.pipe(
+  Layer.provide(Railway.SandboxGateway({ project: Site })),
+);
+```
+
+## Where next
+
+See the [`Sandbox`](/providers/railway/reference/sandbox#sandbox) and
+[`SandboxCheckpoint`](/providers/railway/reference/sandbox#sandboxcheckpoint) API
+references for every prop, attribute, and error tag.

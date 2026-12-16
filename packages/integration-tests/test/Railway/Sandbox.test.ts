@@ -4,14 +4,14 @@ import { expect } from "@alchemy.run/test";
 import { Query } from "@distilled.cloud/core/query";
 import { Railway as RailwayApi } from "@distilled.cloud/railway";
 import * as Provider from "alchemy/Provider";
-import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import * as HttpClient from "effect/http/HttpClient";
-import type * as HttpClientResponse from "effect/http/HttpClientResponse";
+import * as Redacted from "effect/Redacted";
 import { MinimumLogLevel } from "effect/References";
 import * as Schedule from "effect/Schedule";
 import { testName } from "../names.ts";
 import SandboxExecApi, { Box, EXEC_MARKER, Site } from "./fixtures/sandbox-exec-api.ts";
+import { getJson, NotServing } from "./notServing.ts";
 import { environmentCreate, makeRailwayPartitionTest } from "./railwayTest.ts";
 import { waitUntilGone } from "./sandboxQueries.ts";
 import { waitUntilGone as waitUntilServiceGone } from "./serviceQueries.ts";
@@ -64,8 +64,6 @@ const destroySandbox = Query.fn((environmentId: string, id: string) => ({
   id: RailwayApi.sandboxDestroy({ environmentId, id }).id,
 }));
 
-class NotServing extends Data.TaggedError("NotServing")<{ status: number }> {}
-
 inPartition(
   "create, exec, and destroy a sandbox",
   (stack) =>
@@ -105,6 +103,11 @@ inPartition(
 
       // Railway has no sandbox update, so every create-time option plans a replacement.
       const changes: Record<string, Partial<Railway.SandboxProps>> = {
+        image: { image: "alpine:3.21" },
+        registryCredentials: {
+          image: "alpine:3.21",
+          registryCredentials: { username: "u", password: Redacted.make("p") },
+        },
         region: { region: "us-east4-eqdc4a" },
         idleTimeoutMinutes: { idleTimeoutMinutes: 6 },
         networkIsolation: { networkIsolation: "PRIVATE" },
@@ -210,7 +213,7 @@ inPartition(
       const body = yield* client.get(`https://${served.domain}`).pipe(
         Effect.filterOrFail(
           (response) => response.status === 200,
-          (response) => new NotServing({ status: response.status }),
+          (response) => new NotServing({ status: response.status, body: "" }),
         ),
         Effect.flatMap((response) => response.text),
         Effect.retry({
@@ -323,30 +326,110 @@ inPartition(
   },
 );
 
-// Railway's HTTP proxy cuts off a long `sandboxExec` request (at ~120 s with HTTP 504, or earlier
-// with a 502/503). A command past that cutoff loses its answer and fails with a typed error.
-inPartition.skipIf(!!process.env.FAST)(
-  "an exec Railway cuts off fails with SandboxExecOutcomeUnknown",
+inPartition(
+  "custom image, idleTimeoutMinutes 0, failureReason, and validation errors",
   (stack) =>
     Effect.gen(function* () {
       yield* stack.destroy();
-      const { box } = yield* stack.deploy(
+
+      const { environment } = yield* stack.deploy(sharedPartition);
+      const alpine = yield* stack.deploy(
         Effect.gen(function* () {
-          const { environment } = yield* sharedPartition;
-          const box = yield* Railway.Sandbox("Slow", { environment, idleTimeoutMinutes: 5 });
+          const { environment: env } = yield* sharedPartition;
+          const box = yield* Railway.Sandbox("Alpine", {
+            environment: env,
+            image: "alpine:3.21",
+            idleTimeoutMinutes: 0,
+          });
           return { box };
         }),
       );
-      const cut = yield* Railway.execSandbox({
-        ...box,
-        command: "sleep 135",
-        timeoutSec: 180,
-      }).pipe(Effect.flip);
-      expect(cut._tag).toBe("Railway.SandboxExecOutcomeUnknown");
-      expect(cut).toMatchObject({ sandboxId: box.sandboxId, environmentId: box.environmentId });
+      expect(alpine.box.status).toBe("RUNNING");
+      expect(alpine.box.image).toBe("alpine:3.21");
+      expect(alpine.box.idleTimeoutMinutes).toBe(0);
+      expect(alpine.box.failureReason).toBeUndefined();
+
+      const release = yield* Railway.execSandbox({
+        ...alpine.box,
+        command: ["cat", "/etc/alpine-release"],
+      });
+      expect(release.exitCode).toBe(0);
+      expect(release.stdout.trim()).toMatch(/^3\.21\./);
+
+      // Preflight validation rejects out-of-range idleTimeoutMinutes before calling Railway.
+      for (const badIdle of [-1, 121]) {
+        const invalidIdle = yield* stack
+          .deploy(
+            Effect.gen(function* () {
+              const { environment: env } = yield* sharedPartition;
+              return yield* Railway.Sandbox("BadIdle", {
+                environment: env,
+                idleTimeoutMinutes: badIdle,
+              });
+            }),
+          )
+          .pipe(Effect.flip);
+        expect(invalidIdle._tag).toBe("Railway.SandboxIdleTimeoutInvalid");
+      }
+
+      // Mutually exclusive image + template and registryCredentials without image decode as RailwaySandboxValidationError.
+      const imageAndTemplate = yield* stack
+        .deploy(
+          Effect.gen(function* () {
+            const { environment: env } = yield* sharedPartition;
+            return yield* Railway.Sandbox("BadSource", {
+              environment: env,
+              image: "alpine:3.21",
+              template: { name: "default" },
+            });
+          }),
+        )
+        .pipe(Effect.flip);
+      expect(imageAndTemplate._tag).toBe("RailwaySandboxValidationError");
+
+      const credsWithoutImage = yield* stack
+        .deploy(
+          Effect.gen(function* () {
+            const { environment: env } = yield* sharedPartition;
+            return yield* Railway.Sandbox("BadCreds", {
+              environment: env,
+              registryCredentials: {
+                username: "fake-user",
+                password: Redacted.make("fake-password"),
+              },
+            });
+          }),
+        )
+        .pipe(Effect.flip);
+      expect(credsWithoutImage._tag).toBe("RailwaySandboxValidationError");
+
+      // Non-existent GHCR image transitions to FAILED with failureReason IMAGE_UNAUTHORIZED and rolls back cleanly.
+      const badImage = yield* stack
+        .deploy(
+          Effect.gen(function* () {
+            const { environment: env } = yield* sharedPartition;
+            return yield* Railway.Sandbox("BadImage", {
+              environment: env,
+              image: "ghcr.io/nonexistent-org-alchemy-test/does-not-exist:v0",
+              idleTimeoutMinutes: 5,
+            });
+          }),
+        )
+        .pipe(Effect.flip);
+      expect(badImage._tag).toBe("Railway.SandboxFailed");
+      if (badImage._tag === "Railway.SandboxFailed") {
+        expect(badImage.status).toBe("FAILED");
+        expect(badImage.failureReason).toBe("IMAGE_UNAUTHORIZED");
+        expect(yield* waitUntilGone(environment.environmentId, badImage.sandboxId)).toBe("gone");
+        const provider = yield* Provider.findProvider(Railway.Sandbox);
+        const listed = yield* provider
+          .list()
+          .pipe(Effect.map((rows) => rows.map((sandbox) => sandbox.sandboxId)));
+        expect(listed).not.toContain(badImage.sandboxId);
+      }
 
       yield* stack.destroy();
-      expect(yield* waitUntilGone(box.environmentId, box.sandboxId)).toBe("gone");
+      expect(yield* waitUntilGone(environment.environmentId, alpine.box.sandboxId)).toBe("gone");
     }).pipe(Effect.ensuring(stack.destroy().pipe(Effect.ignore)), logLevel),
   {
     tags: [
@@ -356,71 +439,130 @@ inPartition.skipIf(!!process.env.FAST)(
       "provider:railway:sandbox",
       "live",
     ],
-    timeout: 240_000,
+    timeout: 180_000,
   },
 );
 
-// One exec request ends at Railway's ~120 s HTTP proxy cutoff, so a 125-second command returns
-// only through `background: true`'s polling.
-inPartition.skipIf(!!process.env.FAST)(
-  "a background exec returns a command past one request's budget and stops one that times out",
+inPartition(
+  "HTTP exec handles cwd, env, stdin, idempotency, timeouts, and large output without 16 KB truncation",
   (stack) =>
     Effect.gen(function* () {
       yield* stack.destroy();
       const { box } = yield* stack.deploy(
         Effect.gen(function* () {
           const { environment } = yield* sharedPartition;
-          const box = yield* Railway.Sandbox("Background", { environment, idleTimeoutMinutes: 5 });
+          const box = yield* Railway.Sandbox("HttpExec", {
+            environment,
+            idleTimeoutMinutes: 5,
+          });
           return { box };
         }),
       );
 
-      // Its marker would appear during the long command below if the timeout did not stop it.
-      const slow = yield* Railway.execSandbox({
+      // Sync HTTP exec with cwd, env, and stderr.
+      const synced = yield* Railway.execSandbox({
         ...box,
-        command: "sleep 60 && touch /tmp/alchemy-background-survived",
-        timeoutSec: 6,
-        background: true,
+        command: "pwd && echo $FOO && echo err-line >&2",
+        cwd: "/tmp",
+        env: { FOO: "bar-http" },
       });
-      expect(slow).toMatchObject({ exitCode: -1, timedOut: true });
+      expect(synced.exitCode).toBe(0);
+      expect(synced.stdout).toBe("/tmp\nbar-http\n");
+      expect(synced.stderr).toBe("err-line\n");
+      expect(synced.timedOut).toBe(false);
+      expect(synced.truncated).toBe(false);
 
-      const long = yield* Railway.execSandbox({
+      // Non-zero exit code is returned, not failed, and heartbeat extends the sandbox.
+      const nonZero = yield* Railway.execSandbox({
         ...box,
-        command: 'sleep 125; echo "it\'s done"; echo warned >&2; exit 7',
-        timeoutSec: 150,
-        background: true,
+        command: "echo out-nz; echo err-nz >&2; exit 7",
       });
-      expect(long).toEqual({
-        exitCode: 7,
-        stdout: "it's done\n",
-        stderr: "warned\n",
-        timedOut: false,
-        truncated: false,
+      expect(nonZero.exitCode).toBe(7);
+      expect(nonZero.stdout).toBe("out-nz\n");
+      expect(nonZero.stderr).toBe("err-nz\n");
+      const pulsed = yield* Railway.heartbeatSandbox({
+        sandboxId: box.sandboxId,
+        environmentId: box.environmentId,
       });
+      expect(pulsed?.id).toBe(box.sandboxId);
 
+      // Stdin round-trip through /http/exec + /stdin?close=true.
+      const piped = yield* Railway.execSandbox({
+        ...box,
+        command: "cat",
+        stdin: "stdin-line-1\nstdin-line-2\n",
+      });
+      expect(piped.exitCode).toBe(0);
+      expect(piped.stdout).toBe("stdin-line-1\nstdin-line-2\n");
+
+      // Timeout enforcement on HTTP exec kills the command before the sentinel is created.
+      const timedOut = yield* Railway.execSandbox({
+        ...box,
+        command: "sleep 30 && touch /tmp/alchemy-http-timeout-survived",
+        timeoutSec: 2,
+      });
+      expect(timedOut).toMatchObject({ exitCode: -1, timedOut: true });
+      const sentinelCheck = yield* Railway.execSandbox({
+        ...box,
+        command: "test ! -e /tmp/alchemy-http-timeout-survived",
+      });
+      expect(sentinelCheck.exitCode).toBe(0);
+
+      // Background HTTP exec returns >16 KB output untruncated when maxOutputBytes is omitted,
+      // and truncates cleanly when maxOutputBytes is set.
       const big = yield* Railway.execSandbox({
         ...box,
         command: "head -c 20000 /dev/zero | tr '\\0' a",
         background: true,
       });
       expect(big.exitCode).toBe(0);
-      expect(big.stdout.length).toBe(16_000);
-      expect(big.truncated).toBe(true);
+      expect(big.stdout.length).toBe(20_000);
+      expect(big.truncated).toBe(false);
 
-      const survived = yield* Railway.execSandbox({
+      const capped = yield* Railway.execSandbox({
         ...box,
-        command: "test -f /tmp/alchemy-background-survived && echo survived || echo stopped",
-        timeoutSec: 30,
+        command: "printf '0123456789abcdefghij'",
+        maxOutputBytes: 10,
       });
-      expect(survived.stdout.trim()).toBe("stopped");
+      expect(capped.exitCode).toBe(0);
+      expect(capped.stdout).toBe("0123456789");
+      expect(capped.truncated).toBe(true);
 
-      const invalid = yield* Railway.execSandbox({
+      // Session idempotency mismatch fails with Railway.SandboxSessionConflict.
+      const sessionName = testName("idem");
+      const first = yield* Railway.execSandbox({
         ...box,
-        command: "true",
-        timeoutSec: 601,
-        background: true,
+        command: "echo same",
+        sessionName,
+      });
+      expect(first.exitCode).toBe(0);
+      const mismatch = yield* Railway.execSandbox({
+        ...box,
+        command: "echo different",
+        sessionName,
       }).pipe(Effect.flip);
-      expect(invalid._tag).toBe("Railway.SandboxExecTimeoutInvalid");
+      expect(mismatch._tag).toBe("Railway.SandboxSessionConflict");
+      if (mismatch._tag === "Railway.SandboxSessionConflict") {
+        expect(mismatch.code).toBe("idempotency_mismatch");
+      }
+
+      // timeoutSec: 0 disables the timeout and succeeds; negative or >604800 fails preflight.
+      const noTimeout = yield* Railway.execSandbox({
+        ...box,
+        command: "echo no-timeout-ok",
+        timeoutSec: 0,
+      });
+      expect(noTimeout.exitCode).toBe(0);
+      expect(noTimeout.stdout).toBe("no-timeout-ok\n");
+
+      for (const badTimeout of [-1, 604_801]) {
+        const invalid = yield* Railway.execSandbox({
+          ...box,
+          command: "true",
+          timeoutSec: badTimeout,
+        }).pipe(Effect.flip);
+        expect(invalid._tag).toBe("Railway.SandboxExecTimeoutInvalid");
+      }
 
       yield* stack.destroy();
       expect(yield* waitUntilGone(box.environmentId, box.sandboxId)).toBe("gone");
@@ -433,7 +575,7 @@ inPartition.skipIf(!!process.env.FAST)(
       "provider:railway:sandbox",
       "live",
     ],
-    timeout: 300_000,
+    timeout: 180_000,
   },
 );
 
@@ -533,44 +675,6 @@ inPartition(
   },
 );
 
-class NotReady extends Data.TaggedError("NotReady")<{ status: number; body?: unknown }> {
-  override get message() {
-    return this.body === undefined
-      ? `status ${this.status}`
-      : `status ${this.status}: ${JSON.stringify(this.body)}`;
-  }
-}
-
-const readJson = (res: HttpClientResponse.HttpClientResponse): Effect.Effect<unknown, NotReady> =>
-  res.json.pipe(
-    Effect.catch(() => Effect.fail(new NotReady({ status: res.status }))),
-    Effect.flatMap((body) =>
-      res.status === 200
-        ? Effect.succeed(body)
-        : Effect.fail(new NotReady({ status: res.status, body })),
-    ),
-  );
-
-const getJson = (url: string, path: string) =>
-  Effect.gen(function* () {
-    const client = yield* HttpClient.HttpClient;
-    return yield* client.get(`${url}${path}`).pipe(
-      Effect.timeoutOrElse({
-        duration: "30 seconds",
-        orElse: () => Effect.fail(new NotReady({ status: 0 })),
-      }),
-      Effect.flatMap(readJson),
-      Effect.mapError((e) => (e instanceof NotReady ? e : new NotReady({ status: 0, body: e }))),
-      Effect.retry({
-        while: (e) => e.status === 0 || e.status === 404 || e.status === 502 || e.status === 503,
-        schedule: Schedule.exponential("500 millis").pipe(
-          Schedule.upTo({ duration: "45 seconds" }),
-        ),
-        times: 10,
-      }),
-    );
-  });
-
 const execProgram = Effect.gen(function* () {
   yield* Site;
   const box = yield* Box;
@@ -585,7 +689,7 @@ test.provider.skipIf(!!process.env.FAST)(
     Effect.gen(function* () {
       yield* stack.destroy();
 
-      const exec = (url: string) => getJson(url, "/exec");
+      const exec = (url: string) => getJson(url, "/exec", { maxDuration: "45 seconds", times: 10 });
       const created = yield* stack.deploy(execProgram);
       const { box, api } = created;
       expect(api.url).toContain("up.railway.app");

@@ -16,6 +16,8 @@ import { CloudAgent, CloudAgentProvider } from "./CloudAgent.ts";
 import { ConnectMongoHttp } from "./ConnectMongoHttp.ts";
 import { ConnectMySQLHttp } from "./ConnectMySQLHttp.ts";
 import { ConnectPostgresHttp } from "./ConnectPostgresHttp.ts";
+import { ConnectSandboxHttp } from "./ConnectSandboxHttp.ts";
+import { CreateSandboxHttp } from "./CreateSandboxHttp.ts";
 import * as Credentials from "./Credentials.ts";
 import { CustomDomain, CustomDomainProvider } from "./CustomDomain.ts";
 import { DeleteObjectHttp } from "./DeleteObjectHttp.ts";
@@ -162,6 +164,8 @@ export const providers = () =>
         WriteRedisHttp,
         ReadWriteRedisHttp,
         ExecHttp,
+        CreateSandboxHttp,
+        ConnectSandboxHttp,
       ),
     ),
     Layer.provideMerge(fromCredentials()),

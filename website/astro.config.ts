@@ -1295,6 +1295,7 @@ export default defineConfig({
                   label: "Functions, templates & VMs",
                   link: "/railway/compute/functions",
                 },
+                { label: "Sandboxes", link: "/railway/compute/sandboxes" },
                 {
                   label: "Environments",
                   link: "/railway/compute/environments",

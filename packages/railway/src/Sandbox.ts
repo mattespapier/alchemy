@@ -1,15 +1,7 @@
-import { Query, type UnwrapPlan } from "@distilled.cloud/core/query";
-import {
-  Credentials,
-  DEFAULT_API_BASE_URL,
-  GraphQLLive,
-  Railway,
-  type Config as CredentialsConfig,
-  type Sandbox as RailwaySandbox,
-  type SandboxNetworkIsolation,
-  type SandboxStatus,
-  type SandboxCreateInput,
-  type SandboxTemplateInput,
+import type {
+  SandboxFailureReason,
+  SandboxNetworkIsolation,
+  SandboxStatus,
 } from "@distilled.cloud/railway";
 import * as Binding from "alchemy/Binding";
 import { isResolved } from "alchemy/Diff";
@@ -17,59 +9,63 @@ import type { Input } from "alchemy/Input";
 import * as Output from "alchemy/Output";
 import * as Provider from "alchemy/Provider";
 import { Resource } from "alchemy/Resource";
-import {
-  CurrentRuntimeContext,
-  type RuntimeContext,
-  sanitizeKey,
-  unwrapRedactedMarker,
-} from "alchemy/RuntimeContext";
-import * as Cache from "effect/Cache";
-import * as Config from "effect/Config";
-import type * as Context from "effect/Context";
-import * as SecureRandom from "effect/crypto/SecureRandom";
+import type { RuntimeContext } from "alchemy/RuntimeContext";
+import type * as Config from "effect/Config";
 import * as Data from "effect/Data";
-import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
-import * as Equal from "effect/Equal";
-import * as Exit from "effect/Exit";
-import * as Hash from "effect/Hash";
-import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
-import * as Schedule from "effect/Schedule";
 import {
-  BATCH_PAGE,
-  collect,
   environmentIdOf,
   idPending,
-  isOutcomeUnknown,
   projectIdOf,
   sandboxCheckpointCreate,
   sandboxCheckpointDelete,
   sandboxCheckpointRename,
   sandboxCheckpoints,
-  waitUntilDeleted,
   type CloudCheckpoint,
 } from "./GraphQL.ts";
 import * as ownership from "./internal/ownershipClaims.ts";
-import { isRailwayHost } from "./MountVolume.ts";
+import {
+  evictSandboxSession,
+  makeRuntimeRailwayResolver,
+  readRuntimePlain,
+  runHttpExec,
+  type BindingTokenEnvKeys,
+  type SandboxSessionCache,
+} from "./internal/SandboxHttp.ts";
+import {
+  bindSandboxHostEnv,
+  createAndWaitSandbox,
+  environmentSandboxes,
+  getSandboxById,
+  isSandboxGone,
+  sandboxDestroyQuery,
+  SandboxExecTimeoutInvalid,
+  SandboxFailed,
+  sandboxEnvKeys,
+  sandboxHeartbeatQuery,
+  SandboxIdleTimeoutInvalid,
+  SandboxNotCreated,
+  SandboxTemplateBuildFailed,
+  unwrapVariables,
+  validateIdleTimeoutMinutes,
+  validateTimeoutSec,
+  waitUntilGone,
+  waitUntilSandboxRunning,
+  type CloudSandbox,
+} from "./internal/sandboxLifecycle.ts";
+import type { RegistryCredentials } from "./internal/serviceRegistryCredentials.ts";
 import { listInOwnedProjects } from "./Project.ts";
 import type { Providers } from "./Providers.ts";
-import { credentialDigestOf } from "./transient.ts";
 
-const sandboxFields = <E>(sandbox: Query<RailwaySandbox, E>) => ({
-  id: sandbox.id,
-  environmentId: sandbox.environmentId,
-  region: sandbox.region,
-  status: sandbox.status,
-  idleTimeoutMinutes: sandbox.idleTimeoutMinutes,
-  networkIsolation: sandbox.networkIsolation,
-  createdAt: sandbox.createdAt,
-  domains: sandbox.domains.pipe(
-    Query.map((domain) => ({ prefix: domain.prefix, port: domain.port, domain: domain.domain })),
-  ),
-});
-type CloudSandbox = UnwrapPlan<ReturnType<typeof sandboxFields>>;
+export {
+  SandboxExecTimeoutInvalid,
+  SandboxFailed,
+  SandboxIdleTimeoutInvalid,
+  SandboxNotCreated,
+  SandboxTemplateBuildFailed,
+};
 
 /**
  * A resource-valued prop: the resource itself, or an Effect that produces
@@ -137,6 +133,18 @@ export interface SandboxProps {
    */
   environment: Ref<SandboxEnvironment>;
   /**
+   * Container image to boot the sandbox from (for example `"alpine:3.21"` or
+   * `"node:22-slim"`). Mutually exclusive with `template` and
+   * `sourceSandboxId`. Changing it replaces the Sandbox.
+   */
+  image?: string;
+  /**
+   * Credentials for pulling a private {@link image} (username and `Redacted`
+   * password or access token). Only valid when {@link image} is set. Changing
+   * or removing credentials replaces the Sandbox.
+   */
+  registryCredentials?: RegistryCredentials;
+  /**
    * Region to place the sandbox in (`us-west2`, `us-east4-eqdc4a`, …).
    * Changing it replaces the Sandbox.
    *
@@ -144,9 +152,10 @@ export interface SandboxProps {
    */
   region?: string;
   /**
-   * Minutes of idle time before Railway auto-destroys the sandbox.
-   * Plan-dependent default and maximum. Changing it replaces the
-   * Sandbox — there is no update API.
+   * Minutes of idle time before Railway auto-destroys the sandbox (`0`
+   * disables idle teardown; `1` to `120` sets the idle timeout, subject to
+   * workspace plan limits). Changing it replaces the Sandbox — there is no
+   * update API.
    */
   idleTimeoutMinutes?: number;
   /**
@@ -161,7 +170,7 @@ export interface SandboxProps {
    * Public HTTPS routes, up to ten unique ports. Requires `networkIsolation:
    * "PRIVATE"`. Changing or removing routes replaces the sandbox.
    */
-  publicDomains?: SandboxDomain[];
+  publicDomains?: ReadonlyArray<SandboxDomain>;
   /**
    * VM allocation, bounded by the workspace plan. Omit for the plan default.
    * Changing or removing it replaces the sandbox.
@@ -170,12 +179,14 @@ export interface SandboxProps {
   /**
    * Running sandbox whose disk to fork. The source must be in this environment;
    * the fork inherits its region, but not variables, routes or idle timeout.
-   * Mutually exclusive with `template`. Changing it replaces the sandbox.
+   * Mutually exclusive with `template` and `image`. Changing it replaces the
+   * sandbox.
    */
   sourceSandboxId?: string;
   /**
    * Template to boot from: build instructions, or a named checkpoint.
-   * Changing it replaces the Sandbox.
+   * Mutually exclusive with `image` and `sourceSandboxId`. Changing it
+   * replaces the Sandbox.
    */
   template?: SandboxTemplate;
   /**
@@ -201,7 +212,11 @@ export type Sandbox = Resource<
     region: string;
     /** Observed status (`CREATING`, `RUNNING`, `FAILED`, …). */
     status: SandboxStatus;
-    /** Idle timeout in minutes, or `undefined` when Railway omitted it. */
+    /** Container image the sandbox booted from, or `undefined` for the default image. */
+    image: string | undefined;
+    /** Why the sandbox failed, when `status` is `"FAILED"`. */
+    failureReason: SandboxFailureReason | undefined;
+    /** Idle timeout in minutes (`0` means idle teardown is disabled), or `undefined` when omitted. */
     idleTimeoutMinutes: number | undefined;
     /** Network isolation mode. */
     networkIsolation: SandboxNetworkIsolation;
@@ -242,9 +257,10 @@ const SandboxResource = Resource<Sandbox>("Railway.Sandbox");
  *
  * Railway has no labels and sandboxes have no names. Identity is the
  * Railway sandbox id. There is no in-place update — changing
- * `environment`, `region`, `idleTimeoutMinutes`, `networkIsolation`,
- * `template`, `variables`, `publicDomains`, `resources`, or `sourceSandboxId`
- * replaces the Sandbox. Removing a previously configured option also replaces it.
+ * `environment`, `image`, `registryCredentials`, `region`,
+ * `idleTimeoutMinutes`, `networkIsolation`, `template`, `variables`,
+ * `publicDomains`, `resources`, or `sourceSandboxId` replaces the Sandbox.
+ * Removing a previously configured option also replaces it.
  *
  * @see https://docs.railway.com/sandboxes
  * @see https://docs.railway.com/guides/code-execution-sandboxes
@@ -261,9 +277,34 @@ const SandboxResource = Resource<Sandbox>("Railway.Sandbox");
  * });
  * ```
  *
- * :::caution[Changing `environment` or `region` replaces the Sandbox]
+ * :::caution[Changing `environment`, `image`, or `region` replaces the Sandbox]
  * A new VM is created. The old sandbox is destroyed.
  * :::
+ *
+ * ### Custom container image
+ * Boot directly from a public or private OCI image instead of Railway's
+ * default sandbox image. Mutually exclusive with `template` and
+ * `sourceSandboxId`.
+ *
+ * **Example:** Boot from a public image
+ * ```typescript
+ * const site = yield* Railway.Project("Site");
+ * const box = yield* Railway.Sandbox("Alpine", {
+ *   environment: site,
+ *   image: "alpine:3.21",
+ * });
+ * ```
+ *
+ * **Example:** Boot from a private registry image
+ * ```typescript
+ * const site = yield* Railway.Project("Site");
+ * const token = yield* Config.Redacted("GHCR_TOKEN");
+ * const box = yield* Railway.Sandbox("PrivateApp", {
+ *   environment: site,
+ *   image: "ghcr.io/acme/sandbox:latest",
+ *   registryCredentials: { username: "acme-bot", password: token },
+ * });
+ * ```
  *
  * ### Idle timeout
  * Railway auto-destroys a sandbox after it sits idle. Active exec sessions
@@ -350,9 +391,11 @@ const SandboxResource = Resource<Sandbox>("Railway.Sandbox");
  * declared while replacing a fork. For a reusable named disk snapshot, use
  * `Railway.SandboxCheckpoint` and pass its `name` as `template.name`.
  *
- * ### Exec
- * Run a command after deploy with {@link execSandbox}, or from inside a
- * Service with the {@link Exec} binding.
+ * ### Exec and runtime handles
+ * Run a command after deploy with {@link execSandbox}, or connect from inside a
+ * Service, Function, or Worker with {@link ConnectSandbox}, {@link CreateSandbox},
+ * or {@link Exec}. All exec, streaming, stdin, and file operations run over
+ * Railway's HTTPS Sandbox Gateway.
  *
  * **Example:** Echo
  * ```typescript
@@ -395,45 +438,9 @@ export const Sandbox: typeof SandboxResource = Object.assign(
   SandboxResource,
 );
 
-export class SandboxNotCreated extends Data.TaggedError("Railway.SandboxNotCreated")<{
-  environmentId: string;
-}> {
-  override get message(): string {
-    return `Railway did not return a sandbox in environment ${this.environmentId} after creating it.`;
-  }
-}
-
 export class SandboxEnvironmentRequired extends Data.TaggedError(
   "Railway.SandboxEnvironmentRequired",
 )<{ message: string }> {}
-
-export class SandboxFailed extends Data.TaggedError("Railway.SandboxFailed")<{
-  sandboxId: string;
-  status: string;
-}> {
-  override get message(): string {
-    return `Railway sandbox ${this.sandboxId} failed with status ${this.status}.`;
-  }
-}
-
-/**
- * Railway ended an {@link execSandbox} request before the command reported back.
- * Railway's proxy answers an exec still running after about 120 seconds (HTTP
- * 504, or earlier with 502/503), and the command keeps running, so its result
- * is lost. Use `execSandbox({ background: true })` for a longer command.
- */
-export class SandboxExecOutcomeUnknown extends Data.TaggedError(
-  "Railway.SandboxExecOutcomeUnknown",
-)<{
-  sandboxId: string;
-  environmentId: string;
-  /** The HTTP status Railway answered with, or undefined when no answer came. */
-  status: number | undefined;
-}> {
-  override get message(): string {
-    return `Railway ended the exec request on sandbox ${this.sandboxId} before the command finished (${this.status === undefined ? "no answer" : `HTTP ${this.status}`}). Railway cuts a sandbox exec request after about 120 seconds (HTTP 504, or earlier with 502/503); the command may still be running in the sandbox, and its exit code and output are lost. Pass background: true to run a longer command.`;
-  }
-}
 
 export class SandboxCheckpointNotFound extends Data.TaggedError(
   "Railway.SandboxCheckpointNotFound",
@@ -442,17 +449,6 @@ export class SandboxCheckpointNotFound extends Data.TaggedError(
     return `Railway has no sandbox checkpoint named "${this.checkpointName}" in environment ${this.environmentId}.`;
   }
 }
-
-export class SandboxTemplateBuildFailed extends Data.TaggedError(
-  "Railway.SandboxTemplateBuildFailed",
-)<{ environmentId: string; templateId: string }> {
-  override get message(): string {
-    return `Railway failed to build sandbox template ${this.templateId} in environment ${this.environmentId}.`;
-  }
-}
-
-const isGone = (sandbox: CloudSandbox | undefined) =>
-  sandbox === undefined || sandbox.status === "DESTROYED";
 
 const toAttrs = (
   sandbox: CloudSandbox,
@@ -463,35 +459,26 @@ const toAttrs = (
   projectId: fallback?.projectId,
   region: sandbox.region,
   status: sandbox.status,
+  image: sandbox.image ?? undefined,
+  failureReason: sandbox.failureReason ?? undefined,
   idleTimeoutMinutes: sandbox.idleTimeoutMinutes ?? undefined,
   networkIsolation: sandbox.networkIsolation,
   createdAt: sandbox.createdAt,
   domains: [...sandbox.domains],
 });
 
-const unwrapVariables = (
-  vars: Record<string, string | Redacted.Redacted<string>>,
-): Record<string, string> =>
-  Object.fromEntries(
-    Object.entries(vars).map(([key, value]) => [
-      key,
-      Redacted.isRedacted(value) ? Redacted.value(value) : value,
-    ]),
-  );
-
-const toTemplateInput = (template: SandboxTemplate): SandboxTemplateInput => ({
-  ...(template.region !== undefined ? { region: template.region } : {}),
-  ...(template.instructions !== undefined ? { instructions: [...template.instructions] } : {}),
-  ...(template.name !== undefined ? { name: template.name } : {}),
-  ...(template.variables !== undefined
-    ? { variables: Redacted.make(unwrapVariables(template.variables)) }
-    : {}),
-});
-
 const varsKey = (vars: Record<string, string | Redacted.Redacted<string>> | undefined) => {
   if (vars === undefined) return undefined;
   const entries = Object.entries(unwrapVariables(vars)).sort(([a], [b]) => a.localeCompare(b));
   return JSON.stringify(Object.fromEntries(entries));
+};
+
+const registryCredentialsKey = (credentials: RegistryCredentials | undefined) => {
+  if (credentials === undefined) return undefined;
+  return JSON.stringify({
+    username: credentials.username,
+    password: Redacted.value(credentials.password),
+  });
 };
 
 const templateKey = (template: SandboxTemplate | undefined) => {
@@ -504,282 +491,58 @@ const templateKey = (template: SandboxTemplate | undefined) => {
   });
 };
 
-const domainsKey = (domains: SandboxDomain[] | undefined) =>
+const domainsKey = (domains: ReadonlyArray<SandboxDomain> | undefined) =>
   JSON.stringify(
     (domains ?? [])
       .map(({ port, prefix }) => ({ port, prefix: prefix ?? null }))
       .sort((a, b) => a.port - b.port),
   );
 
-const environmentSandboxes = (environmentId: string) =>
-  collect(Railway.sandboxes({ environmentId, first: BATCH_PAGE }).pipe(Query.map(sandboxFields)));
-
-const readSandbox = Query.fn((environmentId: string, id: string) =>
-  Railway.sandbox({ environmentId, id }).pipe(Query.map(sandboxFields)),
-);
-
-/** Railway answers a missing sandbox with `null`, not an error. */
-const getById = (environmentId: string, sandboxId: string) =>
-  readSandbox(environmentId, sandboxId).pipe(
-    Effect.map((sandbox) => (sandbox == null || isGone(sandbox) ? undefined : sandbox)),
-  );
-
-const waitUntilRunning = (environmentId: string, sandboxId: string) =>
-  getById(environmentId, sandboxId).pipe(
-    Effect.repeat({
-      until: (sandbox) =>
-        sandbox !== undefined && (sandbox.status === "RUNNING" || sandbox.status === "FAILED"),
-      times: 10,
-      schedule: Schedule.spaced("6 seconds"),
-    }),
-    Effect.flatMap((sandbox) => {
-      if (sandbox === undefined) {
-        return Effect.fail(new SandboxFailed({ sandboxId, status: "missing" }));
-      }
-      if (sandbox.status !== "RUNNING") {
-        return Effect.fail(new SandboxFailed({ sandboxId, status: sandbox.status }));
-      }
-      return Effect.succeed(sandbox);
-    }),
-  );
-
-const waitUntilGone = (environmentId: string, sandboxId: string) =>
-  waitUntilDeleted(
-    "Sandbox",
-    sandboxId,
-    getById(environmentId, sandboxId).pipe(Effect.map((sandbox) => sandbox === undefined)),
-    10,
-  );
-
-const sandboxExec = Query.fn(
-  (input: { command: string; environmentId: string; id: string; timeoutSec?: number }) => {
-    const result = Railway.sandboxExec(input);
-    return {
-      exitCode: result.exitCode,
-      stderr: result.stderr,
-      stdout: result.stdout,
-      timedOut: result.timedOut,
-      truncated: result.truncated,
-    };
-  },
-);
-
-const sandboxTemplateBuild = Query.fn((environmentId: string, input: SandboxTemplateInput) => {
-  const build = Railway.sandboxTemplateBuildMutation({ environmentId, input });
-  return { id: build.id, status: build.status };
-});
-
-const sandboxTemplateBuildStatus = Query.fn((environmentId: string, id: string) => {
-  const build = Railway.sandboxTemplateBuild({ environmentId, id });
-  return { id: build.id, status: build.status };
-});
-
 /**
- * Railway keys a recipe build by its content, so a recipe already built is READY
- * at once.
- */
-const buildTemplate = (environmentId: string, input: SandboxTemplateInput) =>
-  Effect.gen(function* () {
-    const started = yield* sandboxTemplateBuild(environmentId, input);
-    if (started.status === "READY") return started.id;
-    if (started.status === "FAILED") {
-      return yield* new SandboxTemplateBuildFailed({ environmentId, templateId: started.id });
-    }
-    yield* sandboxTemplateBuildStatus(environmentId, started.id).pipe(
-      Effect.repeat({
-        until: (build) => build.status === "READY" || build.status === "FAILED",
-        times: 30,
-        schedule: Schedule.spaced("3 seconds"),
-      }),
-      Effect.filterOrFail(
-        (build) => build.status === "READY",
-        () => new SandboxTemplateBuildFailed({ environmentId, templateId: started.id }),
-      ),
-    );
-    return started.id;
-  });
-
-const sandboxHeartbeat = Query.fn((environmentId: string, id: string) =>
-  Railway.sandboxHeartbeat({ environmentId, id }).pipe(Query.map(sandboxFields)),
-);
-
-const sandboxCreate = Query.fn((input: SandboxCreateInput) =>
-  sandboxFields(Railway.sandboxCreate({ input })),
-);
-
-const sandboxDestroy = Query.fn((environmentId: string, id: string) =>
-  Railway.sandboxDestroy({ environmentId, id }).pipe(Query.map(sandboxFields)),
-);
-
-const EXEC_STREAM_LIMIT = 16_000;
-
-const EXEC_DEFAULT_TIMEOUT_SEC = 120;
-
-const EXEC_MAX_TIMEOUT_SEC = 600;
-
-const EXEC_POLL_INTERVAL_SEC = 2;
-
-const shellQuote = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`;
-
-const execRequest = (input: {
-  sandboxId: string;
-  environmentId: string;
-  command: string;
-  timeoutSec?: number;
-}) =>
-  sandboxExec({
-    command: input.command,
-    environmentId: input.environmentId,
-    id: input.sandboxId,
-    ...(input.timeoutSec !== undefined ? { timeoutSec: input.timeoutSec } : {}),
-  }).pipe(
-    Effect.retry({
-      while: (error) => error._tag === "RailwayRequestProcessingError",
-      schedule: Schedule.spaced("2 seconds"),
-      times: 2,
-    }),
-    Effect.catchIf(isOutcomeUnknown, (error) =>
-      Effect.fail(
-        new SandboxExecOutcomeUnknown({
-          sandboxId: input.sandboxId,
-          environmentId: input.environmentId,
-          status: error.status,
-        }),
-      ),
-    ),
-  );
-
-/**
- * Railway can cut a short exec while the background command keeps the sandbox
- * busy, so it is sent again a few times.
- */
-const shortExec = (ids: { sandboxId: string; environmentId: string }, command: string) =>
-  execRequest({ ...ids, command, timeoutSec: 20 }).pipe(
-    Effect.retry({
-      while: (error) => error._tag === "Railway.SandboxExecOutcomeUnknown",
-      schedule: Schedule.spaced("3 seconds"),
-      times: 5,
-    }),
-  );
-
-const execInBackground = Effect.fn(function* (input: {
-  sandboxId: string;
-  environmentId: string;
-  command: string;
-  timeoutSec: number;
-}) {
-  const ids = { sandboxId: input.sandboxId, environmentId: input.environmentId };
-  const random = yield* SecureRandom.SecureRandom;
-  const token = yield* random.uuidV4();
-  const dir = shellQuote(`/tmp/alchemy-exec-${token}`);
-  // The runner writes the exit code last, through a rename, so a code file means
-  // the output files are complete.
-  const runner = [
-    'if command -v bash >/dev/null 2>&1; then bash "$1/cmd"; else sh "$1/cmd"; fi',
-    '>"$1/out" 2>"$1/err" </dev/null',
-    '; echo $? >"$1/code.tmp"; mv "$1/code.tmp" "$1/code"',
-  ].join(" ");
-  const started = yield* execRequest({
-    ...ids,
-    timeoutSec: 20,
-    command: [
-      `d=${dir}`,
-      'mkdir -p "$d"',
-      `printf '%s' ${shellQuote(input.command)} >"$d/cmd"`,
-      `printf '%s\\n' ${shellQuote(runner)} >"$d/run"`,
-      'if command -v setsid >/dev/null 2>&1; then setsid sh "$d/run" "$d" >/dev/null 2>&1 </dev/null & else nohup sh "$d/run" "$d" >/dev/null 2>&1 </dev/null & fi',
-      'echo $! >"$d/pid"',
-    ].join("; "),
-  });
-  if (started.exitCode !== 0) return started;
-
-  const poll = shortExec(
-    ids,
-    `d=${dir}; if [ -f "$d/code" ]; then printf 'done %s %s %s' "$(cat "$d/code")" "$(wc -c <"$d/out")" "$(wc -c <"$d/err")"; else printf running; fi`,
-  ).pipe(Effect.map((result) => result.stdout.trim().split(/\s+/)));
-  const state = yield* poll.pipe(
-    Effect.repeat({
-      schedule: Schedule.spaced(`${EXEC_POLL_INTERVAL_SEC} seconds`),
-      until: (words) => words[0] === "done",
-      times: Math.ceil(input.timeoutSec / EXEC_POLL_INTERVAL_SEC),
-    }),
-  );
-  const done = state[0] === "done";
-  if (!done) {
-    yield* shortExec(
-      ids,
-      `d=${dir}; p=$(cat "$d/pid"); kill -TERM -"$p" 2>/dev/null || kill -TERM "$p" 2>/dev/null; true`,
-    );
-  }
-  const sizes = done
-    ? [Number(state[2]), Number(state[3])]
-    : yield* shortExec(
-        ids,
-        `d=${dir}; printf '%s %s' "$(wc -c <"$d/out")" "$(wc -c <"$d/err")"`,
-      ).pipe(Effect.map((result) => result.stdout.trim().split(/\s+/).map(Number)));
-  const stdout = yield* shortExec(ids, `head -c ${EXEC_STREAM_LIMIT} ${dir}/out`);
-  const stderr = yield* shortExec(ids, `head -c ${EXEC_STREAM_LIMIT} ${dir}/err`);
-  yield* shortExec(ids, `rm -rf ${dir}`);
-  return {
-    exitCode: done ? Number(state[1]) : -1,
-    stdout: stdout.stdout,
-    stderr: stderr.stdout,
-    timedOut: !done,
-    truncated: sizes.some((size) => size > EXEC_STREAM_LIMIT),
-  };
-});
-
-/** `background: true` with a `timeoutSec` above Railway's 600-second limit. */
-export class SandboxExecTimeoutInvalid extends Data.TaggedError(
-  "Railway.SandboxExecTimeoutInvalid",
-)<{ timeoutSec: number }> {
-  override get message(): string {
-    return `execSandbox timeoutSec must be a whole number from 1 to ${EXEC_MAX_TIMEOUT_SEC}, got ${this.timeoutSec}.`;
-  }
-}
-
-/**
- * Execute a command inside a running sandbox. Does not fail on a
+ * Execute a command inside a running sandbox over Railway's HTTPS Sandbox
+ * Gateway (`POST /api/v1/shell-sessions` + `/http/exec`). Does not fail on a
  * non-zero exit code — inspect `exitCode`.
  *
- * Railway cuts stdout and stderr at 16,000 bytes each (`truncated`) and enforces
- * `timeoutSec`: 2 minutes by default, 10 at most. A timed-out command reports
- * `timedOut: true` and `exitCode: -1`.
- *
- * Railway's proxy can end the request after about 120 seconds (HTTP 504, or
- * earlier with 502/503), whatever `timeoutSec` says. A command still running
- * then fails with {@link SandboxExecOutcomeUnknown} and keeps running in the
- * sandbox.
- *
- * For a longer command pass `background: true`. The command then runs detached
- * and is polled every 2 seconds, with the same result shape and limits. Each
- * poll counts as activity for the idle timeout.
+ * Accepts a shell command string or an argument vector (`readonly [string, ...string[]]`),
+ * optional `cwd`, `env`, `stdin`, `maxOutputBytes`, `sessionName` (idempotency),
+ * and `timeoutSec` (0 to 604800 seconds, where 0 disables the timeout). Commands
+ * running longer than 60 seconds, or passing `stdin`, `background: true`, or
+ * `timeoutSec > 55`, use Railway's native async `/http/exec` + `?wait=true`
+ * long-poll loop and `/logs` endpoints, avoiding HTTP proxy cutoffs and the
+ * 16 KB output cap.
  */
 export const execSandbox = Effect.fn(function* (input: {
   sandboxId: string;
   environmentId: string;
-  command: string;
+  command: string | readonly [string, ...string[]];
+  cwd?: string;
+  env?: Readonly<Record<string, string>>;
+  stdin?: string | Uint8Array;
   timeoutSec?: number;
+  maxOutputBytes?: number;
+  sessionName?: string;
   /**
-   * Run the command detached and poll for its result, past the HTTP proxy
-   * cutoff of about 120 seconds (HTTP 504, or earlier with 502/503) on one
-   * exec request.
+   * Force async `/http/exec` (`wait: false`) + `?wait=true` loop + `/logs`
+   * collection even for short commands.
    *
    * @default false
    */
   background?: boolean;
 }) {
-  if (input.background !== true) return yield* execRequest(input);
-  const timeoutSec = input.timeoutSec ?? EXEC_DEFAULT_TIMEOUT_SEC;
-  if (!Number.isInteger(timeoutSec) || timeoutSec < 1 || timeoutSec > EXEC_MAX_TIMEOUT_SEC) {
-    return yield* new SandboxExecTimeoutInvalid({ timeoutSec });
-  }
-  return yield* execInBackground({
-    sandboxId: input.sandboxId,
-    environmentId: input.environmentId,
-    command: input.command,
-    timeoutSec,
-  });
+  yield* validateTimeoutSec(input.timeoutSec);
+  return yield* runHttpExec(
+    { sandboxId: input.sandboxId, environmentId: input.environmentId },
+    {
+      command: input.command,
+      cwd: input.cwd,
+      env: input.env,
+      stdin: input.stdin,
+      timeoutSec: input.timeoutSec,
+      maxOutputBytes: input.maxOutputBytes,
+      sessionName: input.sessionName,
+      background: input.background,
+    },
+  );
 });
 
 /**
@@ -789,7 +552,7 @@ export const heartbeatSandbox = Effect.fn(function* (input: {
   sandboxId: string;
   environmentId: string;
 }) {
-  return yield* sandboxHeartbeat(input.environmentId, input.sandboxId);
+  return yield* sandboxHeartbeatQuery(input.environmentId, input.sandboxId);
 });
 
 /**
@@ -856,20 +619,30 @@ export const deleteSandboxCheckpoint = Effect.fn(function* (input: {
   yield* sandboxCheckpointDelete({ environmentId: input.environmentId, id: found.id });
 });
 
-export type ExecRequest = { command: string; timeoutSec?: number; background?: boolean };
+export type ExecRequest = {
+  command: string | readonly [string, ...string[]];
+  cwd?: string;
+  env?: Readonly<Record<string, string>>;
+  stdin?: string | Uint8Array;
+  timeoutSec?: number;
+  maxOutputBytes?: number;
+  sessionName?: string;
+  background?: boolean;
+};
 
 export type ExecResult = Effect.Success<ReturnType<typeof execSandbox>>;
 
 export interface ExecOptions {
   /**
-   * Optional scoped Railway token bound into the host's environment as
-   * `RAILWAY_TOKEN` (when `tokenKind` is `"project"`, the default) or
-   * `RAILWAY_API_TOKEN` (when `tokenKind` is `"workspace"` or `"account"`).
+   * Optional scoped Railway token bound into the host's environment under a
+   * per-binding secret key so multiple sandbox bindings in different
+   * environments never clobber each other or get shadowed by an ambient
+   * `RAILWAY_TOKEN`.
    *
    * Alchemy never copies the deployer's workspace `RAILWAY_API_TOKEN` into
    * application containers automatically. Supply an explicit scoped token here,
-   * or configure `RAILWAY_TOKEN` on the host Service via `env` or
-   * {@link Variable}.
+   * or omit it to fall back to `RAILWAY_TOKEN` (or `RAILWAY_API_TOKEN`) on the
+   * host Service.
    */
   readonly token?: Input<Redacted.Redacted<string>>;
   /**
@@ -880,41 +653,33 @@ export interface ExecOptions {
 }
 
 /**
- * The host env keys that carry one Sandbox's id and environment id, one pair per
- * bound Sandbox.
- */
-const sandboxEnvKeys = (sandbox: Pick<Sandbox, "LogicalId">) => {
-  const key = sanitizeKey(sandbox.LogicalId).toUpperCase();
-  return {
-    sandboxId: `RAILWAY_SANDBOX_${key}_ID`,
-    environmentId: `RAILWAY_SANDBOX_${key}_ENVIRONMENT_ID`,
-  };
-};
-
-/**
- * An {@link Exec} client ran in a Service whose variables lack the Sandbox's ids,
- * as when the Service was not deployed with the binding.
+ * A sandbox binding ran in a host whose environment lacks the Sandbox's ids,
+ * as when the host was not deployed with the binding.
  */
 export class ExecSandboxNotBound extends Data.TaggedError("Railway.ExecSandboxNotBound")<{
   sandbox: string;
   variables: ReadonlyArray<string>;
+  binding?: string;
 }> {
   override get message(): string {
-    return `Railway.Exec for sandbox "${this.sandbox}" found no ${this.variables.join(" or ")} in the service's variables. Deploy the Service with the Exec binding.`;
+    const binding = this.binding ?? "Railway.Exec";
+    return `${binding} for sandbox "${this.sandbox}" found no ${this.variables.join(" or ")} in the host's environment. Deploy the host with the ${binding} binding.`;
   }
 }
 
 /**
- * An {@link Exec} client ran without a Railway token in its runtime environment.
- * Supply a scoped token via `RAILWAY_TOKEN` on the host Service or pass
- * `{ token }` to `Railway.Exec(sandbox, { token })`.
+ * A sandbox binding ran without a Railway token in its runtime environment.
+ * Supply a scoped token via `RAILWAY_TOKEN` on the host or pass `{ token }` to
+ * the binding.
  */
 export class ExecTokenMissing extends Data.TaggedError("Railway.ExecTokenMissing")<{
   sandbox: string;
+  binding?: string;
   cause?: unknown;
 }> {
   override get message(): string {
-    const base = `Railway.Exec for sandbox "${this.sandbox}" found no Railway API token in the runtime environment. Set RAILWAY_TOKEN (recommended: a scoped project token) on the host Service, or pass { token } to Railway.Exec(sandbox, { token }).`;
+    const binding = this.binding ?? "Railway.Exec";
+    const base = `${binding} for "${this.sandbox}" found no Railway API token in the runtime environment. Set RAILWAY_TOKEN (recommended: a scoped project token) on the host, or pass { token } to ${binding}.`;
     const detail =
       typeof this.cause === "string"
         ? this.cause
@@ -925,96 +690,17 @@ export class ExecTokenMissing extends Data.TaggedError("Railway.ExecTokenMissing
   }
 }
 
-const asPlainEnv = (value: unknown): string | undefined => {
-  if (typeof value === "string" && value.length > 0) return value;
-  if (Redacted.isRedacted(value)) return value.pipe(Redacted.value, asPlainEnv);
-  return undefined;
-};
-
-const asSecretEnv = (value: unknown): Redacted.Redacted<string> | undefined => {
-  if (Redacted.isRedacted(value)) {
-    const inner = Redacted.value(value);
-    if (typeof inner !== "string") return undefined;
-    const trimmed = inner.trim();
-    return trimmed.length > 0
-      ? trimmed === inner
-        ? (value as Redacted.Redacted<string>)
-        : Redacted.make(trimmed)
-      : undefined;
-  }
-  if (typeof value !== "string") return undefined;
-  const trimmed = value.trim();
-  return trimmed.length > 0 ? Redacted.make(trimmed) : undefined;
-};
-
-const readRuntimePlain = (key: string): Effect.Effect<string | undefined, Config.ConfigError> =>
-  Effect.gen(function* () {
-    const runtime = yield* CurrentRuntimeContext;
-    if (runtime !== undefined) {
-      const rawRuntime = yield* runtime.get<unknown>(key);
-      const fromRuntime = asPlainEnv(rawRuntime);
-      if (fromRuntime !== undefined) return fromRuntime;
-    }
-    return asPlainEnv(
-      yield* Config.String(key).pipe(Config.map(unwrapRedactedMarker), Config.withDefault("")),
-    );
-  });
-
-const readRuntimeSecret = (
-  key: string,
-): Effect.Effect<Redacted.Redacted<string> | undefined, Config.ConfigError> =>
-  Effect.gen(function* () {
-    const runtime = yield* CurrentRuntimeContext;
-    if (runtime !== undefined) {
-      const rawRuntime = yield* runtime.get<unknown>(key);
-      const fromRuntime = asSecretEnv(rawRuntime);
-      if (fromRuntime !== undefined) return fromRuntime;
-    }
-    return asSecretEnv(
-      yield* Config.String(key).pipe(Config.map(unwrapRedactedMarker), Config.withDefault("")),
-    );
-  });
-
-const resolveExecCredentials = (
-  sandbox: string,
-): Effect.Effect<CredentialsConfig, ExecTokenMissing | Config.ConfigError> =>
-  Effect.gen(function* () {
-    const apiBaseUrl = (yield* readRuntimePlain("RAILWAY_API_URL")) ?? DEFAULT_API_BASE_URL;
-    const projectToken = yield* readRuntimeSecret("RAILWAY_TOKEN");
-    if (projectToken !== undefined) {
-      return { token: projectToken, tokenKind: "project", apiBaseUrl } satisfies CredentialsConfig;
-    }
-    const movedProjectToken = yield* readRuntimeSecret("RAILWAY_PROJECT_TOKEN");
-    if (movedProjectToken !== undefined) {
-      return yield* new ExecTokenMissing({
-        sandbox,
-        cause: "RAILWAY_PROJECT_TOKEN is no longer read; put the project token in RAILWAY_TOKEN.",
-      });
-    }
-    const apiToken = yield* readRuntimeSecret("RAILWAY_API_TOKEN");
-    if (apiToken !== undefined) {
-      return { token: apiToken, tokenKind: "account", apiBaseUrl } satisfies CredentialsConfig;
-    }
-    return yield* new ExecTokenMissing({ sandbox });
-  });
-
-const makeServiceRailwayLayer = (resolved: CredentialsConfig) =>
-  Layer.mergeAll(GraphQLLive, FetchHttpClient.layer, SecureRandom.layerWebCrypto).pipe(
-    Layer.provideMerge(Layer.succeed(Credentials, Effect.succeed(resolved))),
-  );
-
-type ServiceRailwayContext = Context.Context<
-  Layer.Success<ReturnType<typeof makeServiceRailwayLayer>>
->;
-
-type ServiceRailwayResolver = (
-  sandbox: string,
-) => Effect.Effect<ServiceRailwayContext, ExecTokenMissing | Config.ConfigError>;
-
 const runExec = (
   sandbox: string,
   keys: ReturnType<typeof sandboxEnvKeys>,
-  resolveRailway: ServiceRailwayResolver,
+  resolveRailway: (
+    onMissing: (cause?: string) => ExecTokenMissing,
+    tokenKeys?: BindingTokenEnvKeys,
+  ) => Effect.Effect<
+    Effect.Success<ReturnType<Effect.Success<typeof makeRuntimeRailwayResolver>["resolve"]>>,
+    ExecTokenMissing | Config.ConfigError
+  >,
+  sessionCache: SandboxSessionCache,
   request: ExecRequest,
 ) =>
   Effect.gen(function* () {
@@ -1026,14 +712,25 @@ const runExec = (
         variables: [keys.sandboxId, keys.environmentId],
       });
     }
-    const services = yield* resolveRailway(sandbox);
-    return yield* execSandbox({
-      sandboxId,
-      environmentId,
-      command: request.command,
-      ...(request.timeoutSec !== undefined ? { timeoutSec: request.timeoutSec } : {}),
-      ...(request.background !== undefined ? { background: request.background } : {}),
-    }).pipe(Effect.provideContext(services));
+    yield* validateTimeoutSec(request.timeoutSec);
+    const services = yield* resolveRailway((cause) => new ExecTokenMissing({ sandbox, cause }), {
+      token: keys.token,
+      tokenKind: keys.tokenKind,
+    });
+    return yield* runHttpExec(
+      { sandboxId, environmentId },
+      {
+        command: request.command,
+        cwd: request.cwd,
+        env: request.env,
+        stdin: request.stdin,
+        timeoutSec: request.timeoutSec,
+        maxOutputBytes: request.maxOutputBytes,
+        sessionName: request.sessionName,
+        background: request.background,
+      },
+      sessionCache,
+    ).pipe(Effect.provideContext(services));
   });
 
 /**
@@ -1045,7 +742,7 @@ const runExec = (
  * token (kept `Redacted` as a secret) rather than federated identity. Alchemy
  * never copies the deployer's workspace `RAILWAY_API_TOKEN` into application
  * containers automatically; pass an explicit scoped token via `{ token }`
- * (written as `RAILWAY_TOKEN` by default) or configure `RAILWAY_TOKEN` on the
+ * (bound under a per-binding secret key) or configure `RAILWAY_TOKEN` on the
  * host Service.
  *
  * ### Exec from a Service
@@ -1065,7 +762,7 @@ const runExec = (
  *       fetch: Effect.gen(function* () {
  *         const result = yield* run({ command: "echo hello" });
  *         return yield* HttpServerResponse.json({ stdout: result.stdout });
- *       }),
+ *       }).pipe(Effect.orDie),
  *     };
  *   }).pipe(Effect.provide(Railway.ExecHttp)),
  * ) {}
@@ -1088,23 +785,8 @@ export interface ExecClient {
   ): Effect.Effect<ExecResult, Effect.Error<ReturnType<typeof runExec>>, RuntimeContext>;
 }
 
-class ExecCredentialsKey implements Equal.Equal {
-  constructor(
-    readonly digest: string,
-    readonly resolved: CredentialsConfig,
-  ) {}
-
-  [Equal.symbol](that: Equal.Equal): boolean {
-    return that instanceof ExecCredentialsKey && this.digest === that.digest;
-  }
-
-  [Hash.symbol](): number {
-    return Hash.string(this.digest);
-  }
-}
-
 /**
- * HTTP / GraphQL implementation of {@link Exec}.
+ * HTTP Sandbox Gateway implementation of {@link Exec}.
  *
  * @layer
  * @product Sandbox
@@ -1113,61 +795,22 @@ class ExecCredentialsKey implements Equal.Equal {
 export const ExecHttp = Layer.effect(
   Exec,
   Effect.gen(function* () {
-    const scope = yield* Effect.scope;
-    const contextCache = yield* Cache.makeWith(
-      (entry: ExecCredentialsKey) =>
-        Layer.buildWithScope(makeServiceRailwayLayer(entry.resolved), scope),
-      {
-        capacity: 8,
-        timeToLive: (exit) => (Exit.isSuccess(exit) ? Duration.infinity : Duration.zero),
-      },
-    );
-    const resolveRailway: ServiceRailwayResolver = Effect.fn(function* (sandbox: string) {
-      const resolved = yield* resolveExecCredentials(sandbox);
-      const digest = yield* credentialDigestOf(resolved);
-      return yield* Cache.get(contextCache, new ExecCredentialsKey(digest, resolved));
-    });
+    const runtime = yield* makeRuntimeRailwayResolver;
 
     return Effect.fn(function* (sandbox: Sandbox, options?: ExecOptions) {
       const keys = sandboxEnvKeys(sandbox);
       if (!globalThis.__ALCHEMY_RUNTIME__) {
-        const tokenEnvKey =
-          options?.tokenKind === "account" || options?.tokenKind === "workspace"
-            ? "RAILWAY_API_TOKEN"
-            : "RAILWAY_TOKEN";
-        const host = yield* Binding.Host;
-        const boundToken: unknown = options?.token;
-        if (isRailwayHost(host)) {
-          const isBareEffect = (value: unknown): boolean =>
-            !Output.isExpr(value) && !Config.isConfig(value) && Effect.isEffect(value);
-          yield* host.bind`${sandbox}`({
-            env: {
-              [keys.sandboxId]: sandbox.sandboxId,
-              [keys.environmentId]: sandbox.environmentId,
-              ...(boundToken !== undefined
-                ? {
-                    [tokenEnvKey]: isBareEffect(boundToken)
-                      ? Output.asOutput(boundToken)
-                      : boundToken,
-                  }
-                : {}),
-            },
-          });
-        } else {
-          const runtime = yield* CurrentRuntimeContext;
-          if (runtime !== undefined) {
-            const setField = (key: string, value: unknown) =>
-              value !== undefined ? runtime.set(key, Output.asOutput(value)) : Effect.void;
-            yield* setField(keys.sandboxId, sandbox.sandboxId);
-            yield* setField(keys.environmentId, sandbox.environmentId);
-            if (boundToken !== undefined) {
-              yield* setField(tokenEnvKey, boundToken);
-            }
-          }
-        }
+        yield* bindSandboxHostEnv(
+          {
+            [keys.sandboxId]: sandbox.sandboxId,
+            [keys.environmentId]: sandbox.environmentId,
+          },
+          { token: keys.token, tokenKind: keys.tokenKind },
+          options,
+        );
       }
       const client: ExecClient = (request) =>
-        runExec(sandbox.LogicalId, keys, resolveRailway, request);
+        runExec(sandbox.LogicalId, keys, runtime.resolve, runtime.sessionCache, request);
       return client;
     });
   }),
@@ -1192,6 +835,13 @@ export const SandboxProvider = () =>
       if (environmentChanged || !isResolved<Omit<SandboxProps, "environment">>(rest)) {
         return { action: "replace" as const };
       }
+      const imageChanged =
+        olds !== undefined
+          ? rest.image !== olds.image
+          : rest.image !== undefined && rest.image !== output.image;
+      const registryCredentialsChanged =
+        registryCredentialsKey(rest.registryCredentials) !==
+        registryCredentialsKey(olds?.registryCredentials);
       const regionChanged =
         olds !== undefined
           ? rest.region !== olds.region
@@ -1214,6 +864,8 @@ export const SandboxProvider = () =>
         rest.resources?.memoryGB !== olds?.resources?.memoryGB;
       const sourceChanged = rest.sourceSandboxId !== olds?.sourceSandboxId;
       if (
+        imageChanged ||
+        registryCredentialsChanged ||
         regionChanged ||
         idleChanged ||
         isolationChanged ||
@@ -1236,7 +888,7 @@ export const SandboxProvider = () =>
       if (environmentId === undefined || sandboxId === undefined) {
         return undefined;
       }
-      const found = yield* getById(environmentId, sandboxId);
+      const found = yield* getSandboxById(environmentId, sandboxId);
       if (found === undefined) return undefined;
       return toAttrs(found, {
         projectId:
@@ -1254,7 +906,7 @@ export const SandboxProvider = () =>
                 sandboxes
                   .filter(
                     (sandbox) =>
-                      !isGone(sandbox) &&
+                      !isSandboxGone(sandbox) &&
                       sandbox.status !== "DESTROYING" &&
                       owns("sandbox", { id: sandbox.id, name: "" }, environmentId),
                   )
@@ -1274,81 +926,42 @@ export const SandboxProvider = () =>
             "Sandbox requires a Railway environment (pass a Project, Environment, or { environmentId })",
         });
       }
+      yield* validateIdleTimeoutMinutes(props.idleTimeoutMinutes);
       const projectId = projectIdOf(props.environment) ?? output?.projectId;
       const owned = { kind: "sandbox", environmentId, name: "", creator: { fqn } } as const;
       const reconcile = { output, olds };
 
       let current: CloudSandbox | undefined =
         output?.sandboxId !== undefined && output.sandboxId.length > 0
-          ? yield* getById(environmentId, output.sandboxId)
+          ? yield* getSandboxById(environmentId, output.sandboxId)
           : undefined;
 
       if (current === undefined) {
-        if (props.template?.instructions !== undefined && props.template.instructions.length > 0) {
-          const template = toTemplateInput(props.template);
-          const region = props.template.region ?? props.region;
-          yield* buildTemplate(environmentId, {
-            ...template,
-            ...(region !== undefined ? { region } : {}),
-          });
-        }
-        const created = yield* sandboxCreate({
-          environmentId,
-          ...(props.idleTimeoutMinutes !== undefined
-            ? { idleTimeoutMinutes: props.idleTimeoutMinutes }
-            : {}),
-          ...(props.networkIsolation !== undefined
-            ? { networkIsolation: props.networkIsolation }
-            : {}),
-          ...(props.region !== undefined ? { region: props.region } : {}),
-          ...(props.publicDomains !== undefined ? { publicDomains: props.publicDomains } : {}),
-          ...(props.resources !== undefined ? { resources: props.resources } : {}),
-          ...(props.sourceSandboxId !== undefined
-            ? { sourceSandboxId: props.sourceSandboxId }
-            : {}),
-          ...(props.template !== undefined ? { template: toTemplateInput(props.template) } : {}),
-          ...(props.variables !== undefined
-            ? { variables: Redacted.make(unwrapVariables(props.variables)) }
-            : {}),
-        });
-        if (isGone(created)) {
-          return yield* new SandboxNotCreated({ environmentId });
-        }
-        const made = { ...owned, id: created.id };
         // Nothing records the new id yet, so destroy a sandbox that is never claimed or ready,
         // and release `sandbox.<id>` only after destroy succeeds or confirms it is gone.
-        current = yield* Effect.gen(function* () {
-          yield* ownership.beforeCreate(made, reconcile);
-          return created.status === "RUNNING"
-            ? created
-            : yield* waitUntilRunning(environmentId, created.id);
-        }).pipe(
-          Effect.onExit((exit) =>
-            Exit.isSuccess(exit)
-              ? Effect.void
-              : Effect.uninterruptible(
-                  sandboxDestroy(environmentId, created.id).pipe(
-                    Effect.andThen(ownership.afterDelete(made)),
-                    Effect.catchCause((cause) =>
-                      Effect.logWarning(
-                        `Failed to roll back orphan Railway sandbox ${created.id}`,
-                        cause,
-                      ),
-                    ),
-                  ),
-                ),
-          ),
-        );
+        current = yield* createAndWaitSandbox(environmentId, props, {
+          onCreated: (created) => ownership.beforeCreate({ ...owned, id: created.id }, reconcile),
+          onRollback: (created) => ownership.afterDelete({ ...owned, id: created.id }),
+        });
         if (output?.sandboxId && output.sandboxId !== current.id) {
+          yield* evictSandboxSession({ sandboxId: output.sandboxId, environmentId });
           yield* ownership.afterDelete({ ...owned, id: output.sandboxId });
         }
       } else {
         yield* ownership.beforeCreate({ ...owned, id: current.id }, reconcile);
-        if (current.status !== "RUNNING" && current.status !== "FAILED") {
-          current = yield* waitUntilRunning(environmentId, current.id);
+        if (
+          current.status !== "RUNNING" &&
+          current.status !== "FAILED" &&
+          current.status !== "DESTROYING"
+        ) {
+          current = yield* waitUntilSandboxRunning(environmentId, current.id);
         }
-        if (current.status === "FAILED") {
-          return yield* new SandboxFailed({ sandboxId: current.id, status: current.status });
+        if (current.status === "FAILED" || current.status === "DESTROYING") {
+          return yield* new SandboxFailed({
+            sandboxId: current.id,
+            status: current.status,
+            ...(current.failureReason != null ? { failureReason: current.failureReason } : {}),
+          });
         }
       }
 
@@ -1362,7 +975,8 @@ export const SandboxProvider = () =>
       const owned = { kind: "sandbox", environmentId, name: "", id: sandboxId } as const;
       yield* ownership.beforeDelete(owned, { force });
       // A missing sandbox is answered with `null`, not an error.
-      yield* sandboxDestroy(environmentId, sandboxId);
+      yield* sandboxDestroyQuery(environmentId, sandboxId);
+      yield* evictSandboxSession({ sandboxId, environmentId });
       yield* waitUntilGone(environmentId, sandboxId);
       yield* ownership.afterDelete(owned, { force });
     }),

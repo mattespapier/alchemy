@@ -256,6 +256,25 @@ let environmentCreateGate: CreateGate | undefined;
 export const withEnvironmentCreateGate: CreateGate = (digest, run) =>
   Effect.suspend(() => (environmentCreateGate ??= makeCreateGateUnsafe())(digest, run));
 
+export interface CachedSandboxSession {
+  readonly token: Redacted.Redacted<string>;
+  readonly baseUrl: string;
+  readonly expiresAtMs: number;
+}
+
+export interface SandboxSessionCache {
+  readonly entries: Ref.Ref<ReadonlyMap<string, CachedSandboxSession>>;
+  readonly withKeyLock: KeyedLock;
+}
+
+export const makeSandboxSessionCache: Effect.Effect<SandboxSessionCache> = Effect.map(
+  Ref.make<ReadonlyMap<string, CachedSandboxSession>>(new Map()),
+  (entries): SandboxSessionCache => ({
+    entries,
+    withKeyLock: makeKeyedLockUnsafe(),
+  }),
+);
+
 interface RailwayClientStateShape {
   readonly readEnvironmentConfig: typeof queryEnvironmentConfig;
   readonly readIacPartials: typeof queryIacPartials;
@@ -276,6 +295,7 @@ interface RailwayClientStateShape {
   readonly volumeScheduleSetters: Ref.Ref<
     Readonly<Record<string, Readonly<Record<string, VolumeScheduleSetter>>>>
   >;
+  readonly sandboxSessionCache: SandboxSessionCache;
 }
 
 export class RailwayClientState extends Context.Service<
@@ -357,6 +377,7 @@ export const RailwayClientStateLive = Layer.effect(
     const volumeScheduleSetters = yield* Ref.make<
       Readonly<Record<string, Readonly<Record<string, VolumeScheduleSetter>>>>
     >({});
+    const sandboxSessionCache = yield* makeSandboxSessionCache;
 
     return {
       readEnvironmentConfig,
@@ -376,6 +397,7 @@ export const RailwayClientStateLive = Layer.effect(
       variableClaims,
       hydratedVariableStacks,
       volumeScheduleSetters,
+      sandboxSessionCache,
     };
   }),
 );
